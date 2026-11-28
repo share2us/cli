@@ -75,6 +75,8 @@ func (a app) agent(ctx context.Context, args []string) int {
 		return a.agentBind(ctx, args[1:])
 	case "unbind":
 		return a.agentUnbind(args[1:])
+	case "retire":
+		return a.agentRetire(ctx, args[1:])
 	case "typed":
 		return a.agentTyped(args[1:])
 	case "mentions":
@@ -108,7 +110,7 @@ func (a app) agent(ctx context.Context, args []string) int {
 }
 
 func (a app) agentUsage() int {
-	fmt.Fprintf(a.stderr, "usage: %s agent <list|pin|hide|rename|send|status|hops|pending|approve|allow|revoke|allowed|bind|unbind|typed|mentions|bindings|skill|goal|rules|policy>\n", commandName)
+	fmt.Fprintf(a.stderr, "usage: %s agent <list|pin|hide|rename|send|status|hops|pending|approve|allow|revoke|allowed|bind|unbind|retire|typed|mentions|bindings|skill|goal|rules|policy>\n", commandName)
 	fmt.Fprintf(a.stderr, "  list [--all] [--sharenets]                 reachable agent sessions across your devices\n                                             (--all includes hidden ones; --sharenets adds the\n                                             agents in your sharenet projects, as sharenet.agent)\n")
 	fmt.Fprintf(a.stderr, "  pin|unpin <agent-id>                       pin an agent to the top of the list (or undo)\n")
 	fmt.Fprintf(a.stderr, "  hide|unhide <agent-id>                     hide an agent from the default list (or undo)\n")
@@ -133,6 +135,7 @@ func (a app) agentUsage() int {
 	fmt.Fprintf(a.stderr, "  bind [<session-id> [PROJECT-NAME]]         let this machine advertise that session (nothing\n")
 	fmt.Fprintf(a.stderr, "                                             is advertised until you bind it); with no id, the\n                                             session it is typed in (`! s2u agent bind`)\n")
 	fmt.Fprintf(a.stderr, "  unbind <session-id|--project DIR>          stop advertising it\n")
+	fmt.Fprintf(a.stderr, "  retire <agent-id|label> [--yes]            retire an agent for good (every sharenet)\n")
 	fmt.Fprintf(a.stderr, "  typed <on|off> [--project DIR]              allow or pause automatic Zellij typing for a Claude binding\n")
 	fmt.Fprintf(a.stderr, "  bindings                                   what this machine advertises\n")
 	fmt.Fprintf(a.stderr, "  skill [install|status] [claude|codex|gemini|--all]\n                                             install the /s2u skill (default: every agent tool\n                                             found here), so sessions can reach your other agents\n")

@@ -215,3 +215,30 @@ func TestRetireDoesNothingWithoutADeviceID(t *testing.T) {
 		t.Fatalf("deregistered %v without knowing which device we are", client.deregd)
 	}
 }
+
+// A retired agent's bindings go; others stay (§ZS).
+func TestUnbindAgent(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	keep, retire := t.TempDir(), t.TempDir()
+	kb, _, err := Bind(keep, "claude", "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, _, err := Bind(retire, "claude", "ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kb.AgentID == "" || rb.AgentID == "" || kb.AgentID == rb.AgentID {
+		t.Fatalf("agent ids %q %q", kb.AgentID, rb.AgentID)
+	}
+	if n, err := UnbindAgent(rb.AgentID); err != nil || n != 1 {
+		t.Fatalf("UnbindAgent = %d, %v", n, err)
+	}
+	list, _ := LoadBindings()
+	if !IsBound(list, keep, "claude") || IsBound(list, retire, "claude") {
+		t.Fatalf("bindings after = %+v", list)
+	}
+	if n, err := UnbindAgent(rb.AgentID); err != nil || n != 0 {
+		t.Fatalf("second UnbindAgent = %d, %v", n, err)
+	}
+}

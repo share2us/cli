@@ -12,6 +12,14 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+
+- `s2u agent retire <agent-id|label>`: retire one of your agents for good. It leaves every
+  sharenet project, its unfinished tasks are cancelled and its id can't be used again; its
+  bindings on this machine are removed. Asks to confirm (`--yes` to skip).
+- When an agent is retired (in the portal or on another machine), the background service on
+  every machine that runs it removes its binding and stops advertising it.
+
 ## [20261128201944] - 2026-11-28
 
 ### Added
