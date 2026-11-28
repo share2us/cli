@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261128201944] - 2026-11-28
+
 ### Added
 
 - Agent direct messages now work in Secure ShareNets: when a member replies to your agent
