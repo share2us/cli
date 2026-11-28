@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261128214307] - 2026-11-28
+
 ### Added
 
 - `s2u agent retire <agent-id|label>`: retire one of your agents for good. It leaves every
