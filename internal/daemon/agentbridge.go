@@ -358,6 +358,15 @@ func (rt *Runtime) agentRegisterLoop(ctx context.Context, client AgentClient, ru
 				// for a direct LAN agent-file transfer (the directory returns it).
 				LANFingerprint: lanid.Fingerprint(),
 			}); err != nil {
+				if clicore.IsAgentRetired(err) && b.AgentID != "" {
+					// Its owner retired this agent (portal or another machine): the server
+					// refuses the id for good, so the binding goes too (§ZS).
+					if n, uerr := UnbindAgent(b.AgentID); uerr == nil && n > 0 {
+						deps.logf("agent-bridge: %s was retired by its owner; removed %d local binding(s)", b.AgentID, n)
+						rt.notify("Share2Us", "An agent on this machine was retired and is no longer advertised")
+					}
+					continue
+				}
 				quiet.log("agent-bridge register: %v", err)
 			}
 		}

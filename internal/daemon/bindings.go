@@ -399,6 +399,27 @@ func Unbind(project, tool string) (int, error) {
 	return removed, saveBindings(kept)
 }
 
+// UnbindAgent removes every binding that carries agentID (its owner retired it, §ZS).
+func UnbindAgent(agentID string) (int, error) {
+	if agentID == "" {
+		return 0, os.ErrInvalid
+	}
+	list, err := LoadBindings()
+	if err != nil {
+		return 0, err
+	}
+	kept := make([]Binding, 0, len(list))
+	for _, b := range list {
+		if b.AgentID != agentID {
+			kept = append(kept, b)
+		}
+	}
+	if len(kept) == len(list) {
+		return 0, nil
+	}
+	return len(list) - len(kept), saveBindings(kept)
+}
+
 // agentIDPrefix makes an agent id recognisable wherever it appears — in a log, an
 // invitation, a support request — and lets the server reject anything that is not
 // one before it reaches the database.
