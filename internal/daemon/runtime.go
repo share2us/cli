@@ -85,6 +85,9 @@ type Deps struct {
 	// else returns a placeholder. Both optional (ADR-053).
 	SealTaskReply func(ctx context.Context, projectID, requestID, reply string) (sealed string, secure bool, err error)
 	OpenTaskReply func(ctx context.Context, requestID, result string) string
+	// OpenSealedMessage opens a sealed sharenet message a channel task points at (a reply
+	// in a Secure ShareNet agent DM, ADR-054). nil: such prompts carry a placeholder.
+	OpenSealedMessage OpenSealedMessageFunc
 	// AgentClient + AgentRunner drive the agent-session bridge (ADR-036); nil when
 	// the bridge is off.
 	AgentClient  AgentClient

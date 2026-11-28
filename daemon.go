@@ -143,11 +143,12 @@ func (a app) daemonRun(ctx context.Context, args []string) int {
 				ownDevices.refresh(c, client)
 			}
 		},
-		CheckUpdate:    a.daemonUpdateCheck,
-		Cleanup:        func(c context.Context) error { return cleanupStaging(destDir) },
-		SyncSecureKeys: a.daemonSyncSecureKeys,
-		SealTaskReply:  a.sealTaskReply,
-		OpenTaskReply:  a.openTaskReply,
+		CheckUpdate:       a.daemonUpdateCheck,
+		Cleanup:           func(c context.Context) error { return cleanupStaging(destDir) },
+		SyncSecureKeys:    a.daemonSyncSecureKeys,
+		SealTaskReply:     a.sealTaskReply,
+		OpenTaskReply:     a.openTaskReply,
+		OpenSealedMessage: a.openSealedMessage,
 		Logf: func(format string, args ...any) {
 			fmt.Fprintf(logw, format+"\n", args...)
 		},

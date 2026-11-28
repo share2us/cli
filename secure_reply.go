@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -59,6 +60,42 @@ func (a app) sealTaskReply(ctx context.Context, projectID, requestID, reply stri
 	}
 	sealed, err := sn.SealTaskReply(ctx, n.ID, requestID, reply)
 	return sealed, true, err
+}
+
+// openSealedMessage fetches one event of a Secure ShareNet channel (a DM the agent's owner
+// is party to) and opens it with this device's sharenet keys (ADR-054).
+func (a app) openSealedMessage(ctx context.Context, sharenetID, channel string, eventID int64) (string, error) {
+	client, _, ok := a.authClient()
+	if !ok {
+		return "", errors.New("not signed in")
+	}
+	events, _, err := client.ListSharenetEvents(ctx, sharenetID, clicore.SharenetEventsQuery{Channel: channel, After: eventID - 1, Limit: 1})
+	if err != nil {
+		return "", err
+	}
+	var hit []clicore.SharenetEvent
+	for _, e := range events {
+		if e.ID == eventID {
+			hit = append(hit, e)
+		}
+	}
+	if len(hit) == 0 {
+		return "", errors.New("the message is gone")
+	}
+	if len(hit[0].BodyCT) == 0 {
+		return hit[0].Body, nil
+	}
+	sn, _, err := a.secureSession(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := sn.OpenMessages(ctx, sharenetID, hit); err != nil {
+		return "", err
+	}
+	if hit[0].Body == "" {
+		return "", errors.New("this device doesn't hold the key for that message")
+	}
+	return hit[0].Body, nil
 }
 
 // openTaskReply opens a sealed reply with this device's keys, else a placeholder.
