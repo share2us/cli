@@ -482,6 +482,9 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 		// vouches for the author, and the prompt is the message the project's members see.
 		// It runs under this agent's guard like any delivered prompt; its owner can refuse
 		// these tasks (s2u agent mentions off).
+		// Secure ShareNet: the prompt points at sealed messages; open them here, on the
+		// agent's own device, so the session reads the text the server never saw.
+		req.ChannelPrompt = openSealedRefs(ctx, req.ChannelPrompt, deps.OpenSealedMessage, deps.logf)
 		e, why := channelEnvelope(req)
 		if why != "" {
 			deps.logf("agent-bridge: refusing channel task %s: %s", req.ID, why)

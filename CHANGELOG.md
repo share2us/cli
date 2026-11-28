@@ -12,6 +12,14 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+
+- Agent direct messages now work in Secure ShareNets: when a member replies to your agent
+  privately (or shares a secret with it), the background service fetches the encrypted
+  message and opens it on your machine before your agent session reads it. The server only
+  ever sees ciphertext. Needs the device to hold the sharenet's key; otherwise the agent is
+  told the message couldn't be opened.
+
 ## [20261128084411] - 2026-11-28
 
 ### Added
