@@ -99,9 +99,20 @@ func IsConsentCommand(cwd, cmd string) bool {
 		if path == "-" {
 			continue // stdin: nothing can be redirected into it here
 		}
-		if path == "" || strings.HasPrefix(path, "~") || !insideDir(cwd, filepath.Clean(path)) {
+		if path == "" || strings.HasPrefix(path, "~") || rootRelative(path) || !insideDir(cwd, filepath.Clean(path)) {
 			return false
 		}
 	}
 	return true
+}
+
+// rootRelative: a path that names a place by the drive or root, not by the project, yet isn't
+// absolute on this OS. On Windows "/etc/passwd" and "\\x" are relative to the current drive's
+// root and "C:x" to drive C's current directory; joining them under the project would wrongly
+// call them inside it.
+func rootRelative(path string) bool {
+	if filepath.IsAbs(path) {
+		return false
+	}
+	return strings.HasPrefix(path, "/") || strings.HasPrefix(path, "\\") || filepath.VolumeName(path) != "" || strings.Contains(path, ":")
 }

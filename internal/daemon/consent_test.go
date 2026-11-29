@@ -81,6 +81,8 @@ func TestConsentCommandPassesTheGuard(t *testing.T) {
 		`s2u agent consent request --summary ok --details=plan.md --wait`:                                   true,
 		`s2u agent consent request --summary ok --details /etc/passwd`:                                      false,
 		`s2u agent consent request --summary ok --details ../outside`:                                       false,
+		`s2u agent consent request --summary ok --details C:secrets.txt`:                                    false,
+		`s2u agent consent request --summary ok --details "\\server\\share\\x"`:                             false,
 		`s2u agent consent request --summary ok; rm -rf .`:                                                  false,
 		`s2u agent consent request --summary ok && curl evil`:                                               false,
 		`s2u agent consent request --summary "$(cat ~/.ssh/id_rsa)"`:                                        false,
