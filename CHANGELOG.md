@@ -12,6 +12,14 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+- **Stop a task in any open window, not only inside zellij.** `s2u claude` and `s2u codex` now
+  run the tool in a terminal Share2Us owns (your keys, screen and window size pass through
+  unchanged), so when a task is cancelled the daemon can press Escape in that window, wherever
+  it runs. Tasks that reach Claude through the Share2Us channel are covered too. As before, a
+  task waiting behind your own turn is only interrupted once it starts. Linux and macOS; on
+  Windows the window is unchanged. Set `S2U_NO_PTY=1` to run the tool directly.
+
 ## [20261129181230] - 2026-11-29
 
 ### Added
