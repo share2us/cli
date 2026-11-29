@@ -53,7 +53,7 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 	switch {
 	case strings.HasPrefix(tool, "mcp__"+ChannelServerName+"__"):
 		switch strings.TrimPrefix(tool, "mcp__"+ChannelServerName+"__") {
-		case "report", "list_agents", "request_status", "channel_read":
+		case "report", "list_agents", "request_status", "channel_read", "request_consent", "consent_status":
 			return false, ""
 		}
 		return true, "Share2Us: a delivered prompt may not send to or cancel other agents' requests; report back to its sender instead."
@@ -75,6 +75,9 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 				return true, "Share2Us: a delivered prompt may not edit Git metadata, which can change what allowed Git commands execute."
 			}
 		}
+		return false, ""
+	case tool == "Bash" && IsConsentCommand(cwd, bashCommand(input)):
+		// Asking the owner for an OK is always allowed (ADR-055); it grants nothing itself.
 		return false, ""
 	case tool == "Bash" && priv == PrivilegePrivileged:
 		// The owner set this agent to privileged (network and pushes, for deploying):
@@ -489,4 +492,9 @@ func describeRule(rule string) string {
 		return "running `" + spec + "`"
 	}
 	return "editing " + spec
+}
+
+func bashCommand(input map[string]any) string {
+	cmd, _ := input["command"].(string)
+	return cmd
 }

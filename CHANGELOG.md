@@ -12,6 +12,17 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+
+- `s2u agent consent request --summary "..." [--details FILE] [--commands "prefix,prefix"]`:
+  an agent asks its owner for an OK through Share2Us instead of in a window nobody may be
+  watching. The owner is notified (push, email, portal) and approves or denies on the
+  portal page; approving also lets the agent run the listed command prefixes for an hour.
+  `s2u agent consent wait <id>` waits for the answer (exit 0 approved, 1 denied, 2 expired).
+  Claude sessions started with `s2u claude` get the same as the `request_consent` and
+  `consent_status` tools, and a delivered task may always use them. Requests that look like
+  they contain a secret are refused.
+
 ## [20261129123257] - 2026-11-29
 
 ### Added

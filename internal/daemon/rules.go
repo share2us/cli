@@ -73,6 +73,12 @@ var hopReadOnly = []string{
 	"Bash(date:*)", "Bash(uname:*)", "Bash(uptime)",
 }
 
+// consentAllowed lets an unattended hop ask its owner for an OK (ADR-055).
+var consentAllowed = []string{
+	"Bash(s2u agent consent request:*)", "Bash(s2u agent consent wait:*)",
+	"Bash(share2us agent consent request:*)", "Bash(share2us agent consent wait:*)",
+}
+
 // hardRule maps a keyword found in a prohibition to the deny patterns it compiles
 // to. Only commands with an unambiguous form are hard-enforced; everything else
 // stays advisory (honest about the limit).
@@ -193,6 +199,12 @@ func CompileRules(lines []string, priv Privilege) Policy {
 	// Restricted runs in plan mode, which has no approvals to skip.
 	if priv != PrivilegeRestricted {
 		for _, a := range hopReadOnly {
+			if !seen[a] {
+				p.AllowedTools = append(p.AllowedTools, a)
+			}
+		}
+		// Asking the owner for an OK (ADR-055) grants nothing by itself.
+		for _, a := range consentAllowed {
 			if !seen[a] {
 				p.AllowedTools = append(p.AllowedTools, a)
 			}

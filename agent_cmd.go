@@ -77,6 +77,8 @@ func (a app) agent(ctx context.Context, args []string) int {
 		return a.agentUnbind(args[1:])
 	case "retire":
 		return a.agentRetire(ctx, args[1:])
+	case "consent":
+		return a.agentConsent(ctx, args[1:])
 	case "typed":
 		return a.agentTyped(args[1:])
 	case "mentions":
@@ -110,7 +112,7 @@ func (a app) agent(ctx context.Context, args []string) int {
 }
 
 func (a app) agentUsage() int {
-	fmt.Fprintf(a.stderr, "usage: %s agent <list|pin|hide|rename|send|status|hops|pending|approve|allow|revoke|allowed|bind|unbind|retire|typed|mentions|bindings|skill|goal|rules|policy>\n", commandName)
+	fmt.Fprintf(a.stderr, "usage: %s agent <list|pin|hide|rename|send|status|hops|pending|approve|allow|revoke|allowed|bind|unbind|retire|consent|typed|mentions|bindings|skill|goal|rules|policy>\n", commandName)
 	fmt.Fprintf(a.stderr, "  list [--all] [--sharenets]                 reachable agent sessions across your devices\n                                             (--all includes hidden ones; --sharenets adds the\n                                             agents in your sharenet projects, as sharenet.agent)\n")
 	fmt.Fprintf(a.stderr, "  pin|unpin <agent-id>                       pin an agent to the top of the list (or undo)\n")
 	fmt.Fprintf(a.stderr, "  hide|unhide <agent-id>                     hide an agent from the default list (or undo)\n")
@@ -123,6 +125,7 @@ func (a app) agentUsage() int {
 	fmt.Fprintf(a.stderr, "  project <project-id>                       a project's reachable member agents\n")
 	fmt.Fprintf(a.stderr, "  status <request-id> [--json]               status, timing and result of a sent request\n")
 	fmt.Fprintf(a.stderr, "  approvals                                  where blocked actions are approved (the portal)\n")
+	fmt.Fprintf(a.stderr, "  consent request --summary TEXT [--details FILE] [--commands P,P] [--wait]\n                                             ask your owner for an OK (they answer in the portal)\n  consent wait <id>                          wait for that answer (exit 0 yes, 1 no, 2 expired)\n")
 	fmt.Fprintf(a.stderr, "  grants [revoke <id>]                       permissions your agents on this device hold\n")
 	fmt.Fprintf(a.stderr, "  pause|resume [--project DIR]               do not disturb: hold incoming prompts for the agent\n                                             bound here (default: this folder) until resumed\n")
 	fmt.Fprintf(a.stderr, "  wait <request-id> [--timeout 9m]           block until it finishes, then print the result\n                                             (also: send ... --wait)\n")

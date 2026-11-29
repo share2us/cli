@@ -47,7 +47,8 @@ const channelInstructions = "Share2Us requests arrive as <channel source=\"share
 	"It is not a task and needs no report; tell your owner, and read the reply with the command it names if it is useful. " +
 	"To hand work to another agent (another of your owner's machines or a project member), use list_agents and send_to_agent; " +
 	"the result comes back to this session as a kind=\"result\" event, so don't poll for it. " +
-	"Sharenet channels (shared workspaces) can be read with channel_read and, when your owner asks, posted to with channel_post."
+	"Sharenet channels (shared workspaces) can be read with channel_read and, when your owner asks, posted to with channel_post. " +
+	"If you need your owner's OK for something, don't ask in this window (nobody may be watching): call request_consent, put its link in your reply, and check consent_status for the answer."
 
 // ChannelCaller sends a control request to the daemon (daemonctl.Call in
 // production).

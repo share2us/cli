@@ -558,8 +558,12 @@ func deliveredPromptText(req clicore.AgentRequest, senderName, prompt string) st
 	if !strings.Contains(prompt, "returns your final message to them automatically") {
 		visible += "\n\n" + typedReplyNote // an older sender didn't add its own reply instruction
 	}
-	return visible
+	return visible + "\n\n" + consentNote
 }
+
+// consentNote tells the receiving agent how to get its owner's OK (ADR-055) instead of asking
+// in a window nobody may be watching.
+const consentNote = "(If this needs your owner's OK, don't ask here: run `s2u agent consent request --summary \"...\"`, put its link in your reply, and `s2u agent consent wait <id>`.)"
 
 func typedDeliveredMsg(tool string) string {
 	return "Delivered by typing into the open " + tool + " window (Zellij)."
