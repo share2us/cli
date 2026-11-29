@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261129123257] - 2026-11-29
+
 ### Added
 
 - `s2u agent send` now says up front when the target session can't take the prompt live:
