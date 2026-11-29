@@ -23,6 +23,12 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
   `consent_status` tools, and a delivered task may always use them. Requests that look like
   they contain a secret are refused.
 
+### Fixed
+
+- Owner approvals for blocked agent actions work again. Since 2026-11-27 a command the guard
+  blocked in a delivered task was declined straight away instead of asking you (email, push
+  and the portal) whether to allow it.
+
 ## [20261129123257] - 2026-11-29
 
 ### Added

@@ -120,3 +120,24 @@ func TestProjectRulesStillDenyConsent(t *testing.T) {
 		t.Fatalf("consent refused by an unrelated rule: %s", reason)
 	}
 }
+
+// The bridge hands the approvals code a sealingClient (ADR-053). The approval and consent
+// methods must still be found under it, or every blocked action is denied without asking.
+func TestApprovalsWorkThroughTheBridgeWrapper(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if _, _, err := BindSessionInPane(t.TempDir(), "claude", "", "win-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	runtime := rt()
+	f := &consentFake{}
+	runtime.setApprovalBridge(sealingClient{AgentClient: f, rt: runtime, deps: keyedDeps()}, nil, keyedDeps())
+	resp := runtime.approvalCheck(context.Background(), map[string]string{"session": "win-1", "tool": "Bash", "text": "ip -4 addr", "reason": "guard"})
+	var out map[string]string
+	_ = json.Unmarshal(resp.Data, &out)
+	if out["decision"] != "pending" || len(f.created) != 1 {
+		t.Fatalf("approval through the wrapper: %v (filed %d)", out, len(f.created))
+	}
+	if r, _ := runtime.approvalControl(daemonctl.Request{Op: "consent-request", Args: map[string]string{"session": "win-1", "summary": "x"}}); !r.OK || len(f.asked) != 1 {
+		t.Fatalf("consent through the wrapper: %+v", r)
+	}
+}
