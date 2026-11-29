@@ -28,6 +28,28 @@ type agentTarget struct {
 	// directory), used to find and pin its agent-file receiver for a direct LAN
 	// transfer. Empty means relay-only.
 	LANFingerprint string
+	// Delivery is how the session can take a prompt now (clicore.Delivery*), from its daemon.
+	Delivery string
+}
+
+// deliveryNote says, at send time, when a prompt won't reach the session live: the same
+// conditions the target's daemon will hold it for. "" when it is delivered at once (or
+// the target runs an older CLI that doesn't report it).
+func deliveryNote(delivery, tool, sessionID string) string {
+	if tool == "" {
+		tool = "agent"
+	}
+	switch delivery {
+	case clicore.DeliveryPaused:
+		return "Note: its owner paused deliveries to this agent, so the prompt waits until they resume."
+	case clicore.DeliveryHeldNotS2UClaude:
+		return "Note: that Claude window wasn't started with `s2u claude`, so Share2Us can't type into it: the prompt runs once Claude is exited there. For live delivery its owner can restart it with `s2u claude --resume " + sessionID + "`."
+	case clicore.DeliveryHeldTypingOff:
+		return "Note: typing into that " + tool + " window is turned off there (`s2u agent typed on`), so the prompt runs once the session is exited."
+	case clicore.DeliveryHeldNoTerminal:
+		return "Note: that " + tool + " session is open in a window Share2Us can't type into, so the prompt runs once it is exited there."
+	}
+	return ""
 }
 
 func targetsFromSessions(list []clicore.AgentSessionInfo) []agentTarget {
@@ -39,6 +61,7 @@ func targetsFromSessions(list []clicore.AgentSessionInfo) []agentTarget {
 			AgentID: s.AgentID, SessionID: s.SessionID, DeviceID: s.DeviceID,
 			DeviceName: s.DeviceName, Tool: s.Tool, Status: s.Status,
 			PublicKey: s.DevicePublicKey, LastSeen: s.LastSeen, LANFingerprint: s.LANFingerprint,
+			Delivery: s.Delivery,
 		})
 	}
 	return out
@@ -57,6 +80,7 @@ func targetsFromProject(list []clicore.ProjectAgentAddress) []agentTarget {
 		out = append(out, agentTarget{
 			AgentID: s.AgentID, SessionID: s.SessionID, DeviceID: s.DeviceID, Names: names,
 			Tool: s.Tool, Status: s.Status, PublicKey: s.DevicePublicKey, LastSeen: s.LastSeen,
+			Delivery: s.Delivery,
 		})
 	}
 	return out

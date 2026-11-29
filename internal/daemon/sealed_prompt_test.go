@@ -8,6 +8,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	clicore "github.com/share2us/cli-core"
 )
 
 func TestParseSealedRef(t *testing.T) {
@@ -42,5 +44,28 @@ func TestOpenSealedRefsReplacesOnlyReferences(t *testing.T) {
 	}
 	if p := "plain prompt"; openSealedRefs(context.Background(), p, nil, nil) != p {
 		t.Fatal("a prompt without references changed")
+	}
+}
+
+func TestDeliveryState(t *testing.T) {
+	live := DiscoveredSession{SessionID: "s", Tool: "claude", Live: true}
+	pane := &ZellijPane{}
+	for name, c := range map[string]struct {
+		b       Binding
+		s       DiscoveredSession
+		channel bool
+		want    string
+	}{
+		"paused":          {Binding{Paused: true, Zellij: pane}, live, true, clicore.DeliveryPaused},
+		"no window open":  {Binding{}, DiscoveredSession{Tool: "claude"}, false, clicore.DeliveryBackground},
+		"s2u claude":      {Binding{}, live, true, clicore.DeliveryLive},
+		"typing off":      {Binding{TypedDeliveryDisabled: true, Zellij: pane}, live, false, clicore.DeliveryHeldTypingOff},
+		"no terminal":     {Binding{}, live, false, clicore.DeliveryHeldNoTerminal},
+		"plain claude":    {Binding{Zellij: pane}, live, false, clicore.DeliveryHeldNotS2UClaude},
+		"codex in zellij": {Binding{Zellij: pane}, DiscoveredSession{Tool: "codex", Live: true}, false, clicore.DeliveryLive},
+	} {
+		if got := deliveryState(c.b, c.s, c.channel); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
 	}
 }

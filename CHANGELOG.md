@@ -12,6 +12,13 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+
+- `s2u agent send` now says up front when the target session can't take the prompt live:
+  the agent is paused, the session is in the background, auto-typing is off, there is no
+  terminal to type into, or a Claude session wasn't started with `s2u claude` (it suggests
+  `s2u claude --resume <id>`). The prompt is still queued and delivered later.
+
 ## [20261128214307] - 2026-11-28
 
 ### Added
