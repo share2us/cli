@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261129163402] - 2026-11-29
+
 ### Added
 
 - `s2u agent consent request --summary "..." [--details FILE] [--commands "prefix,prefix"]`:
