@@ -1,13 +1,13 @@
 Package: s2u
-Version: 20261129151852
+Version: 20261129153751
 Architecture: arm64
 Maintainer: Share2Us <support@share2.us>
 Installed-Size: 18658
-Filename: pool/beta/main/s/s2u/s2u_20261129151852_arm64.deb
-Size: 7484232
-MD5sum: 63e3eead7ef4ec5b24af4a5a8e6f56b2
-SHA1: 80dcf544ab623535c011d3f7052d40ede1d1c114
-SHA256: 3df9ac436efdbcdc1de9c5efc16b836e1f156d46309f09510276c84295699589
+Filename: pool/beta/main/s/s2u/s2u_20261129153751_arm64.deb
+Size: 7486356
+MD5sum: 10d76fe261bb1fa7621d2493d76f0e18
+SHA1: 112d7ddc5c828a0893cd6c36ea6abce24813d561
+SHA256: 09c0246f2a5b23608f9e990f0ab09edf406991733707fa6fae8ea9cc6f018657
 Section: utils
 Priority: optional
 Homepage: https://share2.us
