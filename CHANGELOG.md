@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261129185230] - 2026-11-29
+
 ### Added
 - **Stop a task in any open window, not only inside zellij.** `s2u claude` and `s2u codex` now
   run the tool in a terminal Share2Us owns (your keys, screen and window size pass through
