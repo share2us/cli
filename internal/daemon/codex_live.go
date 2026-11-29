@@ -277,6 +277,20 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 				return
 			case <-t.C:
 			}
+			if cancelledBySender(ctx, client, req.ID) {
+				// Interrupted with Escape in its zellij pane, read from the Codex process (a
+				// window outside zellij can't be reached: its turn finishes, and the server
+				// refuses the reply).
+				deps.logf("agent-bridge: codex inject %s cancelled while running", req.ID)
+				hop.Status = "cancelled"
+				_ = AppendHop(hop)
+				zs, zp := "", ""
+				if pane := ProcessZellijPane(pid); pane != nil {
+					zs, zp = pane.Session, pane.Pane
+				}
+				rt.interruptTypedTurn(ctx, deps, session, req.ID, zs, zp)
+				return
+			}
 			fail := ""
 			switch {
 			case CodexLiveReady(session) != pid:

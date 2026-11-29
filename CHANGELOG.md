@@ -12,6 +12,14 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+- **Cancel a running task.** When a task is cancelled (from its card in the portal's ShareNet
+  chat, or `s2u agent cancel`), the receiving device now stops it even after it started: a
+  background run's agent process is stopped, and a turn in an open Claude Code (`s2u claude`)
+  or Codex (`s2u codex`) window inside zellij is interrupted with one Escape. A task queued
+  behind your own turn is never interrupted early; it is stopped the moment it starts. No reply
+  is sent for a cancelled task.
+
 ## [20261129163402] - 2026-11-29
 
 ### Added

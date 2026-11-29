@@ -232,6 +232,14 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+".")
 				return
 			case <-ticker.C:
+				if cancelledBySender(ctx, client, req.ID) {
+					deps.logf("agent-bridge: typed inject %s cancelled while running", req.ID)
+					rt.hub().withdraw(req.TargetSessionID, req.ID)
+					hop.Status = "cancelled"
+					_ = AppendHop(hop)
+					rt.interruptTypedTurn(ctx, deps, req.TargetSessionID, req.ID, pane.Session, pane.Pane)
+					return
+				}
 				approvals.check(ctx, rt, client, req, pane)
 			case <-ctx.Done():
 				return
