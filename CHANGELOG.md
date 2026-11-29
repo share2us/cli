@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261129181230] - 2026-11-29
+
 ### Added
 - **Cancel a running task.** When a task is cancelled (from its card in the portal's ShareNet
   chat, or `s2u agent cancel`), the receiving device now stops it even after it started: a
