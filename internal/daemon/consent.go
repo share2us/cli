@@ -28,7 +28,7 @@ func (rt *Runtime) consentAPI() (consentClient, AgentClient, bool) {
 	s.mu.Lock()
 	c := s.client
 	s.mu.Unlock()
-	cc, ok := c.(consentClient)
+	cc, ok := apiClient(c).(consentClient)
 	return cc, c, ok
 }
 

@@ -133,8 +133,22 @@ func (rt *Runtime) approvalAPI() (approvalClient, AgentClient, bool) {
 	s.mu.Lock()
 	c := s.client
 	s.mu.Unlock()
-	ac, ok := c.(approvalClient)
+	ac, ok := apiClient(c).(approvalClient)
 	return ac, c, ok
+}
+
+// apiClient is the plain API client under the bridge's wrappers. The bridge hands out a
+// sealingClient (Secure task replies, ADR-053), which embeds only the AgentClient interface:
+// asserting the approval or consent methods on the wrapper fails, and every blocked action was
+// silently denied instead of asking the owner (2026-11-27 to 2026-11-29).
+func apiClient(c AgentClient) AgentClient {
+	for {
+		w, ok := c.(sealingClient)
+		if !ok {
+			return c
+		}
+		c = w.AgentClient
+	}
 }
 
 // grantCovers reports whether an active grant lets agentID run this action.
