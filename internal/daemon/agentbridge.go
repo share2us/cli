@@ -929,8 +929,29 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 			_ = client.AgentReportResult(ctx, req.ID, "waiting", "Waiting for the open session to report this channel request.")
 		}
 		var out string
+		watchCtx, stopWatch := context.WithCancel(ctx)
+		defer stopWatch()
+		cancelled := watchCancel(watchCtx, client, req.ID)
 		select {
 		case out = <-result:
+		case <-cancelled:
+			// The window took it while idle, so the running turn is this request's (the hub
+			// still names it active): interrupt it, and send no reply.
+			if rt.hub().activeRequest(req.TargetSessionID) == req.ID {
+				zs, zp := "", ""
+				if bindings, err := LoadBindings(); err == nil {
+					if b, ok := BindingForSession(bindings, req.TargetSessionID); ok && b.Zellij != nil {
+						zs, zp = b.Zellij.Session, b.Zellij.Pane
+					}
+				}
+				if rt.pressEscape(ctx, req.TargetSessionID, zs, zp) {
+					deps.logf("agent-bridge: interrupted cancelled channel request %s", req.ID)
+				}
+			}
+			rt.hub().withdraw(req.TargetSessionID, req.ID)
+			_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
+				Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "delivered", Prompt: shown, Status: "cancelled"})
+			return
 		case <-time.After(time.Until(requestDeadline(req))):
 			rt.hub().withdraw(req.TargetSessionID, req.ID)
 			_ = client.AgentReportResult(ctx, req.ID, "failed", "The channel request was not confirmed by a report before its deadline.")

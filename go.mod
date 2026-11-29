@@ -1,6 +1,6 @@
 module github.com/share2us/cli
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/share2us/cli-core v0.92.0
@@ -11,8 +11,10 @@ require (
 	github.com/charmbracelet/bubbles v0.21.0
 	github.com/charmbracelet/bubbletea v1.3.4
 	github.com/charmbracelet/lipgloss v1.1.0
+	github.com/creack/pty v1.1.24
 	github.com/gen2brain/beeep v0.11.2
 	golang.org/x/sys v0.46.0
+	golang.org/x/term v0.44.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 

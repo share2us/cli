@@ -44,7 +44,6 @@ func (a app) codex(ctx context.Context, args []string) int {
 		fmt.Fprintln(a.stderr, "Share2Us: this Codex can't load the Share2Us hooks (needs Codex CLI 0.172 or later; not on Windows yet), so tasks for this session run in the background instead of in this window.")
 	}
 	cmd := exec.CommandContext(ctx, "codex", append(live, args...)...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if cwd, err := os.Getwd(); err == nil {
 		daemon.SetAgentEnv(cmd, cwd)
 		if live != nil {
@@ -52,7 +51,8 @@ func (a app) codex(ctx context.Context, args []string) int {
 		}
 	}
 	signal.Ignore(os.Interrupt) // Ctrl-C belongs to Codex
-	if err := cmd.Run(); err != nil {
+	// In a terminal s2u owns, so a cancelled task can be interrupted with Escape.
+	if err := daemon.RunInWindow(cmd); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			return exit.ExitCode()
@@ -70,9 +70,11 @@ func (a app) codex(ctx context.Context, args []string) int {
 func (a app) codexWindowHook(event string, in hookInput, call func(daemonctl.Request) (daemonctl.Response, bool)) {
 	switch event {
 	case daemon.CodexSessionStartHook:
+		daemon.RecordWindowControl(in.SessionID)
 		proveCodexWindow(in.SessionID)
 		fmt.Fprintln(a.stdout, codexSessionContext)
 	case daemon.CodexPromptHook:
+		daemon.RecordWindowControl(in.SessionID)
 		if daemon.CodexLiveReady(in.SessionID) == 0 {
 			proveCodexWindow(in.SessionID) // SessionStart may have run before the transcript opened
 		}

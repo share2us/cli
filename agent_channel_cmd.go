@@ -125,6 +125,7 @@ func (a app) agentHook(args []string) int {
 	}
 	switch args[0] {
 	case "session-start", daemon.SessionStartHookV2:
+		daemon.RecordWindowControl(in.SessionID)
 		a.proveTerminalHook(in.SessionID)
 		a.followFolderAgent(in.SessionID)
 		if args[0] == daemon.SessionStartHookV2 {
@@ -132,6 +133,7 @@ func (a app) agentHook(args []string) int {
 		}
 		markChannelGuardReady(in.SessionID, daemonctl.Call, time.Sleep)
 	case "user-prompt-submit":
+		daemon.RecordWindowControl(in.SessionID)
 		// A just-started Claude process may not appear in `claude agents` at
 		// SessionStart yet. This later hook gives the guard one more chance.
 		ensureChannelGuardReady(in.SessionID, daemonctl.Call)
@@ -470,15 +472,15 @@ func (a app) claude(ctx context.Context, args []string) int {
 	}
 	_, _ = installClaudeSkill() // keep /s2u current with this build; best effort
 	cmd := exec.CommandContext(ctx, "claude", append(daemon.ClaudeChannelArgs(mcp, settings), args...)...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	// The agent bound to this directory knows who it is, so its posts into a
 	// sharenet project are held to its owner's grant (ADR-050).
 	if cwd, err := os.Getwd(); err == nil {
 		daemon.SetAgentEnv(cmd, cwd)
 	}
-	// Ctrl-C belongs to Claude; this wrapper only waits for it.
+	// Ctrl-C belongs to Claude; this wrapper only waits for it. In a terminal s2u owns, so
+	// a cancelled task can be interrupted with Escape even outside zellij.
 	signal.Ignore(os.Interrupt)
-	if err := cmd.Run(); err != nil {
+	if err := daemon.RunInWindow(cmd); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			return exit.ExitCode()

@@ -85,9 +85,10 @@ func (rt *Runtime) interruptTypedTurn(ctx context.Context, deps Deps, session, r
 			return // the turn ended or the window closed
 		}
 		if typedTurnStarted(session, request) {
-			if zSession != "" && zPane != "" {
-				_ = rt.paneDriver().Key(ctx, zSession, zPane, "Esc")
+			if rt.pressEscape(ctx, session, zSession, zPane) {
 				deps.logf("agent-bridge: interrupted cancelled hop %s in session %s", request, session)
+			} else {
+				deps.logf("agent-bridge: cancelled hop %s: no way to reach the window of session %s", request, session)
 			}
 			return
 		}
