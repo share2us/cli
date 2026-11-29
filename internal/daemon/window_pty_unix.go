@@ -111,7 +111,12 @@ func listenWindowControl() (net.Listener, string, error) {
 	if base == "" {
 		base = os.TempDir()
 	}
-	dir := filepath.Join(base, fmt.Sprintf("s2u-windows-%d", os.Getuid()))
+	name := fmt.Sprintf("s2u-windows-%d", os.Getuid())
+	dir := filepath.Join(base, name)
+	// A Unix socket path must stay under ~104 bytes (macOS temp folders are long).
+	if len(filepath.Join(dir, "w0000000.sock")) > 100 {
+		dir = filepath.Join("/tmp", name)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, "", err
 	}
