@@ -1009,6 +1009,18 @@ func (rt *Runtime) runHeadless(ctx context.Context, client AgentClient, runner A
 	rt.hopRunning.Store(true)
 	defer rt.hopRunning.Store(false)
 	defer rt.runningHeadless(req.TargetSessionID, req.ID)()
+	// A cancel while it runs (portal task card, s2u agent cancel) stops the agent process.
+	runCtx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+	cancelled := watchCancel(runCtx, client, req.ID)
+	go func() {
+		select {
+		case <-cancelled:
+			deps.logf("agent-bridge: inject %s cancelled while running; stopping it", req.ID)
+			stopRun()
+		case <-runCtx.Done():
+		}
+	}()
 	hop := HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 		Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "ran", Prompt: shown}
 	if waited > 0 {
@@ -1016,7 +1028,7 @@ func (rt *Runtime) runHeadless(ctx context.Context, client AgentClient, runner A
 	}
 	if sr, ok := runner.(sessionRunner); ok {
 		var after string
-		out, after, err = sr.RunSession(ctx, req.TargetSessionID, cwd, prompt)
+		out, after, err = sr.RunSession(runCtx, req.TargetSessionID, cwd, prompt)
 		if errors.Is(err, ErrSessionHeld) {
 			// A window opened the session since the check: wait again.
 			rt.hopRunning.Store(false)
@@ -1031,7 +1043,13 @@ func (rt *Runtime) runHeadless(ctx context.Context, client AgentClient, runner A
 			err = fmt.Errorf("the agent tool ran the prompt in another session (%s) instead of the bound one", after)
 		}
 	} else {
-		out, err = runner.Run(ctx, req.TargetSessionID, cwd, prompt)
+		out, err = runner.Run(runCtx, req.TargetSessionID, cwd, prompt)
+	}
+	if closed(cancelled) {
+		// The server already holds the cancelled state and refuses a report.
+		hop.Status = "cancelled"
+		_ = AppendHop(hop)
+		return
 	}
 	hop.Status = "done"
 	if err != nil {
