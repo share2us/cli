@@ -719,6 +719,9 @@ func (a app) agentSend(ctx context.Context, args []string) int {
 	if res.Busy {
 		fmt.Fprintln(a.stderr, "warning: that session is busy; injecting now may cause unintended results, so it runs once the session is idle")
 	}
+	if note := deliveryNote(target.Delivery, tool, sessionID); note != "" {
+		fmt.Fprintln(a.stderr, note) // up front, not only later in `status` (§ZW item 2)
+	}
 	switch res.Status {
 	case "pending":
 		fmt.Fprintf(a.stdout, "Sent (%s). It waits for approval on the target device: there, run `%s agent pending` and `%s agent approve %s`. Track: %s agent status %s\n", res.RequestID, commandName, commandName, res.RequestID, commandName, res.RequestID)

@@ -357,6 +357,8 @@ func (rt *Runtime) agentRegisterLoop(ctx context.Context, client AgentClient, ru
 				// This device's LAN fingerprint, so a sender can find and pin it
 				// for a direct LAN agent-file transfer (the directory returns it).
 				LANFingerprint: lanid.Fingerprint(),
+				// How it can take a prompt now, so a sender is told up front (§ZW item 2).
+				Delivery: deliveryState(b, s, rt.hub().channelReady(s.SessionID)),
 			}); err != nil {
 				if clicore.IsAgentRetired(err) && b.AgentID != "" {
 					// Its owner retired this agent (portal or another machine): the server
@@ -703,6 +705,26 @@ func (rt *Runtime) paneRebindNeeded(ctx context.Context, runner AgentRunner, req
 		return false
 	}
 	return false
+}
+
+// deliveryState is how a bound session can take a prompt right now, using the same
+// conditions as holdMessages, so what a sender is told up front matches what happens.
+func deliveryState(b Binding, s DiscoveredSession, channelReady bool) string {
+	switch {
+	case b.Paused:
+		return clicore.DeliveryPaused
+	case !s.Live:
+		return clicore.DeliveryBackground
+	case channelReady:
+		return clicore.DeliveryLive
+	case b.TypedDeliveryDisabled:
+		return clicore.DeliveryHeldTypingOff
+	case b.Zellij == nil:
+		return clicore.DeliveryHeldNoTerminal
+	case s.Tool == "claude" && !TerminalTypedReady(s.SessionID, s.PID):
+		return clicore.DeliveryHeldNotS2UClaude
+	}
+	return clicore.DeliveryLive
 }
 
 // holdMessages says what a held hop waits for, naming the condition that blocks typing it

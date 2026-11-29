@@ -188,3 +188,20 @@ func TestPickTargetByName(t *testing.T) {
 		t.Fatalf("ambiguous device: %v", err)
 	}
 }
+
+func TestDeliveryNote(t *testing.T) {
+	for d, want := range map[string]string{
+		clicore.DeliveryLive:             "",
+		clicore.DeliveryBackground:       "",
+		"":                               "",
+		clicore.DeliveryPaused:           "paused",
+		clicore.DeliveryHeldNotS2UClaude: "s2u claude --resume sess-1",
+		clicore.DeliveryHeldTypingOff:    "s2u agent typed on",
+		clicore.DeliveryHeldNoTerminal:   "can't type into",
+	} {
+		got := deliveryNote(d, "claude", "sess-1")
+		if (want == "") != (got == "") || !strings.Contains(got, want) {
+			t.Errorf("deliveryNote(%q) = %q, want it to mention %q", d, got, want)
+		}
+	}
+}
