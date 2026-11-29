@@ -49,8 +49,12 @@ func RunInWindow(cmd *exec.Cmd) error {
 	resize := make(chan os.Signal, 1)
 	signal.Notify(resize, syscall.SIGWINCH)
 	done := make(chan struct{})
-	defer func() { signal.Stop(resize); close(done) }()
+	var resizing sync.WaitGroup
+	// Runs before ptmx.Close (deferred earlier): the resize goroutine must be gone first.
+	defer func() { signal.Stop(resize); close(done); resizing.Wait() }()
+	resizing.Add(1)
 	go func() {
+		defer resizing.Done()
 		for {
 			select {
 			case <-done:
