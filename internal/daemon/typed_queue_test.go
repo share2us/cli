@@ -143,8 +143,13 @@ func TestStaleDraftIsSetAsideAndPutBack(t *testing.T) {
 	if len(pasted) != 2 || pasted[1] != "my half-written draft" {
 		t.Fatalf("pasted %q, want the prompt then the draft typed back", pasted)
 	}
-	if _, err := os.Stat(draftStashPath("win-1")); !os.IsNotExist(err) {
-		t.Fatalf("the stash was not removed after the draft was put back: %v", err)
+	// The stash goes once the draft reads back in the input (just after its paste).
+	for end := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(draftStashPath("win-1")); os.IsNotExist(err) {
+			break
+		} else if time.Now().After(end) {
+			t.Fatalf("the stash was not removed after the draft was put back: %v", err)
+		}
 	}
 }
 
