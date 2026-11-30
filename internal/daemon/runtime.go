@@ -128,6 +128,9 @@ type Runtime struct {
 	// inputSeen / draftKnown: per session, the input text last seen and the text found to be
 	// a real draft (inputIsOnlySuggestion).
 	inputSeen, draftKnown map[string]string
+	// draftSeen: per session, the owner's draft and since when it has stayed the same
+	// (staleDraft).
+	draftSeen map[string]seenDraft
 
 	// sentMu guards the fast result-polling window after this device sends.
 	sentMu        sync.Mutex

@@ -6,6 +6,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -23,6 +24,24 @@ type fakeZellij struct {
 	entered  int
 	onPaste  func()
 	newTabs  []string // tab names opened via NewTab
+	// live, when set, models Claude's input box instead of the fixed screens: keys, pastes
+	// and Enter change it, and Dump renders it.
+	live *liveInput
+}
+
+// liveInput is a tiny model of Claude's input box for tests that depend on what the daemon
+// types (clearing, pasting, restoring): one row of text, and whether a turn is running.
+type liveInput struct {
+	text string
+	busy bool
+}
+
+func (l *liveInput) screen() string {
+	s := "│ ❯ " + l.text + " │"
+	if l.busy {
+		s += "\nesc to interrupt"
+	}
+	return claudeFixture(s)
 }
 
 func claudeFixture(input string) string {
@@ -38,6 +57,11 @@ func (f *fakeZellij) Panes(_ context.Context, session string) ([]zellijPaneInfo,
 	return p, nil
 }
 func (f *fakeZellij) Dump(context.Context, string, string) (string, error) {
+	if f.live != nil {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.live.screen(), nil
+	}
 	if len(f.screens) == 0 {
 		return "", errors.New("no screen")
 	}
@@ -46,6 +70,15 @@ func (f *fakeZellij) Dump(context.Context, string, string) (string, error) {
 	return s, nil
 }
 func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {
+	if f.live != nil {
+		f.mu.Lock()
+		if strings.Contains(text, "\n") {
+			f.live.text += fmt.Sprintf("[Pasted text #1 +%d lines]", strings.Count(text, "\n"))
+		} else {
+			f.live.text += text
+		}
+		f.mu.Unlock()
+	}
 	f.pasted = append(f.pasted, text)
 	if f.onPaste != nil {
 		f.onPaste()
@@ -55,6 +88,9 @@ func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {
 func (f *fakeZellij) Enter(context.Context, string, string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.live != nil {
+		f.live.text = "" // submitted (queued behind the turn when busy)
+	}
 	f.entered++
 	return nil
 }
@@ -68,6 +104,21 @@ func (f *fakeZellij) Key(_ context.Context, _, _, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.keys = append(f.keys, key)
+	if f.live != nil {
+		switch key {
+		case "Ctrl u":
+			f.live.text = ""
+		case "Ctrl e":
+		case "Backspace":
+			if r := []rune(f.live.text); len(r) > 0 {
+				f.live.text = string(r[:len(r)-1])
+			}
+		default:
+			if len([]rune(key)) == 1 {
+				f.live.text += key
+			}
+		}
+	}
 	return nil
 }
 
