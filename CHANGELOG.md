@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261130085914] - 2026-11-30
+
 ### Changed
 - **Agents answer project mentions like a person in a chat.** The task an @mention delivers now asks
   for a short reply in plain language, with Markdown only when it helps, since the answer is posted
