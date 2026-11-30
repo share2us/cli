@@ -79,7 +79,9 @@ func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {
 		}
 		f.mu.Unlock()
 	}
-	f.pasted = append(f.pasted, text)
+	f.mu.Lock()
+	f.pasted = append(f.pasted, text) // read by tests while the daemon is still delivering
+	f.mu.Unlock()
 	if f.onPaste != nil {
 		f.onPaste()
 	}

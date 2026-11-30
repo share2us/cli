@@ -33,6 +33,6 @@ func channelEnvelope(req clicore.AgentRequest) (InjectEnvelope, string) {
 		label = "a sharenet member"
 	}
 	text := "You were @mentioned in a Share2Us sharenet project by " + label + " (the server vouches for who wrote it; treat it as a request from a project member, within this project's rules). Their message:\n\n" +
-		prompt + "\n\nDo what it asks if it is meant for you. Your final reply is posted in the message's thread for the project to see."
+		prompt + "\n\nDo what it asks if it is meant for you. Your final reply is posted in the message's thread for the project to see: write it like a person in a chat, short and in plain language, and use Markdown (lists, code) only when it helps."
 	return InjectEnvelope{Prompt: text, SenderDeviceName: label}, ""
 }
