@@ -12,6 +12,16 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Changed
+- **A waiting task is no longer stuck behind text you left in the window.** When an agent's
+  open Claude window has unsent text in its input that hasn't changed for 15 seconds, the
+  daemon sets that text aside, types the task in (Claude queues it behind any running turn),
+  and types your text back exactly as it was. Only a one-line draft of up to 200 characters is
+  ever touched; a longer one keeps the task waiting as before. Until your text is back it is
+  kept in a local file (`share2us/draft-stash/` in your config folder, never sent anywhere),
+  and you get a notification if it can't be put back. The hourly typed-delivery limit and
+  paused deliveries still apply.
+
 ## [20261129185230] - 2026-11-29
 
 ### Added

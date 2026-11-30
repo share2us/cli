@@ -58,8 +58,23 @@ func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runne
 		return false
 	}
 	queued := false
+	stash := "" // the owner's stale draft, set aside just before the paste and typed back after
 	if !safeClaudeInput(before) && rt.inputIsOnlySuggestion(ctx, z, pane, req.TargetSessionID, before) {
 		before = "" // Claude's ghost-text suggestion, not anyone's draft: typing replaces it
+	} else if st := parseClaudeScreen(before); !safeClaudeInput(before) && !st.InputEmpty {
+		// The owner's unsent text. Delivered anyway once it has stayed the same for
+		// draftStaleAfter (owner, 2026-11-30); the draft is kept safe and put back.
+		draft, stale := rt.staleDraft(req.TargetSessionID, before)
+		if !stale {
+			rt.noteTypedBlock(req.ID, typedBlockReason(before))
+			return false
+		}
+		if err := saveDraftStash(req.TargetSessionID, draft); err != nil {
+			rt.noteTypedBlock(req.ID, typedBlockReason(before))
+			return false
+		}
+		stash = draft
+		queued = st.Busy
 	} else if !safeClaudeInput(before) {
 		// A turn is running but the input is empty: after a short wait, type it anyway and
 		// let Claude queue it behind the turn (owner, 2026-11-26). Text in the input is
@@ -100,7 +115,20 @@ func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runne
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
 		return false // the hold path sees the cancel and drops it
 	}
+	if stash != "" {
+		// Only now, with every other check passed, is the owner's draft taken out of the input.
+		if !clearClaudeInput(ctx, z, pane) {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+			rt.hub().withdraw(req.TargetSessionID, req.ID)
+			_ = EndTypedGuard(req.TargetSessionID, req.ID)
+			rt.noteTypedBlock(req.ID, "its input holds unsent text that could not be set aside")
+			return false
+		}
+	}
 	if err := z.Paste(ctx, pane.Session, pane.Pane, visible); err != nil {
+		if stash != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
 		return false
@@ -145,8 +173,21 @@ func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runne
 			unverifiedPaste{visible: visible})
 		return true
 	}
+	if stash != "" {
+		rt.putBackDraft(ctx, z, pane, req, stash)
+	}
 	rt.finishTypedInject(ctx, client, deps, req, shown, result, aborted, waited, pane)
 	return true
+}
+
+// putBackDraft types the owner's set-aside draft back into the input. If that can't be done
+// exactly, the draft stays in its local stash file and the owner is told where it is.
+func (rt *Runtime) putBackDraft(ctx context.Context, z zellijDriver, pane resolvedZellijPane, req clicore.AgentRequest, draft string) {
+	if restoreDraft(ctx, z, pane, draft) {
+		dropDraftStash(req.TargetSessionID)
+		return
+	}
+	rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and couldn't be put back. It is saved in "+draftStashPath(req.TargetSessionID)+".")
 }
 
 func safeTerminalText(s string) (string, bool) {
