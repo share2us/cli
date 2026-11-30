@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261130073556] - 2026-11-30
+
 ### Changed
 - **A waiting task is no longer stuck behind text you left in the window.** When an agent's
   open Claude window has unsent text in its input that hasn't changed for 15 seconds, the
