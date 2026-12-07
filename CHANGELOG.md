@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261207164839] - 2026-12-07
+
 ### Fixed
 - **The background service no longer keeps running an old build after you update.** If the program
   was already up to date but the service was still running an older version (for example when the
