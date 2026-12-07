@@ -244,6 +244,9 @@ func (a app) daemonStatus() int {
 		return 3
 	}
 	fmt.Fprintf(a.stdout, "running (pid %d, %s)\n", resp.PID, resp.Version)
+	if cur := clicore.FullVersion(); cur != "dev" && resp.Version != "" && resp.Version != cur {
+		fmt.Fprintf(a.stdout, "  note: this program is %s but the service is still running %s; run `%s daemon restart` (or `%s update`)\n", cur, resp.Version, commandName, commandName)
+	}
 	fmt.Fprintf(a.stdout, "  inbox receive: %s\n", onOff(resp.OwnsInbox))
 	fmt.Fprintf(a.stdout, "  LAN receiver:  %s\n", onOff(resp.OwnsLAN))
 	if daemon.LingerSupported() {

@@ -12,6 +12,13 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Fixed
+- **The background service no longer keeps running an old build after you update.** If the program
+  was already up to date but the service was still running an older version (for example when the
+  first update found it busy), `s2u update` now restarts the service onto the installed build, and
+  `s2u daemon status` tells you when the two versions differ. Before this, an old service kept
+  refusing newer kinds of tasks, such as ShareNet @mentions, with "this hop is unsigned".
+
 ## [20261130085914] - 2026-11-30
 
 ### Changed
