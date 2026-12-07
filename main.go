@@ -1243,6 +1243,11 @@ func (a app) update(ctx context.Context, args []string) int {
 	}
 	if !updateInfo.UpdateAvailable {
 		fmt.Fprintf(a.stdout, "%s is already up to date (%s)%s\n", commandName, updateInfo.LatestVersion, channelNote)
+		// The binary may have been replaced earlier (by a package manager, or by an update that
+		// could not restart a busy daemon) while the background service still runs the old build.
+		if v := clicore.FullVersion(); v != "dev" {
+			a.restartDaemonAfterUpdate(v)
+		}
 		return 0
 	}
 	if updateInfo.Prerelease {

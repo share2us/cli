@@ -107,3 +107,20 @@ func TestUpdateSkipsWhenCurrentOrNotRunning(t *testing.T) {
 		t.Fatalf("no daemon: out %q", out)
 	}
 }
+
+// `s2u update` that finds nothing to download must still bring a stale daemon up to the
+// installed build (found 2026-12-07: binary 20261130085914, daemon still 20261015164602).
+func TestRestartWhenDaemonOlderThanInstalledBinary(t *testing.T) {
+	f := &fakeDaemon{version: "20260101000000", active: true}
+	f.install(t)
+	out, _ := runRestart(t)
+	if f.restarts != 1 || !strings.Contains(out, "Restarted") {
+		t.Fatalf("restarts %d, out %q", f.restarts, out)
+	}
+	f2 := &fakeDaemon{version: "20990101000000", active: true}
+	f2.install(t)
+	runRestart(t)
+	if f2.restarts != 0 {
+		t.Fatalf("an up-to-date daemon was restarted")
+	}
+}
