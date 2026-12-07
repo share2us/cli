@@ -67,7 +67,7 @@ func (a *app) tryLocalDelivery(ctx context.Context, path string, target clicore.
 		// about to happen spends quota that the direct path would not have. One
 		// actionable line, only in the case where the free path was genuinely
 		// available (P1-5, ADR-040).
-		fmt.Fprintf(a.stderr, "%s isn't listening on this network, so the file will be uploaded (this uses your quota).\n", deviceLabelFor(target))
+		fmt.Fprintf(a.stderr, "%s isn't reachable for a direct transfer on your local network, so the file will be uploaded and delivered through your account instead (this uses your quota).\n", deviceLabelFor(target))
 		// NOT "run `s2u receive`". A plain receive auto-generates a passphrase,
 		// and lanshare refuses a passwordless sender against a password-holding
 		// receiver unless that sender is already trusted -- so the obvious advice
