@@ -27,9 +27,9 @@ on:
         type: choice
         options: [beta, stable]
       skip_npm:
-        description: "skip the npm publish (use until npm Trusted Publishing is configured on npmjs.com)"
+        description: "skip the npm publish (default ON, owner 2026-12-08: the npm publisher has an issue; untick to publish to npm again)"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
