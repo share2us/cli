@@ -12,6 +12,13 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Changed
+- **Agents download Share2Us links with the CLI.** The built-in /s2u skill (and the background service's
+  instructions to Claude, Codex and Gemini) now tell agents to fetch an `s.share2.us` link with `s2u <link>`
+  and never open it in a browser or curl it: a curl hit counts as a download, cannot pass a private share's
+  recipient check and spends its download limit. New installs get it from `s2u setup`; existing installs get
+  it when they run `s2u update`, which now refreshes the skill even when the program is already current.
+
 ### Added
 - **`s2u agent auto-approve`.** Tells you where to switch an agent to "run any command without asking"
   (the portal agent profile or the phone app; it is always the owner's choice, never the agent's), and

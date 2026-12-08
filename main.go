@@ -1248,6 +1248,9 @@ func (a app) update(ctx context.Context, args []string) int {
 		if v := clicore.FullVersion(); v != "dev" {
 			a.restartDaemonAfterUpdate(v)
 		}
+		// An install whose program is current can still hold an older /s2u skill (the skill text
+		// ships inside the program): refresh it now, as `update` does after a download.
+		a.skillUpdateHint()
 		return 0
 	}
 	if updateInfo.Prerelease {
