@@ -77,7 +77,7 @@ func AppendHop(r HopRecord) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return renameReplace(tmp, path)
 }
 
 // LoadHops returns the logged hops, oldest first; the newest n when n > 0.

@@ -480,6 +480,9 @@ func (rt *Runtime) agentReceiveLoop(ctx context.Context, client AgentClient, run
 	}
 }
 
+// codexUnboundMsg is what the sender sees when the targeted Codex session is no longer bound.
+const codexUnboundMsg = "This Codex session was unbound from Share2Us, so it no longer receives tasks. Bind it again on that machine (s2u agent bind) and send the task again."
+
 func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner AgentRunner, deps Deps, req clicore.AgentRequest) {
 	rt.noteTaskProject(req.ID, req.ProjectID, req.ProjectSecure)
 	if req.Tool != runner.Tool() {
@@ -585,6 +588,15 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 					binding, bound = BindingForSession(list, s.SessionID)
 				}
 			}
+		}
+	}
+	// An unbound Codex session is no agent any more: fail the task instead of running it (or
+	// answering "done" with a notice). Claude and Gemini keep their existing behaviour.
+	if req.Tool == "codex" && !bound {
+		if list, lerr := LoadBindings(); lerr == nil && !IsBound(list, cwd, "codex") {
+			deps.logf("agent-bridge: refusing inject %s: codex session %s is not bound", req.ID, req.TargetSessionID)
+			_ = client.AgentReportResult(ctx, req.ID, "failed", codexUnboundMsg)
+			return
 		}
 	}
 	// A delivered file (ADR-036 P4b): download the ciphertext, open its content

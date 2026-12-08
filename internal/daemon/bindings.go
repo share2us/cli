@@ -314,7 +314,7 @@ func saveBindings(list []Binding) error {
 	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return renameReplace(tmp, path)
 }
 
 // IsBound reports whether sessions of this tool in this project may be

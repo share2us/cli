@@ -43,7 +43,7 @@ func TestCodexHookArgsAndEnv(t *testing.T) {
 			t.Fatalf("config %s lacks %s", cfg, want)
 		}
 	}
-	args := buildCodexInjectArgs("sess", "do it", "workspace-write", []string{"--dangerously-bypass-hook-trust", "-c", cfg})
+	args := buildCodexInjectArgs("sess", "do it", "workspace-write", []string{"--dangerously-bypass-hook-trust", "-c", cfg}, "")
 	if n := len(args); args[n-2] != "sess" || args[n-1] != "do it" || !slices.Contains(args, "approval_policy=never") || !slices.Contains(args, cfg) {
 		t.Fatalf("args %v", args)
 	}

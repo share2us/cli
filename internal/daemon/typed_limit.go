@@ -98,7 +98,7 @@ func reserveTypedDeliveryAt(path, session string, now time.Time) (count int, rea
 	if err := tmp.Close(); err != nil {
 		return 0, "", err
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := renameReplace(tmp.Name(), path); err != nil {
 		return 0, "", err
 	}
 	return len(usage[session]), "", nil
