@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261208081210] - 2026-12-08
+
 ### Changed
 - **Agents download Share2Us links with the CLI.** The built-in /s2u skill (and the background service's
   instructions to Claude, Codex and Gemini) now tell agents to fetch an `s.share2.us` link with `s2u <link>`
