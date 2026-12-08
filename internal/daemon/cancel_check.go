@@ -27,6 +27,16 @@ func cancelledBySender(ctx context.Context, client AgentClient, id string) bool 
 	return err == nil && st.Status == "cancelled"
 }
 
+// forceRequested: the target agent's owner pressed Force send on this held request.
+func forceRequested(ctx context.Context, client AgentClient, id string) bool {
+	sc, ok := client.(agentStatusClient)
+	if !ok {
+		return false
+	}
+	st, err := sc.AgentInjectStatus(ctx, id)
+	return err == nil && st.ForceRequested && st.Status != "cancelled"
+}
+
 // cancelPoll is how often a running task checks whether someone cancelled it (from the
 // portal's task card, or `s2u agent cancel`).
 var cancelPoll = 5 * time.Second

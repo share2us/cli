@@ -12,6 +12,13 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+- **Force send.** When a message to your agent is held ("Waiting: the session is busy ..."), its card in
+  the portal or the phone app now has a **Force send** button (only you, the agent's owner, see it).
+  It types the message into the window at once and presses Enter twice, even if Claude is busy or an
+  earlier message is still open. It never types into a permission dialog, and text you had half-typed
+  is set aside and put back as before.
+
 ### Fixed
 - **A second message no longer waits on an idle window.** The first ShareNet message went straight into a
   Claude window, but the next one was held with "Waiting: the session is busy" for up to 5 minutes even

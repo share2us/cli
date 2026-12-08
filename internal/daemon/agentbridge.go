@@ -839,7 +839,7 @@ func (rt *Runtime) holdInjectState(ctx context.Context, client AgentClient, runn
 				if binding, ok := BindingForSession(list, req.TargetSessionID); ok {
 					if sessions, err := runner.Discover(ctx); err == nil {
 						for _, session := range sessions {
-							if session.SessionID == req.TargetSessionID && session.Live && rt.tryTypedInject(ctx, client, runner, deps, req, binding, session, shown, prompt, senderName, cwd, time.Since(began)) {
+							if session.SessionID == req.TargetSessionID && session.Live && rt.typedInject(ctx, client, runner, deps, req, binding, session, shown, prompt, senderName, cwd, time.Since(began), forceRequested(ctx, client, req.ID)) {
 								return
 							}
 							if why := rt.takeTypedBlock(req.ID); why != "" && why != lastBlock {
