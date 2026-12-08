@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261208064739] - 2026-12-08
+
 ### Added
 - **`s2u agent auto-approve`.** Tells you where to switch an agent to "run any command without asking"
   (the portal agent profile or the phone app; it is always the owner's choice, never the agent's), and
