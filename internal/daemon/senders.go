@@ -138,7 +138,7 @@ func (s *SenderPins) save(st senderStore, now time.Time) error {
 	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	return renameReplace(tmp, s.path)
 }
 
 // VerifyDelivered decides whether a delivered hop may run on this machine. It

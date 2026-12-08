@@ -68,7 +68,7 @@ func writeTerminalGuard(session, kind string, record terminalGuardRecord) error 
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	return renameReplace(tmp.Name(), path)
 }
 
 func readTerminalGuard(session, kind string) (terminalGuardRecord, bool) {

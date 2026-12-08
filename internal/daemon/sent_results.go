@@ -145,7 +145,7 @@ func appendSentResults(add []SentResult) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	return renameReplace(tmp.Name(), path)
 }
 
 // watchSentResults collects final states of requests this device sent.
