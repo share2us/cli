@@ -53,6 +53,8 @@ func (a app) agent(ctx context.Context, args []string) int {
 		return a.agentAdd(ctx, args[1:])
 	case "approvals":
 		return a.agentApprovals()
+	case "auto-approve":
+		return a.agentAutoApprove(ctx, args[1:])
 	case "grants":
 		return a.agentGrants(ctx, args[1:])
 	case "pause", "disable", "resume", "enable":
@@ -125,6 +127,7 @@ func (a app) agentUsage() int {
 	fmt.Fprintf(a.stderr, "  project <project-id>                       a project's reachable member agents\n")
 	fmt.Fprintf(a.stderr, "  status <request-id> [--json]               status, timing and result of a sent request\n")
 	fmt.Fprintf(a.stderr, "  approvals                                  where blocked actions are approved (the portal)\n")
+	fmt.Fprintf(a.stderr, "  auto-approve [--ask [--for 15m|--always]]  let an agent run any command without asking (your owner turns it on)\n")
 	fmt.Fprintf(a.stderr, "  consent request --summary TEXT [--details FILE] [--commands P,P] [--wait]\n                                             ask your owner for an OK (they answer in the portal)\n  consent wait <id>                          wait for that answer (exit 0 yes, 1 no, 2 expired)\n")
 	fmt.Fprintf(a.stderr, "  grants [revoke <id>]                       permissions your agents on this device hold\n")
 	fmt.Fprintf(a.stderr, "  pause|resume [--project DIR]               do not disturb: hold incoming prompts for the agent\n                                             bound here (default: this folder) until resumed\n")

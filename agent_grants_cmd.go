@@ -27,6 +27,7 @@ func portalApprovalsURL() string {
 func (a app) agentApprovals() int {
 	fmt.Fprintf(a.stdout, "Requests from your agents to run blocked actions are decided in the portal (signed in): %s\n", portalApprovalsURL())
 	fmt.Fprintf(a.stdout, "Permissions your agents hold now: %s agent grants\n", commandName)
+	fmt.Fprintf(a.stdout, "To stop being asked for one agent: %s agent auto-approve\n", commandName)
 	return 0
 }
 

@@ -59,10 +59,12 @@ func (rt *Runtime) consentRequestOp(ctx context.Context, args map[string]string)
 		}
 	}
 	minutes, _ := strconv.Atoi(args["expires_minutes"])
+	autoMinutes, _ := strconv.Atoi(args["auto_approve_minutes"])
 	summary := strings.TrimSpace(args["summary"])
 	id, url, created, err := cc.RequestConsent(ctx, clicore.ConsentRequest{
 		AgentID: b.AgentID, SessionID: session, RequestID: requestID, SenderLabel: sender,
 		Summary: summary, Details: args["details"], Commands: commands, ExpiresMinutes: minutes,
+		AutoApproveMode: args["auto_approve_mode"], AutoApproveMinutes: autoMinutes,
 	})
 	if err != nil {
 		return daemonctl.Response{Err: err.Error()}

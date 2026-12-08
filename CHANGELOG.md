@@ -13,6 +13,10 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 ## [Unreleased]
 
 ### Added
+- **`s2u agent auto-approve`.** Tells you where to switch an agent to "run any command without asking"
+  (the portal agent profile or the phone app; it is always the owner's choice, never the agent's), and
+  `s2u agent auto-approve --ask [--for 15m | --always]`, run inside the agent session, asks the owner to
+  turn it on: they get a push, email and portal request worded by Share2Us, and approving switches it on.
 - **Force send.** When a message to your agent is held ("Waiting: the session is busy ..."), its card in
   the portal or the phone app now has a **Force send** button (only you, the agent's owner, see it).
   It types the message into the window at once and presses Enter twice, even if Claude is busy or an
