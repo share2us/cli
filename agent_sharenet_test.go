@@ -18,7 +18,7 @@ import (
 func sharenetServer(t *testing.T) *clicore.Client {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/sharenets", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"sharenets":[{"id":"net-1","name":"Butterpos"}]}`)
+		fmt.Fprint(w, `{"sharenets":[{"id":"net-1","name":"Butterpos"},{"id":"net-2","name":"Team ProDevOps"},{"id":"net-3","name":"acme.io"}]}`)
 	})
 	mux.HandleFunc("/v1/sharenets/net-1/projects", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"projects":[{"id":"p-api","sharenet_id":"net-1","name":"api"},{"id":"p-web","sharenet_id":"net-1","name":"web"},{"id":"p-locked","sharenet_id":"net-1","name":"locked"}]}`)
@@ -32,6 +32,14 @@ func sharenetServer(t *testing.T) *clicore.Client {
 		w.WriteHeader(http.StatusForbidden)
 		fmt.Fprint(w, `{"error":{"code":"forbidden","message":"not a member"}}`)
 	})
+	mux.HandleFunc("/v1/sharenets/net-2/projects", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"projects":[{"id":"p-oc","sharenet_id":"net-2","name":"core"}]}`)
+	})
+	mux.HandleFunc("/v1/sharenets/net-3/projects", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"projects":[{"id":"p-io","sharenet_id":"net-3","name":"web"}]}`)
+	})
+	mux.HandleFunc("/v1/agent/projects/p-oc/agents", agents(`{"agents":[{"agent_id":"agt_OC00000000000000001","function":"oc","status":"available"}]}`))
+	mux.HandleFunc("/v1/agent/projects/p-io/agents", agents(`{"agents":[{"agent_id":"agt_IO00000000000000001","function":"bot","status":"available"}]}`))
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return clicore.NewClient(srv.URL, "tok")
@@ -74,5 +82,46 @@ func TestSharenetShowListsAgentsWithAddresses(t *testing.T) {
 	}
 	if _, err := a.resolveSharenet(context.Background(), c, "nope"); err == nil {
 		t.Fatal("unknown sharenet resolved")
+	}
+}
+
+func TestResolveSharenetAddressNamesWithSpacesAndDots(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a := app{}
+	c := sharenetServer(t)
+	for _, tc := range []struct{ to, pid, agent string }{
+		{"Team ProDevOps.oc", "p-oc", "oc"},
+		{"team prodevops.core.oc", "p-oc", "oc"},
+		{"net-2.oc", "p-oc", "oc"},
+		{"acme.io.bot", "p-io", "bot"},
+		{"ACME.io.web.bot", "p-io", "bot"},
+		{"butterpos.deployer", "p-api", "deployer"},
+	} {
+		pid, agent, ok, err := a.resolveSharenetAddress(context.Background(), c, tc.to)
+		if err != nil || !ok || pid != tc.pid || agent != tc.agent {
+			t.Errorf("%q: %q %q %v %v", tc.to, pid, agent, ok, err)
+		}
+	}
+	if _, _, ok, _ := a.resolveSharenetAddress(context.Background(), c, "acme.nope.x.y.bot"); ok {
+		t.Error("too many parts must not resolve")
+	}
+}
+
+func TestJoinAddressWords(t *testing.T) {
+	for _, tc := range []struct {
+		args  []string
+		start int
+		want  string
+		last  int
+	}{
+		{[]string{"--to", "Team", "ProDevOps.oc", "--prompt", "x"}, 1, "Team ProDevOps.oc", 2},
+		{[]string{"--to", "solo", "--prompt", "x"}, 1, "solo", 1},
+		{[]string{"--to"}, 1, "", 0},
+		{[]string{"--to", "a", "b", "c"}, 1, "a b c", 3},
+	} {
+		got, last := joinAddressWords(tc.args, tc.start)
+		if got != tc.want || last != tc.last {
+			t.Errorf("%v: got %q,%d want %q,%d", tc.args, got, last, tc.want, tc.last)
+		}
 	}
 }

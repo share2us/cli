@@ -12,6 +12,11 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Fixed
+- **`s2u agent send --to` accepts sharenet names with spaces or dots.** `--to Team ProDevOps.oc` no longer fails
+  with "unknown flag" when the name is not quoted, and a sharenet whose name contains a dot (`acme.io.bot`)
+  now resolves to the right sharenet instead of being split at the first dot.
+
 ## [20261208081210] - 2026-12-08
 
 ### Changed
