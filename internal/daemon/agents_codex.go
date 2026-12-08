@@ -5,8 +5,10 @@ package daemon
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -189,17 +191,74 @@ func RunCodexInject(ctx context.Context, sessionID, cwd, prompt string, forceRes
 	}
 	cctx, cancel := context.WithTimeout(ctx, injectRunTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "codex", buildCodexInjectArgs(sessionID, prompt, codexSandbox(priv), codexHookArgs())...)
+	// The answer is read from --output-last-message, never from the terminal stream:
+	// `codex exec` prints its startup banner (and progress) on stderr, and taking the
+	// combined output made the banner line the "result".
+	outDir, derr := os.MkdirTemp("", "s2u-codex-")
+	if derr != nil {
+		return "", derr
+	}
+	defer os.RemoveAll(outDir)
+	lastMsg := filepath.Join(outDir, "last-message.txt")
+	cmd := exec.CommandContext(cctx, "codex", buildCodexInjectArgs(sessionID, prompt, codexSandbox(priv), codexHookArgs(), lastMsg)...)
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
 	SetAgentEnv(cmd, cwd) // also strips an inherited value when cwd is empty
 	cmd.Env = codexGuardEnv(cmd.Env, cwd, sessionID, forceRestricted)
-	out, err := cmd.CombinedOutput()
-	if err != nil && strings.Contains(string(out), "already has an active writer") {
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err != nil && strings.Contains(stdout.String()+stderr.String(), "already has an active writer") {
 		return codexOpenWindowMsg(sessionID), err
 	}
-	return string(out), err
+	written, _ := os.ReadFile(lastMsg)
+	return codexAnswer(string(written), stdout.String(), stderr.String(), err)
+}
+
+// codexBannerPrefix starts the header `codex exec` prints before anything else.
+const codexBannerPrefix = "OpenAI Codex v"
+
+// codexAnswer picks the reply from a finished `codex exec resume`: the last-message file
+// first, then stdout (where codex prints the final message when it is not a terminal).
+// A banner, or nothing, is never an answer: that is a retryable failure, not a "done".
+func codexAnswer(lastMessage, stdout, stderr string, runErr error) (string, error) {
+	for _, c := range []string{lastMessage, stdout} {
+		c = strings.TrimSpace(c)
+		if c != "" && !strings.HasPrefix(c, codexBannerPrefix) {
+			return c, runErr
+		}
+	}
+	if runErr != nil {
+		// Failed run: surface codex's own error text, minus the startup header.
+		if tail := codexErrorTail(stderr); tail != "" {
+			return tail, runErr
+		}
+		return "", runErr
+	}
+	return "", errCodexNoAnswer
+}
+
+// errCodexNoAnswer: codex exited cleanly but wrote no answer we can read.
+var errCodexNoAnswer = errors.New("Codex finished but its answer could not be read (only its startup header came back). Send the task again.")
+
+// codexErrorTail drops the startup banner block and keeps the last few lines of stderr.
+func codexErrorTail(stderr string) string {
+	var keep []string
+	for _, l := range strings.Split(stderr, "\n") {
+		l = strings.TrimRight(l, " \r")
+		if l == "" || strings.HasPrefix(l, codexBannerPrefix) || strings.HasPrefix(l, "--------") ||
+			strings.HasPrefix(l, "workdir:") || strings.HasPrefix(l, "model:") || strings.HasPrefix(l, "provider:") ||
+			strings.HasPrefix(l, "approval:") || strings.HasPrefix(l, "sandbox:") || strings.HasPrefix(l, "reasoning ") ||
+			strings.HasPrefix(l, "session id:") {
+			continue
+		}
+		keep = append(keep, l)
+	}
+	if len(keep) > 8 {
+		keep = keep[len(keep)-8:]
+	}
+	return strings.Join(keep, "\n")
 }
 
 // codexOpenWindowMsg: the session is open in a plain `codex` window, which owns it; a
@@ -216,7 +275,7 @@ func codexOpenWindowMsg(sessionID string) string {
 // --skip-git-repo-check keeps injection working in a project that is not a git
 // repo (codex otherwise refuses headlessly).
 // guard is the owner-approval hook (codexHookArgs), empty when this Codex can't run it.
-func buildCodexInjectArgs(sessionID, prompt, sandbox string, guard []string) []string {
+func buildCodexInjectArgs(sessionID, prompt, sandbox string, guard []string, lastMessageFile string) []string {
 	args := []string{
 		"exec", "resume",
 		"-c", "sandbox_mode=" + sandbox,
@@ -227,6 +286,9 @@ func buildCodexInjectArgs(sessionID, prompt, sandbox string, guard []string) []s
 		"--skip-git-repo-check",
 	}
 	args = append(args, guard...)
+	if lastMessageFile != "" {
+		args = append(args, "--output-last-message", lastMessageFile)
+	}
 	return append(args, sessionID, prompt)
 }
 

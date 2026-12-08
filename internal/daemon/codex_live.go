@@ -268,6 +268,13 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 			case <-ctx.Done():
 				return
 			case reply := <-done:
+				if strings.TrimSpace(reply) == "" {
+					// The turn ended with no readable answer: not a "done".
+					hop.Status = "failed"
+					_ = AppendHop(hop)
+					_ = client.AgentReportResult(ctx, req.ID, "failed", "The Codex window finished the turn but gave no readable answer. Send the task again.")
+					return
+				}
 				hop.Status = "done"
 				_ = AppendHop(hop)
 				if len(reply) > maxReportedResult {

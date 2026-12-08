@@ -4,11 +4,15 @@
 package daemon
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	clicore "github.com/share2us/cli-core"
 )
 
 // writeRollout drops a rollout file with the given header + body lines and mtime.
@@ -80,7 +84,7 @@ func TestDiscoverCodexMissingRoot(t *testing.T) {
 }
 
 func TestBuildCodexInjectArgs(t *testing.T) {
-	args := buildCodexInjectArgs("sess-9", "do it", codexSandbox(PrivilegeStandard), nil)
+	args := buildCodexInjectArgs("sess-9", "do it", codexSandbox(PrivilegeStandard), nil, "/tmp/x/last.txt")
 	joined := strings.Join(args, " ")
 	if !strings.HasPrefix(joined, "exec resume") {
 		t.Fatalf("must use exec resume: %v", args)
@@ -176,5 +180,59 @@ func TestDiscoverCodexSkipsSubagentRollouts(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].SessionID != "parent" || got[0].Name != "real work" {
 		t.Fatalf("want only the parent session, got %+v", got)
+	}
+}
+
+func TestBuildCodexInjectArgsLastMessageFile(t *testing.T) {
+	args := buildCodexInjectArgs("s", "p", "workspace-write", nil, "/tmp/x/last.txt")
+	if !strings.Contains(strings.Join(args, " "), "--output-last-message /tmp/x/last.txt") {
+		t.Fatalf("the answer must come from --output-last-message: %v", args)
+	}
+}
+
+const codexBannerSample = "OpenAI Codex v0.174.0 (research preview)\n--------\nworkdir: /w\nmodel: gpt\n--------\n"
+
+func TestCodexAnswerNeverTakesBanner(t *testing.T) {
+	// The answer file wins over everything.
+	if got, err := codexAnswer("All green.\n", codexBannerSample, codexBannerSample, nil); err != nil || got != "All green." {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	// stdout carries the answer when the file is missing.
+	if got, err := codexAnswer("", "status: ok", codexBannerSample, nil); err != nil || got != "status: ok" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	// Only a banner on stdout: a failure, not a result.
+	if got, err := codexAnswer("", codexBannerSample, codexBannerSample, nil); err == nil || got != "" {
+		t.Fatalf("a banner must not be a result: %q, %v", got, err)
+	}
+	// Nothing at all.
+	if _, err := codexAnswer("", "", "", nil); err == nil {
+		t.Fatal("empty output must fail")
+	}
+}
+
+func TestCodexAnswerFailedRunDropsBanner(t *testing.T) {
+	got, err := codexAnswer("", "", codexBannerSample+"ERROR: session not found\n", errors.New("exit status 1"))
+	if err == nil || got != "ERROR: session not found" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+type codexFakeRunner struct{ fakeRunner }
+
+func (*codexFakeRunner) Tool() string { return "codex" }
+
+// An unbound Codex session fails the task with the unbound message; it never runs and is never "done".
+func TestHandleInjectUnboundCodexFails(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	c := &fakeAgentClient{}
+	r := &codexFakeRunner{fakeRunner{out: "ran", project: t.TempDir()}}
+	rt().handleInject(context.Background(), c, r, keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-1", Tool: "codex", TargetSessionID: "s1", SealedPrompt: "x"}))
+	if r.ranSID != "" {
+		t.Fatal("an unbound session must not run the task")
+	}
+	if len(c.reports) != 1 || c.reports[0][0] != "failed" || !strings.Contains(c.reports[0][1], "unbound from Share2Us") {
+		t.Fatalf("reports = %v, want a single failed with the unbound message", c.reports)
 	}
 }
