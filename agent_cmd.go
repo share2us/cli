@@ -561,10 +561,9 @@ func (a app) agentSend(ctx context.Context, args []string) int {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--agent", "--to":
-			i++
-			if i < len(args) {
-				agentID = args[i]
-			}
+			// An unquoted multi-word sharenet name ("Team ProDevOps.oc") arrives as several
+			// args: join the following non-flag words with spaces.
+			agentID, i = joinAddressWords(args, i+1)
 		case "--device":
 			i++
 			if i < len(args) {
@@ -750,23 +749,45 @@ func (a app) agentSend(ctx context.Context, args []string) int {
 	return 0
 }
 
+// joinAddressWords joins args[start:] up to the next flag (an arg starting with "-") with
+// single spaces and returns the value plus the index of its last word.
+func joinAddressWords(args []string, start int) (string, int) {
+	if start >= len(args) {
+		return "", len(args) - 1
+	}
+	end := start + 1
+	for end < len(args) && !strings.HasPrefix(args[end], "-") {
+		end++
+	}
+	return strings.Join(args[start:end], " "), end - 1
+}
+
 // resolveSharenetAddress turns "sharenet.agent" (or "sharenet.project.agent") into a
 // project id and an agent query. ok=false when the text before the first dot isn't one of
 // the caller's sharenets: it is then an ordinary agent name.
 func (a app) resolveSharenetAddress(ctx context.Context, client *clicore.Client, to string) (projectID, agent string, ok bool, err error) {
 	parts := strings.Split(strings.TrimSpace(to), ".")
-	if len(parts) < 2 || len(parts) > 3 || parts[0] == "" || parts[len(parts)-1] == "" {
+	if len(parts) < 2 || parts[0] == "" || parts[len(parts)-1] == "" {
 		return "", "", false, nil
 	}
 	nets, lerr := client.ListSharenets(ctx)
 	if lerr != nil {
 		return "", "", false, nil
 	}
+	// The sharenet name may itself contain dots: take the longest prefix that names one of
+	// the caller's sharenets, leaving "agent" or "project.agent" after it.
 	var net *clicore.SharenetSummary
-	for i := range nets {
-		if strings.EqualFold(nets[i].Name, parts[0]) || nets[i].ID == parts[0] {
-			net = &nets[i]
-			break
+	for k := len(parts) - 1; k >= 1 && net == nil; k-- {
+		if len(parts)-k > 2 {
+			break // at most project.agent may remain
+		}
+		prefix := strings.Join(parts[:k], ".")
+		for i := range nets {
+			if strings.EqualFold(nets[i].Name, prefix) || nets[i].ID == prefix {
+				net = &nets[i]
+				parts = append([]string{prefix}, parts[k:]...)
+				break
+			}
 		}
 	}
 	if net == nil {
