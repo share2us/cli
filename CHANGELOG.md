@@ -25,6 +25,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
   now resolves to the right sharenet instead of being split at the first dot.
 - **The background service's saved state no longer fails to save on Windows** when another part of the service is reading
   it at the same moment ("Access is denied"); the write is retried briefly.
+- **A cancelled task no longer sometimes fails to interrupt the agent window on Windows.** Reading the window's saved state while it was
+  being updated looked like "the window closed"; that read is now retried briefly.
 
 ## [20261208081210] - 2026-12-08
 
