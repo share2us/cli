@@ -23,16 +23,24 @@ func TestTypedDeliveryCapCooldownAndRestart(t *testing.T) {
 		reason string
 	}{
 		{0, 1, ""},
-		{time.Minute, 1, "cooldown active"},
-		{5 * time.Minute, 2, ""},
-		{10 * time.Minute, 3, ""},
-		{20 * time.Minute, 3, "hourly cap reached"},
-		{time.Hour, 3, ""}, // first entry aged out; restart still enforces the others
+		{time.Minute, 2, ""}, // no cooldown: a follow-up is typed and queued at once (owner 2026-12-07)
 	} {
 		count, reason, err := reserveTypedDeliveryAt(path, "session-1", start.Add(tc.at))
 		if err != nil || count != tc.count || reason != tc.reason {
 			t.Errorf("at %s: count=%d reason=%q err=%v, want %d %q", tc.at, count, reason, err, tc.count, tc.reason)
 		}
+	}
+	// The hourly cap is only a backstop against a runaway sender.
+	for i := 2; i < typedDeliveryCap; i++ {
+		if _, reason, err := reserveTypedDeliveryAt(path, "session-1", start.Add(2*time.Minute)); err != nil || reason != "" {
+			t.Fatalf("delivery %d: reason=%q err=%v", i+1, reason, err)
+		}
+	}
+	if _, reason, _ := reserveTypedDeliveryAt(path, "session-1", start.Add(3*time.Minute)); reason != "hourly cap reached" {
+		t.Errorf("over the cap: reason=%q", reason)
+	}
+	if count, _, _ := reserveTypedDeliveryAt(path, "session-1", start.Add(time.Hour+time.Minute)); count == 0 {
+		t.Error("entries did not age out of the window")
 	}
 	if count, reason, err := reserveTypedDeliveryAt(path, "session-2", start.Add(time.Minute)); err != nil || count != 1 || reason != "" {
 		t.Errorf("another session: count=%d reason=%q err=%v", count, reason, err)
@@ -83,19 +91,21 @@ func TestTypedDeliveryCountsReachedInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A pre-existing recent delivery makes this request wait instead of typing.
-	if _, reason, err := reserveTypedDeliveryAt(usagePath, "win-1", time.Now()); err != nil || reason != "" {
-		t.Fatalf("seed counter: reason=%q err=%v", reason, err)
+	// An hour already full of deliveries (the backstop cap) makes this request wait instead of typing.
+	for i := 0; i < typedDeliveryCap; i++ {
+		if _, reason, err := reserveTypedDeliveryAt(usagePath, "win-1", time.Now()); err != nil || reason != "" {
+			t.Fatalf("seed counter: reason=%q err=%v", reason, err)
+		}
 	}
 	if runtime.tryTypedInject(context.Background(), &fakeAgentClient{}, typedRunner(dir), keyedDeps(), req, b,
 		DiscoveredSession{SessionID: "win-1", Tool: "claude", Project: dir, PID: 123, Status: "available", Live: true}, "read only", "read only", "sender", dir, 0) {
-		t.Fatal("cooldown accepted a second typed prompt")
+		t.Fatal("the hourly cap accepted another typed prompt")
 	}
 	if len(z.pasted) != 0 || z.enters() != 0 {
-		t.Fatalf("cooldown touched pane: pasted=%v entered=%d", z.pasted, z.enters())
+		t.Fatalf("the hourly cap touched pane: pasted=%v entered=%d", z.pasted, z.enters())
 	}
 	if got := TypedGuardRequest("win-1"); strings.Contains(got, "req-count") {
-		t.Fatalf("cooldown left a guard marker for %q", got)
+		t.Fatalf("the hourly cap left a guard marker for %q", got)
 	}
 }
 

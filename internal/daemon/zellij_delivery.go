@@ -91,6 +91,8 @@ func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runne
 	}
 	result, aborted, accepted := rt.hub().beginTypedForProcess(req.TargetSessionID, ChannelDelivery{RequestID: req.ID, From: req.SenderDeviceID, Strict: strict}, session.PID)
 	if !accepted {
+		// One hop is guarded per window at a time: the next is typed as soon as it finishes.
+		rt.noteTypedBlock(req.ID, "the previous message to this session is still being worked on")
 		return false
 	}
 	if err := beginTypedGuard(req.TargetSessionID, req.ID, session.PID, queued); err != nil {
@@ -102,6 +104,9 @@ func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runne
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
 		deps.logf("agent-bridge: typed delivery paused for %s: %s %v", req.TargetSessionID, limitReason, limitErr)
+		if limitReason != "" {
+			rt.noteTypedBlock(req.ID, "typing into the window is rate limited here ("+limitReason+")")
+		}
 		return false
 	}
 	visible := deliveredPromptText(req, senderName, prompt)

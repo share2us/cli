@@ -69,7 +69,7 @@ func TestLiveS2UClaudeHopIsTypedAndReported(t *testing.T) {
 	if z.enters() != 1 || r.ran != 0 {
 		t.Fatalf("Enter=%d headless runs=%d", z.enters(), r.ran)
 	}
-	if len(notice.msgs) != 1 || !strings.Contains(notice.msgs[0], "1/3 typed deliveries this hour") {
+	if len(notice.msgs) != 1 || !strings.Contains(notice.msgs[0], "1/30 typed deliveries this hour") {
 		t.Fatalf("desktop typed-delivery count notice = %v", notice.msgs)
 	}
 	filePath := filepath.Join(dir, ".s2u-inbox", "note.txt")

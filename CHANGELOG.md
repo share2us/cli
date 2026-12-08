@@ -12,6 +12,13 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Fixed
+- **A second message no longer waits on an idle window.** The first ShareNet message went straight into a
+  Claude window, but the next one was held with "Waiting: the session is busy" for up to 5 minutes even
+  though the window was idle and empty. Typed delivery had a 5-minute cooldown (and 3 per hour);
+  the cooldown is gone and the hourly limit is now 30. When typing is held for another reason, the
+  status now says why (a previous message still open, or the hourly limit) instead of "busy".
+
 ## [20261207164839] - 2026-12-07
 
 ### Fixed
