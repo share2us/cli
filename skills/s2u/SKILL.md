@@ -45,6 +45,7 @@ matching row. With no command, or `help`, print this table and the output of
 | `join <code>` | Join a sharenet project with this session: the user types `! s2u agent join <code>`. |
 | **Files** | |
 | `share <file> [flags]` | Upload a file and print its link: `s2u <file> [--expires 24h] [--password] [--one-time]`. Write text to a file first to share it. |
+| `get <link>` (or just a link) | The user gives a Share2Us share link (`https://s.share2.us/...`): download it with `s2u <link>` (saves to the current folder; `--output PATH` picks where; `s2u pull <link>` for a file shared with the signed-in user). **Never** open it in a browser and never `curl`/`wget`/fetch it: the redirect counts as a download, a private share needs the signed-in recipient, and each hit spends the share's download limit. If it says you are not signed in, the user types `! s2u login`. |
 | `shares` | The user's shares: `s2u ls`. `revoke <id>`: `s2u revoke <id>` (only when the user asked). |
 | `receive` | Files sent to this device: `s2u receive`. |
 | `devices` | The owner's devices and whether they can receive: `s2u devices`. |

@@ -64,3 +64,37 @@ func TestAgentSkillInstallsForNamedTools(t *testing.T) {
 		t.Fatal("installed for a tool that wasn't named")
 	}
 }
+
+// Share links (owner 2026-12-08): agents must fetch an s.share2.us link with the CLI, never a
+// browser or curl. The rule lives in the embedded skill and the channel instructions, and an
+// existing install holding the previous skill text is refreshed by update (also when already current).
+func TestSkillSaysToDownloadShareLinksWithTheCLI(t *testing.T) {
+	body := string(skillContent(skillTargets[0]))
+	for _, want := range []string{"s2u <link>", "s.share2.us", "curl", "browser"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("skill lacks %q", want)
+		}
+	}
+	if !strings.Contains(skillDescription, "s.share2.us") {
+		t.Error("the skill description would not load the skill for a share link")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	path, err := installClaudeSkill()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An older managed skill (marker present, other text) counts as outdated and is rewritten.
+	old := "<!-- " + skillManagedMarker + ": the Share2Us CLI rewrites this file; delete this line to keep your own edits. -->\n---\nname: s2u\n---\nold text"
+	_ = os.WriteFile(path, []byte(old), 0o644)
+	if skillState(skillTargets[0]) != "outdated" {
+		t.Fatalf("an older managed skill is %q, want outdated", skillState(skillTargets[0]))
+	}
+	if _, err := installSkill(skillTargets[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); !bytes.Contains(got, []byte("s2u <link>")) {
+		t.Fatal("the refreshed skill still lacks the share-link rule")
+	}
+}

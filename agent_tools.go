@@ -291,7 +291,7 @@ var s2uSkillBody []byte
 
 const skillManagedMarker = "share2us-managed"
 
-const skillDescription = "Talk to other coding agents and share files through Share2Us: list reachable agents, send or ask an agent on another machine or project (e.g. \"ask homelab to...\"), check or cancel a request, read results, share a file as a link."
+const skillDescription = "Talk to other coding agents and share files through Share2Us: list agents, send or ask an agent on another machine or project, check or cancel a request, share a file as a link. Use it for any s.share2.us link too: download with s2u, never curl or a browser."
 
 // skillTarget is one agent tool that loads Agent Skills (SKILL.md folders).
 type skillTarget struct {

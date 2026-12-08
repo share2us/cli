@@ -48,7 +48,8 @@ const channelInstructions = "Share2Us requests arrive as <channel source=\"share
 	"To hand work to another agent (another of your owner's machines or a project member), use list_agents and send_to_agent; " +
 	"the result comes back to this session as a kind=\"result\" event, so don't poll for it. " +
 	"Sharenet channels (shared workspaces) can be read with channel_read and, when your owner asks, posted to with channel_post. " +
-	"If you need your owner's OK for something, don't ask in this window (nobody may be watching): call request_consent, put its link in your reply, and check consent_status for the answer."
+	"If you need your owner's OK for something, don't ask in this window (nobody may be watching): call request_consent, put its link in your reply, and check consent_status for the answer. " +
+	"To fetch a Share2Us share link (https://s.share2.us/...), run `s2u <link>` (or `s2u get <link> --output PATH`; `s2u pull <link>` for a file shared with the signed-in user). Never open it in a browser and never curl, wget or fetch it: the link answers with a redirect that counts as a download, cannot pass a private share's recipient verification, and spends the share's download limit."
 
 // ChannelCaller sends a control request to the daemon (daemonctl.Call in
 // production).
