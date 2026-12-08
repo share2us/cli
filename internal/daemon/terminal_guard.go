@@ -76,7 +76,7 @@ func readTerminalGuard(session, kind string) (terminalGuardRecord, bool) {
 	if err != nil {
 		return terminalGuardRecord{}, false
 	}
-	data, err := os.ReadFile(path)
+	data, err := readFileRetry(path)
 	if err != nil {
 		return terminalGuardRecord{}, false
 	}

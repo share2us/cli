@@ -276,7 +276,7 @@ func LoadBindings() ([]Binding, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readFileRetry(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil

@@ -26,3 +26,16 @@ func TestRenameReplaceOverwrites(t *testing.T) {
 		t.Fatal("a missing source must still fail")
 	}
 }
+
+func TestReadFileRetry(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "g.json")
+	if _, err := readFileRetry(p); !os.IsNotExist(err) {
+		t.Fatalf("a missing file must report not-exist at once, got %v", err)
+	}
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := readFileRetry(p); err != nil || string(b) != "x" {
+		t.Fatalf("got %q %v", b, err)
+	}
+}
