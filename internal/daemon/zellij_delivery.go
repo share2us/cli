@@ -25,6 +25,15 @@ const (
 // returns true once it has taken ownership of the hop. False means it typed
 // nothing and the caller may use the normal channel/wait path.
 func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runner AgentRunner, deps Deps, req clicore.AgentRequest, binding Binding, session DiscoveredSession, shown, prompt, senderName, cwd string, waited time.Duration) bool {
+	return rt.typedInject(ctx, client, runner, deps, req, binding, session, shown, prompt, senderName, cwd, waited, false)
+}
+
+// typedInject is tryTypedInject; force is the owner's "Force send" (owner 2026-12-08): type it now
+// and press Enter twice, without waiting out a busy turn, a draft's age, an earlier open hop or the
+// hourly limit. It still never types into a dialog or a screen that is not Claude's input (an Enter
+// there could answer a permission prompt), still sets the owner's draft aside and puts it back,
+// and still guards the hop.
+func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner AgentRunner, deps Deps, req clicore.AgentRequest, binding Binding, session DiscoveredSession, shown, prompt, senderName, cwd string, waited time.Duration, force bool) bool {
 	// Terminal controls in sender-controlled text must never reach Zellij.
 	// ESC is especially dangerous: it can end bracketed paste before our
 	// post-paste screen check runs. Let the ordinary waiting path handle it.
@@ -65,6 +74,9 @@ func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runne
 		// The owner's unsent text. Delivered anyway once it has stayed the same for
 		// draftStaleAfter (owner, 2026-11-30); the draft is kept safe and put back.
 		draft, stale := rt.staleDraft(req.TargetSessionID, before)
+		if !stale && force {
+			draft, stale = forcedDraft(st)
+		}
 		if !stale {
 			rt.noteTypedBlock(req.ID, typedBlockReason(before))
 			return false
@@ -79,7 +91,7 @@ func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runne
 		// A turn is running but the input is empty: after a short wait, type it anyway and
 		// let Claude queue it behind the turn (owner, 2026-11-26). Text in the input is
 		// never typed over: Enter would send the owner's draft too.
-		if waited < typedQueueAfter || !queueableClaudeInput(before) {
+		if (waited < typedQueueAfter && !force) || !queueableClaudeInput(before) {
 			rt.noteTypedBlock(req.ID, typedBlockReason(before))
 			return false
 		}
@@ -90,7 +102,16 @@ func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runne
 		strict = cr.Strict
 	}
 	result, aborted, accepted := rt.hub().beginTypedForProcess(req.TargetSessionID, ChannelDelivery{RequestID: req.ID, From: req.SenderDeviceID, Strict: strict}, session.PID)
+	if !accepted && force {
+		// Force send takes the window over: an earlier hop still open there is closed first.
+		for _, id := range rt.hub().abandonAllTyped(req.TargetSessionID) {
+			_ = EndTypedGuard(req.TargetSessionID, id)
+		}
+		result, aborted, accepted = rt.hub().beginTypedForProcess(req.TargetSessionID, ChannelDelivery{RequestID: req.ID, From: req.SenderDeviceID, Strict: strict}, session.PID)
+	}
 	if !accepted {
+		// One hop is guarded per window at a time: the next is typed as soon as it finishes.
+		rt.noteTypedBlock(req.ID, "the previous message to this session is still being worked on")
 		return false
 	}
 	if err := beginTypedGuard(req.TargetSessionID, req.ID, session.PID, queued); err != nil {
@@ -98,10 +119,16 @@ func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runne
 		return false // no persistent fail-closed marker: type nothing
 	}
 	count, limitReason, limitErr := rt.reserveTypedDelivery(req.TargetSessionID)
+	if force && limitReason != "" {
+		limitReason = "" // the owner asked for this one
+	}
 	if limitErr != nil || limitReason != "" {
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
 		deps.logf("agent-bridge: typed delivery paused for %s: %s %v", req.TargetSessionID, limitReason, limitErr)
+		if limitReason != "" {
+			rt.noteTypedBlock(req.ID, "typing into the window is rate limited here ("+limitReason+")")
+		}
 		return false
 	}
 	visible := deliveredPromptText(req, senderName, prompt)
@@ -165,7 +192,14 @@ func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runne
 		rt.dropCancelledPaste(req, deps)
 		return true
 	}
-	if err := z.Enter(ctx, pane.Session, pane.Pane); err != nil {
+	err = z.Enter(ctx, pane.Session, pane.Pane)
+	if err == nil && force {
+		time.Sleep(forceSecondEnterAfter)
+		if err2 := z.Enter(ctx, pane.Session, pane.Pane); err2 != nil { // the second Enter, as the owner asked
+			deps.logf("agent-bridge: second Enter for forced hop %s: %v", req.ID, err2)
+		}
+	}
+	if err != nil {
 		// send-keys may have reached zellij even when its client reports an
 		// error. Retrying could run the same hop twice, so enter the same guarded
 		// uncertain state and never paste this request again (nor press Enter again).
@@ -624,4 +658,17 @@ func requestDeadline(req clicore.AgentRequest) time.Time {
 		deadline = created.Add(injectHoldMax)
 	}
 	return deadline
+}
+
+// forceSecondEnterAfter: the pause before Force send's second Enter, so Claude has taken the first.
+var forceSecondEnterAfter = 400 * time.Millisecond
+
+// forcedDraft is the owner's unsent text for Force send: it can be set aside only when it is the
+// kind the stash holds (one short line); anything else is never destroyed.
+func forcedDraft(st claudeScreenState) (string, bool) {
+	text := strings.TrimSpace(st.Input)
+	if text == "" || strings.Contains(text, "\n") || len([]rune(text)) > draftStashMax {
+		return "", false
+	}
+	return text, true
 }

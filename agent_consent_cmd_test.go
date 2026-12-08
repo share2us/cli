@@ -95,3 +95,31 @@ func TestConsentRequestRefusesSecretsAndBadInput(t *testing.T) {
 		t.Fatalf("daemon called for refused input: %+v", *calls)
 	}
 }
+
+// `s2u agent auto-approve` explains where the owner sets it; --ask files a consent request that
+// carries the ask (the server words what the owner reads).
+func TestAgentAutoApproveInfoAndAsk(t *testing.T) {
+	calls := fakeConsentDaemon(t, "approved")
+	a, out, _ := consentApp("")
+	if code := a.run(context.Background(), []string{"agent", "auto-approve"}); code != 0 || len(*calls) != 0 ||
+		!strings.Contains(out.String(), "Approvals") || !strings.Contains(out.String(), "can't switch it on for itself") {
+		t.Fatalf("info: exit %d calls %d: %s", code, len(*calls), out)
+	}
+	a, out, errOut := consentApp("")
+	if code := a.run(context.Background(), []string{"agent", "auto-approve", "--ask", "--for", "15m", "--wait"}); code != 0 {
+		t.Fatalf("ask: exit %d: %s %s", code, out, errOut)
+	}
+	r := (*calls)[0]
+	if r.Op != "consent-request" || r.Args["auto_approve_mode"] != "timed" || r.Args["auto_approve_minutes"] != "15" || r.Args["session"] != "win-1" {
+		t.Fatalf("ask args %+v", r.Args)
+	}
+	a, _, _ = consentApp("")
+	*calls = nil
+	if code := a.run(context.Background(), []string{"agent", "auto-approve", "--ask", "--always"}); code != 0 || (*calls)[0].Args["auto_approve_mode"] != "always" || (*calls)[0].Args["auto_approve_minutes"] != "0" {
+		t.Fatalf("always: exit %d calls %+v", code, *calls)
+	}
+	a, _, _ = consentApp("")
+	if code := a.run(context.Background(), []string{"agent", "auto-approve", "--ask", "--for", "0s"}); code != 2 {
+		t.Fatalf("bad --for exit %d", code)
+	}
+}

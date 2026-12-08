@@ -181,6 +181,23 @@ func (h *channelHub) occupied(session string) bool {
 	return len(h.queue[session]) != 0 || len(h.active[session]) != 0
 }
 
+// abandonAllTyped ends every typed request still open in session and returns their ids
+// (Force send closes whatever was in the window before it).
+func (h *channelHub) abandonAllTyped(session string) []string {
+	h.mu.Lock()
+	var ids []string
+	for id := range h.active[session] {
+		if !h.channel[id] {
+			ids = append(ids, id)
+		}
+	}
+	h.mu.Unlock()
+	for _, id := range ids {
+		h.abandonTyped(session, id)
+	}
+	return ids
+}
+
 // withdraw takes back a delivery its channel never picked up.
 func (h *channelHub) withdraw(session, requestID string) {
 	h.mu.Lock()

@@ -12,10 +12,14 @@ import (
 	"time"
 )
 
+// Owner 2026-12-07: a second message right after the first must just be typed and queued by
+// Claude, so there is no cooldown between deliveries (it used to be 5 minutes, which held every
+// follow-up as "busy" on an idle window). The hourly cap stays only as a backstop against a
+// runaway sender spending the owner's tokens.
 const (
-	typedDeliveryCap      = 3
+	typedDeliveryCap      = 30
 	typedDeliveryWindow   = time.Hour
-	typedDeliveryCooldown = 5 * time.Minute
+	typedDeliveryCooldown = 0 * time.Minute
 )
 
 // typedUsage survives a daemon restart; restarting the service must not reset
@@ -67,7 +71,7 @@ func reserveTypedDeliveryAt(path, session string, now time.Time) (count int, rea
 	if len(times) >= typedDeliveryCap {
 		return len(times), "hourly cap reached", nil
 	}
-	if len(times) != 0 && now.Sub(times[len(times)-1]) < typedDeliveryCooldown {
+	if typedDeliveryCooldown > 0 && len(times) != 0 && now.Sub(times[len(times)-1]) < typedDeliveryCooldown {
 		return len(times), "cooldown active", nil
 	}
 	usage[session] = append(times, now.UTC())

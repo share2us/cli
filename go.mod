@@ -3,7 +3,7 @@ module github.com/share2us/cli
 go 1.26.0
 
 require (
-	github.com/share2us/cli-core v0.92.0
+	github.com/share2us/cli-core v0.94.0
 	github.com/share2us/mcp v0.4.0
 )
 
