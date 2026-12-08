@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261208230542] - 2026-12-08
+
 ### Fixed
 - **Codex tasks now return Codex's answer, not its startup banner.** A task sent to a Codex agent used to come back as
   `done | OpenAI Codex v0.174.0` because the background run mixed Codex's startup header into the result. The answer is
