@@ -859,24 +859,30 @@ func (a app) printSecurePostAPIError(err error) bool {
 	return true
 }
 
-// daemonSyncSecureKeys is the daemon's periodic Secure ShareNet job. Not enrolled or not
-// approved on this device is normal (nothing to do), not an error.
-func (a app) daemonSyncSecureKeys(ctx context.Context) error {
-	sn, _, err := a.secureSessionMode(ctx, true)
-	if err != nil {
-		return nil
-	}
-	if _, err := sn.AccountKey(ctx); err != nil {
-		var unknown *clicore.KeyUnknownError
-		if errors.Is(err, clicore.ErrKeysNotEnrolled) || errors.Is(err, clicore.ErrDeviceNotApproved) || errors.As(err, &unknown) {
+// daemonSyncSecureKeys is the daemon's periodic Secure ShareNet job: hand the key to waiting
+// members and, when autoRotate is on, rotate where a member left (secure_autorotate.go).
+// Not enrolled or not approved on this device is normal (nothing to do), not an error.
+func (a app) daemonSyncSecureKeys(autoRotate bool, logf func(string, ...any)) func(context.Context, func(title, message string)) error {
+	var rot *autoRotator
+	return func(ctx context.Context, notify func(title, message string)) error {
+		sn, _, err := a.secureSessionMode(ctx, true)
+		if err != nil {
 			return nil
 		}
-		return err
+		if _, err := sn.AccountKey(ctx); err != nil {
+			var unknown *clicore.KeyUnknownError
+			if errors.Is(err, clicore.ErrKeysNotEnrolled) || errors.Is(err, clicore.ErrDeviceNotApproved) || errors.As(err, &unknown) {
+				return nil
+			}
+			return err
+		}
+		// The rotator keeps its per-sharenet backoff across ticks; the session is rebuilt each time.
+		if rot == nil {
+			rot = newAutoRotator(nil, autoRotate, logf, nil)
+		}
+		rot.be, rot.notify = realRotateBackend{sn}, notify
+		return rot.Run(ctx)
 	}
-	if a.syncSecureSharenets(ctx, sn, true) != 0 {
-		return errors.New("some Secure ShareNets could not be synced (details above)")
-	}
-	return nil
 }
 
 // onePerAgent collapses the directory's per-session rows into one line per agent. The
