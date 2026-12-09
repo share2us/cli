@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261209152226] - 2026-12-09
+
 ### Fixed
 - **A delivered request's read-only guard no longer outlives a restarted or resumed session.** A request that the agent never
   reported kept the guard on the whole session, including the owner's own typed input, for up to 24 hours: `/resume` and a
