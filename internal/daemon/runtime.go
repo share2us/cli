@@ -78,8 +78,9 @@ type Deps struct {
 	// Cleanup removes stale temp/staging files (best-effort).
 	Cleanup func(ctx context.Context) error
 	// SyncSecureKeys does the Secure ShareNet key work this device can (ADR-051):
-	// hand the current key to waiting members and rotate where a member left. nil = off.
-	SyncSecureKeys func(ctx context.Context) error
+	// hand the current key to waiting members and rotate where a member left. notify posts
+	// a desktop notification (a no-op when notifications are off). nil = off.
+	SyncSecureKeys func(ctx context.Context, notify func(title, message string)) error
 	// SealTaskReply seals a reply to a task sent in projectID when its sharenet is Secure
 	// (secure=false: send it as is). OpenTaskReply opens a sealed reply this device can read,
 	// else returns a placeholder. Both optional (ADR-053).
@@ -417,7 +418,7 @@ func (rt *Runtime) scheduler(ctx context.Context, opts Options, deps Deps) {
 		}},
 		{name: "secure-keys-sync", every: secureKeysSyncEvery, run: func(c context.Context) error {
 			if deps.SyncSecureKeys != nil {
-				return deps.SyncSecureKeys(c)
+				return deps.SyncSecureKeys(c, rt.notify)
 			}
 			return nil
 		}},

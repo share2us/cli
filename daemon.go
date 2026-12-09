@@ -64,7 +64,7 @@ func (a app) daemon(ctx context.Context, args []string) int {
 
 func (a app) daemonUsage() int {
 	fmt.Fprintf(a.stderr, "usage: %s daemon <run|status|start|stop|restart|install|uninstall|logs>\n", commandName)
-	fmt.Fprintf(a.stderr, "  run [--dest DIR] [--no-lan] [--no-notify] [--no-warn-tab] [--no-agent-bridge] [--agent-strict]  run the receiver\n")
+	fmt.Fprintf(a.stderr, "  run [--dest DIR] [--no-lan] [--no-notify] [--no-warn-tab] [--no-agent-bridge] [--no-auto-rotate] [--agent-strict]  run the receiver\n")
 	fmt.Fprintf(a.stderr, "                                               (the agent bridge is on by default and stays idle\n")
 	fmt.Fprintf(a.stderr, "                                                until a session is bound)\n")
 	fmt.Fprintf(a.stderr, "  install [--dest DIR]                         install + start the per-user service\n")
@@ -130,6 +130,9 @@ func (a app) daemonRun(ctx context.Context, args []string) int {
 	}
 
 	logw := daemon.LogWriter(a.stderr)
+	logf := func(format string, args ...any) {
+		fmt.Fprintf(logw, format+"\n", args...)
+	}
 	deps := daemon.Deps{
 		ReceiveOnce: func(c context.Context, dir string) (int, error) {
 			// The daemon's destination is always the configured FOLDER, never a
@@ -145,13 +148,11 @@ func (a app) daemonRun(ctx context.Context, args []string) int {
 		},
 		CheckUpdate:       a.daemonUpdateCheck,
 		Cleanup:           func(c context.Context) error { return cleanupStaging(destDir) },
-		SyncSecureKeys:    a.daemonSyncSecureKeys,
+		SyncSecureKeys:    a.daemonSyncSecureKeys(settings.AutoRotateKeys && !opts.noAutoRotate, logf),
 		SealTaskReply:     a.sealTaskReply,
 		OpenTaskReply:     a.openTaskReply,
 		OpenSealedMessage: a.openSealedMessage,
-		Logf: func(format string, args ...any) {
-			fmt.Fprintf(logw, format+"\n", args...)
-		},
+		Logf:              logf,
 	}
 
 	// Agent-session bridge (ADR-036): register this machine's coding-agent sessions
@@ -425,6 +426,7 @@ type daemonRunOpts struct {
 	noWarnTab     bool
 	agentBridge   bool
 	noAgentBridge bool
+	noAutoRotate  bool
 	agentStrict   bool
 }
 
@@ -451,6 +453,8 @@ func parseDaemonRunArgs(args []string) (daemonRunOpts, error) {
 			o.agentBridge = true
 		case arg == "--no-agent-bridge":
 			o.noAgentBridge = true
+		case arg == "--no-auto-rotate":
+			o.noAutoRotate = true
 		case arg == "--agent-strict":
 			o.agentStrict = true
 		case arg == "--foreground":
