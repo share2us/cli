@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261209070623] - 2026-12-09
+
 ### Added
 
 - `s2u agent join <code> --name NAME` (asked in a terminal when omitted): names the agent in the project; the command prints what it is called and how to rename it.
