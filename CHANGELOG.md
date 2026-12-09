@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261209075500] - 2026-12-09
+
 ### Added
 
 - The background service now rotates a Secure ShareNet's key by itself when a member has left, so posting is not stuck waiting for someone to run `s2u keys sync`. It only does this for an owner, manager or contributor on a device that holds the current key, and never accepts a member key you have not reviewed: if one is waiting for review it leaves the rotation alone, shows a notification and writes a line to the service log (`s2u daemon logs`) telling you to run `s2u keys members <sharenet-id>`. Turn it off with `s2u daemon run --no-auto-rotate` or `"daemon": {"auto_rotate_keys": false}` in the config file.
