@@ -88,6 +88,10 @@ func (a app) agent(ctx context.Context, args []string) int {
 		return a.agentMentions(args[1:])
 	case "bindings":
 		return a.agentBindings(ctx)
+	case "guards":
+		return a.agentGuards()
+	case "release":
+		return a.agentRelease(args[1:])
 	case "skill", "skills":
 		if len(args) > 1 && args[1] == "--after-update" {
 			a.skillUpdateHint()
@@ -145,6 +149,8 @@ func (a app) agentUsage() int {
 	fmt.Fprintf(a.stderr, "  retire <agent-id|label> [--yes]            retire an agent for good (every sharenet)\n")
 	fmt.Fprintf(a.stderr, "  typed <on|off> [--project DIR]              allow or pause automatic Zellij typing for a Claude binding\n")
 	fmt.Fprintf(a.stderr, "  bindings                                   what this machine advertises\n")
+	fmt.Fprintf(a.stderr, "  guards                                     delivered requests still holding a session's read-only guard\n")
+	fmt.Fprintf(a.stderr, "  release <request-id>                       end a finished request's guard (an owner decision; the sender is told)\n")
 	fmt.Fprintf(a.stderr, "  skill [install|status] [claude|codex|gemini|--all]\n                                             install the /s2u skill (default: every agent tool\n                                             found here), so sessions can reach your other agents\n")
 	fmt.Fprintf(a.stderr, "  goal <new|list|show|close|wait>            a unit of autonomous work, with a budget\n")
 	fmt.Fprintf(a.stderr, "  rules [--project DIR]                      show which .s2u.rules are hard-enforced vs advisory\n")

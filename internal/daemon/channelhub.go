@@ -54,6 +54,7 @@ type channelHub struct {
 	reported  map[string]string            // request -> result, held until the guarded turn ends
 	denied    map[string][]string          // request -> tool uses the guard refused during it
 	awaiting  map[string][]string          // request -> refused uses its owner is still deciding (with the approval page)
+	since     map[string]time.Time         // request -> when it became active (shown by `s2u agent guards`)
 }
 
 func newChannelHub() *channelHub {
@@ -62,7 +63,7 @@ func newChannelHub() *channelHub {
 		picked: map[string]chan struct{}{}, result: map[string]chan string{}, aborted: map[string]chan struct{}{},
 		active: map[string]map[string]bool{}, activePID: map[string]int{}, owner: map[string]string{},
 		guard: map[string]bool{}, guardPID: map[string]int{}, proven: map[string]bool{}, channel: map[string]bool{},
-		reported: map[string]string{}, denied: map[string][]string{}, awaiting: map[string][]string{},
+		reported: map[string]string{}, denied: map[string][]string{}, awaiting: map[string][]string{}, since: map[string]time.Time{},
 	}
 }
 
@@ -146,6 +147,7 @@ func (h *channelHub) beginTypedForProcess(session string, d ChannelDelivery, cla
 	}
 	h.active[session][d.RequestID] = d.Strict
 	h.activePID[d.RequestID] = claudePID
+	h.since[d.RequestID] = time.Now()
 	h.result[d.RequestID], h.owner[d.RequestID] = r, session
 	h.aborted[d.RequestID] = abort
 	return r, abort, true
@@ -239,6 +241,7 @@ func (h *channelHub) poll(session string, claudePID int) []ChannelDelivery {
 		}
 		h.active[session][d.RequestID] = d.Strict
 		h.activePID[d.RequestID] = claudePID
+		h.since[d.RequestID] = time.Now()
 	}
 	return out
 }
@@ -417,6 +420,7 @@ func (h *channelHub) forget(requestID string) {
 	delete(h.denied, requestID)
 	delete(h.awaiting, requestID)
 	delete(h.activePID, requestID)
+	delete(h.since, requestID)
 	if s, ok := h.owner[requestID]; ok {
 		delete(h.active[s], requestID)
 		if len(h.active[s]) == 0 {
@@ -489,8 +493,13 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 		h.recordDenied(req.Args["session"], req.Args["what"], req.Args["approval"])
 		return daemonctl.Response{OK: true}, true
 	case "channel-guarded":
-		active, strict := h.guarded(req.Args["session"])
-		b, _ := json.Marshal(map[string]bool{"strict": strict})
+		session := req.Args["session"]
+		// A guard entry owned by an earlier Claude process (the session was resumed or restarted) can never be
+		// completed by this one, so it must not keep guarding the owner's own input.
+		h.dropOtherProcess(session, callerPID(session))
+		active, strict := h.guarded(session)
+		holder := h.holder(session)
+		b, _ := json.Marshal(map[string]any{"strict": strict, "request": holder.ID, "channel": holder.Channel, "since": holder.Since})
 		return daemonctl.Response{OK: active, Data: b}, true
 	}
 	return daemonctl.Response{}, false

@@ -54,6 +54,9 @@ var selfProtection = []string{
 	// Git operations available; only the unsafe unattended read exceptions go.
 	"Bash(git status:*)",
 	"Bash(git blame:*)",
+	// Releasing a delivered request's guard is the owner's decision, never the guarded agent's.
+	"Bash(s2u agent release:*)",
+	"Bash(share2us agent release:*)",
 }
 
 // hopReadOnly is what an unattended hop may run without approval (owner,

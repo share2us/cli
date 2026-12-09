@@ -47,6 +47,11 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 	policy := CompileRules(LoadRules(cwd), priv)
 	for _, rule := range policy.DisallowedTools {
 		if ruleMatches(rule, tool, input) {
+			if rule == "Bash(git status:*)" || rule == "Bash(git blame:*)" {
+				// Never allowed in a delivered prompt, whatever the privilege: they can run a program named in the
+				// repository's own config (core.fsmonitor). Say that, not a generic "project rules" refusal.
+				return true, "Share2Us: git status and git blame can run programs named in the repository's configuration, so they are not available to delivered prompts. Run it yourself if you want it."
+			}
 			return true, "Share2Us: this project's rules for delivered prompts do not allow " + describeRule(rule) + "."
 		}
 	}
@@ -101,7 +106,7 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 		}
 		for _, part := range parts {
 			if !anyRuleMatches(allowed, "Bash", map[string]any{"command": part}) || !readCommandInside(cwd, part) {
-				return true, "Share2Us: a delivered prompt may run only read-only commands (ls, cat, grep, git status and similar); `" + part + "` would need your approval. Run it yourself if you want it."
+				return true, "Share2Us: a delivered prompt may run only read-only commands (ls, cat, grep and similar; not git status, which can run repository-configured programs); `" + part + "` would need your approval. Run it yourself if you want it."
 			}
 		}
 		return false, ""

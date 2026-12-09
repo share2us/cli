@@ -32,6 +32,7 @@ matching row. With no command, or `help`, print this table and the output of
 | `agent add <agent> <sharenet>[.<project>]` | Add one of the user's OWN agents (`.` = this session's agent, or the one bound to this folder or a parent; a folder path or the agent id works too): `s2u agent add . <name> [--can-post]`. |
 | **Forms** | |
 | `forms <formId>` (or `form responses <formId>`) | Submissions to an interactive (dynamic) form share the user owns: `s2u forms responses <formId>`; one submission: `s2u forms response <formId> <responseId>`. The CLI has a forms command even though the top-level `--help` used to omit it. |
+| `agent guards` / `agent release <request-id>` | A delivered request that never finished can keep a session read-only (even for the owner's own prompts): `s2u agent guards` lists them, and `s2u agent release <request-id>` ends one. Only when the user says the request is finished; a guarded agent cannot run `release`. |
 | `agent pause` / `agent disable` | Do not disturb: hold incoming prompts for the agent bound in this folder until resumed: `s2u agent pause`. |
 | `agent resume` / `agent enable` | Deliver held prompts again: `s2u agent resume`. |
 | `ask <agent> <question>` | Same as send, phrased as a question that needs an answer back. |
