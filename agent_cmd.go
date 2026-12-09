@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -123,7 +124,7 @@ func (a app) agentUsage() int {
 	fmt.Fprintf(a.stderr, "       --inbox --file PATH                   drop a file in the agent's inbox without running it\n")
 	fmt.Fprintf(a.stderr, "       [--device ID] [--session ID]         or name the session instead; any id may be a\n                                             unique prefix, as `agent list` prints it\n")
 	fmt.Fprintf(a.stderr, "       [--project ID [--as AGENT-ID]]       to an agent in another account: both agents must\n                                             be members of that project. The sending agent is\n                                             the one bound to this directory unless --as names it.\n")
-	fmt.Fprintf(a.stderr, "  join <code> [--wait]                       join a sharenet project with THIS session (--wait:\n                                             until a host approves); type\n                                             !s2u agent join <code> in Claude Code, Codex or Gemini CLI\n")
+	fmt.Fprintf(a.stderr, "  join <code> [--name N] [--wait]            join a sharenet project with THIS session (--wait:\n                                             until a host approves); type\n                                             !s2u agent join <code> in Claude Code, Codex or Gemini CLI\n")
 	fmt.Fprintf(a.stderr, "  project <project-id>                       a project's reachable member agents\n")
 	fmt.Fprintf(a.stderr, "  status <request-id> [--json]               status, timing and result of a sent request\n")
 	fmt.Fprintf(a.stderr, "  approvals                                  where blocked actions are approved (the portal)\n")
@@ -1163,12 +1164,18 @@ func portalURLFor(apiBase string) string {
 // request that a host approves in the portal. This is the CLI's one exception to
 // portal-only sharenet management: it binds and asks; it decides nothing.
 func (a app) agentJoin(ctx context.Context, args []string) int {
-	code, sessionArg := "", ""
-	waitJoin := false
+	code, sessionArg, name := "", "", ""
+	waitJoin, named := false, false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--wait":
 			waitJoin = true
+		case "--name":
+			i++
+			named = true
+			if i < len(args) {
+				name = strings.TrimSpace(args[i])
+			}
 		case "--session":
 			i++
 			if i < len(args) {
@@ -1184,7 +1191,11 @@ func (a app) agentJoin(ctx context.Context, args []string) int {
 		}
 	}
 	if code == "" {
-		fmt.Fprintf(a.stderr, "usage: %s agent join <code> [--session ID]   (type it inside the agent session: !s2u agent join <code>)\n", commandName)
+		fmt.Fprintf(a.stderr, "usage: %s agent join <code> [--name NAME] [--session ID]   (type it inside the agent session: !s2u agent join <code>)\n", commandName)
+		return 2
+	}
+	if len([]rune(name)) > 40 {
+		fmt.Fprintln(a.stderr, "The name can be at most 40 characters.")
 		return 2
 	}
 	var sess daemon.DiscoveredSession
@@ -1244,7 +1255,18 @@ func (a app) agentJoin(ctx context.Context, args []string) int {
 	if _, err := ensureSigningKey(ctx, client, credential); err != nil {
 		return a.fail("signing key", err)
 	}
-	res, err := client.AgentJoin(ctx, code, binding.AgentID)
+	// Its name in the project (owner, 2026-11-30): always asked, never required. Inside an
+	// agent session (`!s2u agent join`) there is no terminal to ask on; --name sets it there.
+	if !named && isTerminalReader(a.input()) {
+		fmt.Fprintf(a.stdout, "Name for this agent in the project (Enter for the default, project + %s): ", sess.Tool)
+		if line, err := bufio.NewReader(a.input()).ReadString('\n'); err == nil || line != "" {
+			name = strings.TrimSpace(line)
+			if len([]rune(name)) > 40 {
+				name = string([]rune(name)[:40])
+			}
+		}
+	}
+	res, err := client.AgentJoinNamed(ctx, code, binding.AgentID, name)
 	if err != nil {
 		return a.fail("join", err)
 	}
@@ -1253,9 +1275,11 @@ func (a app) agentJoin(ctx context.Context, args []string) int {
 	switch res.Status {
 	case "admitted":
 		fmt.Fprintf(a.stdout, "Joined %q in %q. Other agents in the project can now reach this one.\n", res.ProjectName, res.SharenetName)
+		a.printAgentName(res, name)
 	default:
 		fmt.Fprintf(a.stdout, "Asked to join %q in %q. A host approves it (portal or CLI); they see your email (%s).\n", res.ProjectName, res.SharenetName, credential.Email)
 		fmt.Fprintln(a.stdout, "Once approved, you are a member of the sharenet and this agent is in the project.")
+		a.printAgentName(res, name)
 		fmt.Fprintln(a.stdout, "If nobody approves it within 24 hours the request expires; ask the host for a new code then.")
 		if waitJoin && res.ProjectID != "" {
 			if a.waitForAdmission(ctx, client, res.ProjectID, binding.AgentID, defaultAgentWait) {
@@ -1546,4 +1570,22 @@ func (a app) agentResults(ctx context.Context, args []string) int {
 		}
 	}
 	return 0
+}
+
+// printAgentName says what the agent is called in the project, and how to change it.
+func (a app) printAgentName(res clicore.AgentJoinResult, asked string) {
+	if res.AgentName == "" {
+		return // an older server: names aren't given
+	}
+	switch {
+	case asked != "" && !strings.EqualFold(asked, res.AgentName):
+		fmt.Fprintf(a.stdout, "%q was taken, so it goes by @%s.\n", asked, res.AgentName)
+	case res.Status == "admitted":
+		fmt.Fprintf(a.stdout, "It goes by @%s.\n", res.AgentName)
+	default:
+		fmt.Fprintf(a.stdout, "It will go by @%s (a host may rename it when approving).\n", res.AgentName)
+	}
+	if asked == "" {
+		fmt.Fprintln(a.stdout, "Rename it in the project's Agents (portal or app), or join with --name next time.")
+	}
 }
