@@ -12,6 +12,14 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+
+- `s2u agent join <code> --name NAME` (asked in a terminal when omitted): names the agent in the project; the command prints what it is called and how to rename it.
+
+### Changed
+
+- Channel-task replies are short and natural unless the message asks for raw output.
+
 ## [20261208230542] - 2026-12-08
 
 ### Fixed
