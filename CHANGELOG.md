@@ -16,6 +16,13 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 - The background service now tells you once, not twice, when one member's unreviewed key blocks both a key rotation and handing over the key (one log line and one notification, and again only after it is resolved).
 
+## [20261209084015] - 2026-12-09
+
+### Fixed
+- **`s2u --help` now lists `forms`, `agent`, `codex`, `daemon` and `setup`.** The top-level help omitted them, so an agent asked to
+  check a dynamic form's responses concluded the CLI had no forms command. `s2u forms responses <formId>` has been there
+  since the interactive forms release; the built-in /s2u skill now lists it too.
+
 ## [20261209075500] - 2026-12-09
 
 ### Added
