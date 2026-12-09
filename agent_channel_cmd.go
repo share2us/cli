@@ -166,10 +166,13 @@ func (a app) agentHook(args []string) int {
 			return 0
 		}
 		var g struct {
-			Strict bool `json:"strict"`
+			Strict  bool   `json:"strict"`
+			Request string `json:"request"`
+			Channel bool   `json:"channel"`
 		}
 		_ = json.Unmarshal(resp.Data, &g)
 		if deny, reason := daemon.HookDecision(in.CWD, in.ToolName, in.ToolInput, g.Strict); deny {
+			reason = withGuardHolder(reason, g.Request)
 			// Anything but self-protection can be allowed by the agent's owner (ADR-052): a
 			// grant covers it, or the owner is asked and the command waits for the answer.
 			awaiting := ""
@@ -546,4 +549,13 @@ func shellJoin(args []string) string {
 		out += a
 	}
 	return out
+}
+
+// withGuardHolder says which request is holding the guard and how its owner ends it, so a refusal that outlives
+// its request is diagnosable instead of reading as the agent being unhelpful.
+func withGuardHolder(reason, request string) string {
+	if request == "" {
+		return reason
+	}
+	return reason + " (This session is under the guard of delivered request " + request + ". If that request is finished, its owner can release it with `s2u agent release " + request + "`.)"
 }

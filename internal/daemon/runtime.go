@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -313,6 +314,13 @@ func (rt *Runtime) control() func(daemonctl.Request) daemonctl.Response {
 			// OK means a hop is running or waiting right now (restarting would
 			// kill the run, or drop the waiting hop).
 			return daemonctl.Response{OK: rt.hopRunning.Load() || rt.holding.Load() > 0}
+		case "guards":
+			// Requests holding a session's delivered-request guard (`s2u agent guards`).
+			b, _ := json.Marshal(rt.hub().Guards())
+			return daemonctl.Response{OK: true, Data: b}
+		case "release-guard":
+			// The owner says a delivered request is finished (`s2u agent release <id>`).
+			return daemonctl.Response{OK: rt.hub().Release(req.Args["request_id"])}
 		case "stop":
 			if rt.stop != nil {
 				rt.stop()

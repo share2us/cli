@@ -12,6 +12,18 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Fixed
+- **A delivered request's read-only guard no longer outlives a restarted or resumed session.** A request that the agent never
+  reported kept the guard on the whole session, including the owner's own typed input, for up to 24 hours: `/resume` and a
+  restart did not clear it, and the only message was a generic "project rules ... do not allow ...". A guard held by an earlier
+  Claude process is now dropped when the session's new process asks, and the sender is told the session was restarted.
+- **A refusal under a delivered request's guard now names the request and the way out.** It ends with "This session is under the
+  guard of delivered request <id>. If that request is finished, its owner can release it with `s2u agent release <id>`."
+- **`s2u agent guards` and `s2u agent release <request-id>`**: list the requests holding a guard and end a finished one (the
+  sender is told the owner released it). A guarded agent cannot run `release` itself.
+- **`git status` and `git blame` refusals say why**: they can run programs named in the repository's own configuration, so they
+  are never available to delivered prompts. The refusal text no longer lists `git status` among the allowed read-only commands.
+
 ## [20261209090433] - 2026-12-09
 
 ### Fixed
