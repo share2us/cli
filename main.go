@@ -87,7 +87,7 @@ type app struct {
 
 func (a app) run(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprint(a.stdout, clicore.Usage(commandName))
+		fmt.Fprint(a.stdout, clicore.Usage(commandName)+moreUsage(commandName))
 		return 0
 	}
 	code := a.runCommand(ctx, args)
@@ -167,7 +167,7 @@ func (a app) maybeShowTip(command string) {
 func (a app) runCommand(ctx context.Context, args []string) int {
 	switch args[0] {
 	case "help", "-h", "--help":
-		fmt.Fprint(a.stdout, clicore.Usage(commandName))
+		fmt.Fprint(a.stdout, clicore.Usage(commandName)+moreUsage(commandName))
 		return 0
 	case "version", "-v", "--version":
 		// Also say where this came from. Share2Us is GPL-3.0-only, and a copyleft
