@@ -235,3 +235,37 @@ func TestAutoRotateStateErrorIsReportedNotFatal(t *testing.T) {
 		t.Fatal("rotated without a readable state")
 	}
 }
+
+// The same unreviewed member blocks both the rotation and the hand-over (a member who
+// joined after the key was made and is still pending): one log line and one notification,
+// not two per pass and not again every backoff window (found by the staging E2E,
+// develop/e2e-secure-rotation).
+func TestAutoRotateTellsAboutOneUnreviewedMemberOnce(t *testing.T) {
+	unknown := &clicore.KeyUnknownError{AccountID: "acc-9"}
+	f := &fakeRotate{states: []clicore.SecureState{due}, rotateErr: unknown, handSkip: []error{unknown}}
+	h := newHarness(f, true)
+	net := clicore.SharenetSummary{ID: "sn1", Name: "Team", Role: "owner", Secure: true}
+	for i := 0; i < 4; i++ {
+		h.r.step(context.Background(), net)
+		h.clock = h.clock.Add(rotateBackoffUntrusted + time.Minute)
+	}
+	if len(h.logs) != 1 || len(h.notes) != 1 {
+		t.Fatalf("want one log and one notification for one member, got logs %v notes %v", h.logs, h.notes)
+	}
+	// Hand-over only (nothing to rotate): still once across passes, and again after it clears.
+	f2 := &fakeRotate{states: []clicore.SecureState{{Secure: true, CurrentEpoch: 3}}, handSkip: []error{unknown}}
+	h2 := newHarness(f2, true)
+	for i := 0; i < 3; i++ {
+		h2.r.step(context.Background(), net)
+	}
+	if len(h2.logs) != 1 || len(h2.notes) != 1 {
+		t.Fatalf("hand-over only: want one log and one notification, got logs %v notes %v", h2.logs, h2.notes)
+	}
+	f2.handSkip = nil
+	h2.r.step(context.Background(), net) // reviewed: nothing blocked, the memory resets
+	f2.handSkip = []error{unknown}
+	h2.r.step(context.Background(), net)
+	if len(h2.notes) != 2 {
+		t.Fatalf("a later unreviewed key should be told again, notes %v", h2.notes)
+	}
+}

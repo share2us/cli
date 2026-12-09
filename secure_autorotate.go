@@ -78,6 +78,22 @@ type rotateTrack struct {
 	fails   int
 	last    rotateOutcome
 	lastKey string
+	// told holds the accounts whose unreviewed key the user has already been told about,
+	// from either the rotation or the hand-over path, so one member produces one log line
+	// and one notification until the condition clears (rotated, or nothing is blocked).
+	told map[string]bool
+}
+
+// tellOnce reports true the first time an account's unreviewed key is mentioned.
+func (t *rotateTrack) tellOnce(account string) bool {
+	if t.told[account] {
+		return false
+	}
+	if t.told == nil {
+		t.told = map[string]bool{}
+	}
+	t.told[account] = true
+	return true
 }
 
 type autoRotator struct {
@@ -187,8 +203,14 @@ func (r *autoRotator) step(ctx context.Context, n clicore.SharenetSummary) rotat
 	if outcome == outcomeFailed {
 		return outcome
 	}
-	if r.handOver(ctx, n, t) {
+	failed, blocked := r.handOver(ctx, n, t)
+	if failed {
 		return outcomeFailed
+	}
+	// Nothing waits on an unreviewed key any more: forget who was told, so the next
+	// time a key needs review the user hears about it again.
+	if !blocked && (outcome == outcomeNotDue || outcome == outcomeRotated) {
+		t.told = nil
 	}
 	return outcome
 }
@@ -248,9 +270,11 @@ func (r *autoRotator) rotate(ctx context.Context, n clicore.SharenetSummary, st 
 // a key by itself, so the rotation waits for the user; they are told once.
 func (r *autoRotator) untrusted(n clicore.SharenetSummary, t *rotateTrack, account, why string) rotateOutcome {
 	r.backoff(t, rotateBackoffUntrusted)
-	first := r.say(t, outcomeSkipUntrusted, account,
-		"secure keys: %s: not rotating, member %s %s; review their key with `%s keys members %s` and `%s keys trust`, or in the portal",
-		n.Name, account, why, commandName, n.ID, commandName)
+	first := t.tellOnce(account)
+	if first {
+		r.logf("secure keys: %s: not rotating, member %s %s; review their key with `%s keys members %s` and `%s keys trust`, or in the portal",
+			n.Name, account, why, commandName, n.ID, commandName)
+	}
 	if first && r.notify != nil {
 		r.notify("Share2Us: review a key",
 			fmt.Sprintf("A member of %s needs their key reviewed before the key can be rotated, and posting is paused until then. Run `%s keys members %s`.", n.Name, commandName, n.ID))
@@ -259,12 +283,13 @@ func (r *autoRotator) untrusted(n clicore.SharenetSummary, t *rotateTrack, accou
 }
 
 // handOver gives the current key to members waiting for it (existing behaviour of the
-// periodic sync). It reports true when something went wrong.
-func (r *autoRotator) handOver(ctx context.Context, n clicore.SharenetSummary, t *rotateTrack) bool {
+// periodic sync). It reports whether it failed and whether a member's unreviewed key held
+// the hand-over back.
+func (r *autoRotator) handOver(ctx context.Context, n clicore.SharenetSummary, t *rotateTrack) (failed, blocked bool) {
 	added, skipped, err := r.be.HandOver(ctx, n.ID)
 	if err != nil {
 		r.say(t, outcomeFailed, "handover", "secure keys: %s: hand over failed: %v", n.Name, err)
-		return true
+		return true, false
 	}
 	if added > 0 {
 		r.logf("secure keys: %s: handed the key to %d member(s)", n.Name, added)
@@ -279,9 +304,14 @@ func (r *autoRotator) handOver(ctx context.Context, n clicore.SharenetSummary, t
 		case errors.As(s, &unknown):
 			acct = unknown.AccountID
 		}
-		if r.say(t, outcomeSkipUntrusted, "handover:"+acct, "secure keys: %s: not handing the key to member %s until their key is reviewed (`%s keys members %s`)", n.Name, acct, commandName, n.ID) && r.notify != nil {
+		blocked = true
+		if !t.tellOnce(acct) {
+			continue
+		}
+		r.logf("secure keys: %s: not handing the key to member %s until their key is reviewed (`%s keys members %s`)", n.Name, acct, commandName, n.ID)
+		if r.notify != nil {
 			r.notify("Share2Us: review a key", fmt.Sprintf("A new member of %s is waiting for the key; review their key first. Run `%s keys members %s`.", n.Name, commandName, n.ID))
 		}
 	}
-	return false
+	return false, blocked
 }

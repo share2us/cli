@@ -12,6 +12,10 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Fixed
+
+- The background service now tells you once, not twice, when one member's unreviewed key blocks both a key rotation and handing over the key (one log line and one notification, and again only after it is resolved).
+
 ## [20261209075500] - 2026-12-09
 
 ### Added
