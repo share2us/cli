@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261209084015] - 2026-12-09
+
 ### Fixed
 - **`s2u --help` now lists `forms`, `agent`, `codex`, `daemon` and `setup`.** The top-level help omitted them, so an agent asked to
   check a dynamic form's responses concluded the CLI had no forms command. `s2u forms responses <formId>` has been there
