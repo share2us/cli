@@ -170,7 +170,7 @@ approval; only this is.
 If you want your owner to run a shell command (instead of writing "run this" in a window nobody
 may be watching): `s2u agent suggest-run --cmd "one line" --why "why"` (or the `suggest_run`
 tool). It prints a portal link and returns at once; don't wait. If they press Run, the command is
-typed into this session as `! command` and its output comes back. No secrets in the command.
+typed into this session as `! command` and you see its output in the session. No secrets in the command.
 
 A prompt that starts with `[Share2Us] from device ..., request <id>:` came from another
 agent through Share2Us (or, marked "sharenet @mention", from a member who @mentioned this

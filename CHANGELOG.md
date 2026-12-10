@@ -16,7 +16,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 - `s2u agent suggest-run --cmd "..." [--why "..."]` (and the `suggest_run` tool): an agent suggests one shell command
   for its owner to run in its own Claude session. The owner presses Run or Dismiss in the Share2Us portal; Run types
-  `! command` into the window and the output is reported back. Needs the `agent_terminal_enabled` plan feature.
+  `! command` into the window and the output stays in that window (it is not sent to anyone). Needs the `agent_terminal_enabled` plan feature.
 
 ## [20261210071721] - 2026-12-10
 

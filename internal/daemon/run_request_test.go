@@ -42,6 +42,16 @@ func (z *runZellij) Dump(ctx context.Context, s, p string) (string, error) {
 	if z.enters() > 0 {
 		return z.after, nil
 	}
+	if z.live != nil {
+		z.mu.Lock()
+		text := z.live.text
+		z.mu.Unlock()
+		// A pasted "! cmd" puts the real Claude into bash mode: "!" prompt, "! for shell mode" footer.
+		if strings.HasPrefix(text, "! ") {
+			rule := strings.Repeat("─", 50)
+			return "● earlier output\n" + rule + "\n!\u00a0 " + strings.TrimPrefix(text, "! ") + "\n" + rule + "\n  ! for shell mode\n", nil
+		}
+	}
 	return z.fakeZellij.Dump(ctx, s, p)
 }
 
@@ -81,7 +91,7 @@ func suggest(t *testing.T, runtime *Runtime, command string) daemonctl.Response 
 	return resp
 }
 
-func TestApprovedRunIsTypedOnceAndOutputReported(t *testing.T) {
+func TestApprovedRunIsTypedOnceAndOnlyCompletionReported(t *testing.T) {
 	runtime, f, z := runHarness(t, "", clicore.ApprovalState{ID: "r-1", Kind: "run", Status: "approved"})
 	runtime.approvals().mu.Lock()
 	runtime.approvals().headless = map[string]string{"win-1": "req-9"}
@@ -104,8 +114,8 @@ func TestApprovedRunIsTypedOnceAndOutputReported(t *testing.T) {
 			done = r[1]
 		}
 	}
-	if !strings.Contains(done, "hi there") || strings.Contains(done, "❯") {
-		t.Fatalf("final report = %q", done)
+	if !strings.Contains(done, "its output is in your session") || strings.Contains(done, "hi there") {
+		t.Fatalf("final report = %q (the screen text must not be forwarded)", done)
 	}
 	if TypedGuardRequest("win-1") != "" {
 		t.Fatal("the guard was left open")
@@ -237,8 +247,17 @@ func TestRunScreenDelta(t *testing.T) {
 	if got := runScreenDelta(after, before, "ls"); got != "⎿  a.txt\n     b.txt" {
 		t.Fatalf("delta = %q", got)
 	}
-	if out := finishRunOutput("! echo hi\n  ⎿  key AKIAIOSFODNN7EXAMPLE aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"+before, before, "echo hi", false); !strings.Contains(out, "withheld") {
-		t.Fatalf("secret not withheld: %q", out)
+	// The screen text is NEVER forwarded to the sender (it may be another account's agent): only the
+	// fact that the command ran.
+	secret := "! echo hi\n  ⎿  key AKIAIOSFODNN7EXAMPLE aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n" + before
+	for _, timedOut := range []bool{false, true} {
+		out := finishRunOutput(secret, before, "echo hi", timedOut)
+		if strings.Contains(out, "AKIA") || strings.Contains(out, "a.txt") || strings.Contains(out, "echo hi") {
+			t.Fatalf("screen text leaked into the report: %q", out)
+		}
+		if !strings.Contains(out, "its output is in your session") {
+			t.Fatalf("report = %q", out)
+		}
 	}
 }
 
@@ -264,5 +283,21 @@ func TestBashModeInputReadsTheRealScreen(t *testing.T) {
 		if got, ok := bashModeInput(s); ok {
 			t.Errorf("%s: read %q, want not ok", name, got)
 		}
+	}
+}
+
+// A lookalike input box printed in the transcript by the agent must never satisfy the paste check:
+// only the bottom-most rule-bounded box counts, and a real box that does not parse fails closed.
+func TestBashModeInputIgnoresTranscriptBoxes(t *testing.T) {
+	rule := strings.Repeat("─", 50)
+	fake := rule + "\n!\u00a0 rm -rf /tmp/x\n" + rule + "\n  ! for shell mode\n"
+	realNormal := rule + "\n❯\u00a0 rm -rf\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	if got, ok := bashModeInput(fake + realNormal); ok {
+		t.Fatalf("a transcript box satisfied the check: %q", got)
+	}
+	// the genuine bottom box still reads, with a lookalike above it
+	real := rule + "\n!\u00a0 echo ok\n" + rule + "\n  ! for shell mode\n"
+	if got, ok := bashModeInput(fake + real); !ok || got != "echo ok" {
+		t.Fatalf("bottom box = %q, %v", got, ok)
 	}
 }

@@ -17,7 +17,7 @@ import (
 // `s2u agent suggest-run --cmd "..." [--why "..."] [--expires N]` (ADR-059): an agent suggests
 // ONE shell command for its owner to run in this very session. The owner presses Run or Dismiss
 // in the Share2Us portal (only a signed-in portal session decides); Run types `! <command>`
-// into the agent's own window and the output comes back to the sender. It prints the portal
+// into the agent's own window and the output stays in that window. It prints the portal
 // link and returns at once: nothing here runs the command or waits for the answer.
 
 const (
@@ -131,6 +131,6 @@ func (a app) agentSuggestRun(ctx context.Context, args []string) int {
 		verb = "Already suggested to your owner (same command, still open)"
 	}
 	fmt.Fprintf(a.stdout, "%s: %s\nThey were notified (push, email, portal) and decide here: %s\n", verb, in.command, out.URL)
-	fmt.Fprintln(a.stdout, "If they press Run, it is typed into this session and its output is reported back. Nothing ran yet; carry on without waiting.")
+	fmt.Fprintln(a.stdout, "If they press Run, it is typed into this session and you will see its output here. Nothing ran yet; carry on without waiting.")
 	return 0
 }

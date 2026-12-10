@@ -245,7 +245,11 @@ const (
 
 // executeRun types the approved command into the agent's Claude window. It waits up to
 // runBusyWindow for an idle, empty input and otherwise tells the sender the session is busy.
-func (rt *Runtime) executeRun(ctx context.Context, client AgentClient, id string, p pendingRun) {
+func (rt *Runtime) executeRun(parent context.Context, client AgentClient, id string, p pendingRun) {
+	// The approval's polling deadline must not cut a typing attempt in half (a pasted command left in
+	// the window, a cleanup that never runs): give the attempt its own bounded context.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), runBusyWindow+runScreenMax+time.Minute)
+	defer cancel()
 	report := func(status, text string) {
 		if p.requestID != "" {
 			_ = client.AgentReportResult(ctx, p.requestID, status, text)
@@ -324,7 +328,7 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	}
 	// Only Claude's own idle, empty input. Never a dialog, a password prompt or someone's draft.
 	if !safeClaudeInput(before) {
-		log.Printf("agent run %s: busy: %s", id, typedBlockReason(before))
+		log.Printf("agent run %s: busy: Claude's input is not idle and empty", id)
 		return runBusy, ""
 	}
 	if rt.hub().activeRequest(p.session) != "" || TypedGuardRequest(p.session) != "" {
@@ -378,11 +382,6 @@ func waitForPastedRun(ctx context.Context, z zellijDriver, pane resolvedZellijPa
 		if input, ok := bashModeInput(after); ok && withoutWhitespace(input) == want {
 			return true
 		}
-		st := parseClaudeScreen(after)
-		got := withoutWhitespace(strings.TrimPrefix(strings.TrimSpace(st.Input), "!"))
-		if claudeUIReady(after) && !st.Dialog && got == want {
-			return true
-		}
 		if !time.Now().Before(deadline) {
 			return false
 		}
@@ -432,21 +431,14 @@ func (rt *Runtime) collectRunOutput(ctx context.Context, z zellijDriver, pane re
 
 var runChromeLine = regexp.MustCompile(`^[\s─━│┃╭╮╰╯┌┐└┘═]*$`)
 
-func finishRunOutput(screen, before, command string, timedOut bool) string {
-	out := runScreenDelta(screen, before, command)
-	if res, err := clicore.ScanBytesForSecrets([]byte(out), clicore.SecretScanOptions{}); err != nil || len(res.Findings) > 0 {
-		out = "(output withheld: it looks like it contains a secret)"
-	}
-	if r := []rune(out); len(r) > runOutputMax {
-		out = "…" + string(r[len(r)-runOutputMax:])
-	}
-	if out == "" {
-		out = "(no output)"
-	}
+func finishRunOutput(_, _, _ string, timedOut bool) string {
+	// The output is NOT forwarded: the command ran in the agent's own window, so the agent already
+	// sees it there, while the sender of the task may be another account's agent (ADR-059 review,
+	// 2026-12-10). Only the fact that it ran is reported.
 	if timedOut {
-		return "The command was still running after " + runScreenMax.String() + ". Output so far:\n" + out
+		return "Your owner ran the command in your session. It was still running after " + runScreenMax.String() + "; its output is in your session."
 	}
-	return "Ran the command. Output:\n" + out
+	return "Your owner ran the command in your session; its output is in your session."
 }
 
 // runScreenDelta is what the screen shows after the command line that was not there before,
@@ -485,27 +477,39 @@ func runScreenDelta(screen, before, command string) string {
 // lines are indented. ok is false for anything else, including a dialog over the box.
 func bashModeInput(screen string) (string, bool) {
 	lines := strings.Split(ansiSequence.ReplaceAllString(screen, ""), "\n")
-	for i := len(lines) - 1; i > 0; i-- {
-		first := strings.TrimLeft(lines[i], " ")
-		if !strings.HasPrefix(first, "!") || !claudeHorizontalRule(lines[i-1]) {
-			continue
+	// Only the bottom-most rule-bounded box counts. Anything above it is transcript, which an agent
+	// can shape, so a lookalike box printed there must never satisfy the check.
+	lower := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if claudeHorizontalRule(lines[i]) {
+			lower = i
+			break
 		}
-		if len(first) > 1 && first[1] != ' ' && !strings.HasPrefix(first[1:], "\u00a0") {
-			continue
-		}
-		text := []string{strings.TrimPrefix(first, "!")}
-		j := i + 1
-		for ; j < len(lines) && !claudeHorizontalRule(lines[j]); j++ {
-			text = append(text, strings.TrimSpace(lines[j]))
-		}
-		if j >= len(lines) {
-			continue // no lower rule: not a finished input box (maybe the footer line itself)
-		}
-		footer := strings.ToLower(strings.Join(lines[j+1:min(j+4, len(lines))], "\n"))
-		if !strings.Contains(footer, "! for shell mode") || strings.Contains(footer, "esc to cancel") || strings.Contains(footer, "enter to confirm") {
-			return "", false // a dialog or another mode sits over the box
-		}
-		return strings.Join(strings.Fields(strings.Join(text, " ")), " "), true
 	}
-	return "", false
+	if lower < 1 {
+		return "", false
+	}
+	upper := -1
+	for i := lower - 1; i >= 0; i-- {
+		if claudeHorizontalRule(lines[i]) {
+			upper = i
+			break
+		}
+	}
+	if upper < 0 || upper+1 >= lower {
+		return "", false
+	}
+	first := strings.TrimLeft(lines[upper+1], " ")
+	if !strings.HasPrefix(first, "!") || (len(first) > 1 && first[1] != ' ' && !strings.HasPrefix(first[1:], "\u00a0")) {
+		return "", false
+	}
+	text := []string{strings.TrimPrefix(first, "!")}
+	for _, l := range lines[upper+2 : lower] {
+		text = append(text, strings.TrimSpace(l))
+	}
+	footer := strings.ToLower(strings.Join(lines[lower+1:min(lower+4, len(lines))], "\n"))
+	if !strings.Contains(footer, "! for shell mode") || strings.Contains(footer, "esc to cancel") || strings.Contains(footer, "enter to confirm") {
+		return "", false
+	}
+	return strings.Join(strings.Fields(strings.Join(text, " ")), " "), true
 }

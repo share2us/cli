@@ -96,7 +96,7 @@ func (a app) channelAgentTools() []daemon.ChannelTool {
 			Name: "suggest_run",
 			Description: "Suggest ONE shell command for your owner to run in this session (they press Run or Dismiss in the Share2Us portal). " +
 				"Use it instead of telling them \"run this\" in a window nobody may be watching. It returns at once and runs nothing itself; " +
-				"if they press Run, the command is typed into this session as `! command` and its output comes back to the sender. " +
+				"if they press Run, the command is typed into this session as `! command` and its output appears in this session. " +
 				"One line, at most 500 characters, no secrets.",
 			Properties: map[string]any{
 				"command": str("The one-line command (max 500 characters, no secrets)"),
