@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261210071721] - 2026-12-10
+
 ### Added
 - **You are told when a delivered request is still holding a session's read-only guard.** A request delivered through the channel
   ends only when the agent reports its result; if the agent answered some other way, the guard stays on that session, your own
