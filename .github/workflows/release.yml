@@ -86,6 +86,7 @@ jobs:
             exit 0
           fi
           sudo apt-get update -qq
+          sudo apt-get update -qq
           sudo apt-get install -y -qq osslsigncode
           printf '%s' "$SIGN_PFX_B64" | base64 -d > "$RUNNER_TEMP/signing.pfx"
           # -readpass, not -pass: a password on the command line is visible in the
@@ -286,6 +287,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # The runner image can ship a stale package index ("apt-utils has no installation candidate",
+          # 2026-12-10), so refresh it first.
+          sudo apt-get update -qq
           sudo apt-get install -y -qq dpkg-dev apt-utils >/dev/null
           export GNUPGHOME="$(mktemp -d)"
           printf '%s' "$APT_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
