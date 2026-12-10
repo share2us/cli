@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261210065846] - 2026-12-10
+
 ### Fixed
 - **A typed delivery whose window died, or whose prompt never started a turn, no longer holds the session's guard for 24 hours.**
   The background service marks a delivered prompt active before it types it, and ended it only when that turn finished. If the
