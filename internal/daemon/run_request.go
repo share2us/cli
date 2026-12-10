@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -389,7 +390,7 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 		}
 		return nil
 	}
-	sup := rt.newTerminalSupervisor(client, z, pane, id, p.session, recheck)
+	sup := rt.newTerminalSupervisor(client, z, pane, id, p.session, filepath.Base(binding.Project), recheck)
 	if sup != nil {
 		sup.start(rt)
 	}

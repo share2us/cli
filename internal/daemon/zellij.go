@@ -162,6 +162,13 @@ func (z *systemZellij) NewTab(ctx context.Context, session, name string) error {
 	return err
 }
 
+// RenamePane retitles one pane by id (zellij action rename-pane --pane-id). Used only for the
+// "[owner terminal open]" marker; callers ignore failures.
+func (z *systemZellij) RenamePane(ctx context.Context, session, pane, name string) error {
+	_, err := z.run(ctx, "--session", session, "action", "rename-pane", "--pane-id", pane, name)
+	return err
+}
+
 // resolveZellijPane proves that the bound Claude process still owns exactly
 // one matching pane. The recorded session name is deliberately not used to
 // address zellij because it can be stale after a rename.

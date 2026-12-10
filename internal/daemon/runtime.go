@@ -177,6 +177,9 @@ type Runtime struct {
 	termWG sync.WaitGroup
 	// termSigningKey returns the device's Ed25519 signing private key (tests inject one).
 	termSigningKey func() (string, error)
+	// ownerTerminalOn reports whether THIS machine's config enables owner terminals (daemon.owner_terminal,
+	// default off). Read fresh each time so `s2u agent terminal deny` takes effect at once. Tests inject one.
+	ownerTerminalOn func() bool
 }
 
 func (rt *Runtime) processZellijPane(pid int) *ZellijPane {

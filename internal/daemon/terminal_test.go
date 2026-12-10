@@ -117,6 +117,7 @@ type termZellij struct {
 	screen  string
 	noPanes atomic.Bool
 	hookN   int
+	titles  []string
 	hook    func()
 }
 
@@ -163,6 +164,20 @@ func (z *termZellij) Key(ctx context.Context, s, p, key string) error {
 	return err
 }
 
+// RenamePane records pane titles (the "[owner terminal open]" marker and its restore).
+func (z *termZellij) RenamePane(_ context.Context, _, _, name string) error {
+	z.smu.Lock()
+	z.titles = append(z.titles, name)
+	z.smu.Unlock()
+	return nil
+}
+
+func (z *termZellij) titleLog() []string {
+	z.smu.Lock()
+	defer z.smu.Unlock()
+	return append([]string(nil), z.titles...)
+}
+
 func (z *termZellij) typed() (pasted, keys []string, enters int) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
@@ -181,12 +196,27 @@ func (l *lockedBuf) Write(p []byte) (int, error) {
 }
 func (l *lockedBuf) String() string { l.mu.Lock(); defer l.mu.Unlock(); return l.b.String() }
 
+type notifyLog struct {
+	mu   sync.Mutex
+	list []string
+}
+
+func (n *notifyLog) Info(title, message string) {
+	n.mu.Lock()
+	n.list = append(n.list, message)
+	n.mu.Unlock()
+}
+func (n *notifyLog) SupportsActions() bool { return false }
+func (n *notifyLog) all() string           { n.mu.Lock(); defer n.mu.Unlock(); return strings.Join(n.list, "\n") }
+
 type termEnv struct {
 	rt      *Runtime
 	f       *termRunFake
 	z       *termZellij
 	signPub string
 	swapped *atomic.Bool
+	enabled *atomic.Bool // daemon.owner_terminal on this machine (tests turn it on by default)
+	notes   *notifyLog
 	alive   *atomic.Bool   // the Claude process is alive
 	started *atomic.Uint64 // its start time
 	logs    *lockedBuf
@@ -234,6 +264,11 @@ func termHarness(t *testing.T) *termEnv {
 	processAlive = func(int) bool { return alive.Load() }
 	processStartTime = func(int) (uint64, bool) { return started.Load(), true }
 	t.Cleanup(func() { processAlive, processStartTime = oldAlive, oldStart })
+	enabled := &atomic.Bool{}
+	enabled.Store(true)
+	runtime.ownerTerminalOn = enabled.Load
+	notes := &notifyLog{}
+	runtime.notifier = notes
 	pair, _ := clicore.NewSigningKeyPair()
 	runtime.termSigningKey = func() (string, error) { return pair.PrivateKey, nil }
 	ctx, cancel := context.WithCancel(context.Background())
@@ -250,7 +285,7 @@ func termHarness(t *testing.T) *termEnv {
 			time.Sleep(5 * time.Millisecond)
 		}
 	})
-	return &termEnv{rt: runtime, f: f, z: tz, signPub: pair.PublicKey, swapped: swapped, alive: alive, started: started, logs: logs, cancel: cancel}
+	return &termEnv{rt: runtime, f: f, z: tz, signPub: pair.PublicKey, swapped: swapped, enabled: enabled, notes: notes, alive: alive, started: started, logs: logs, cancel: cancel}
 }
 
 func (e *termEnv) start(t *testing.T) {
@@ -1047,5 +1082,96 @@ func TestTerminalCursorIgnoresUnauthenticatedSeq(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	b.send(`{"t":"text","s":"real"}`)
 	eventually(t, "real input typed", func() bool { p, _ := runTyped(e.z); return len(p) == 1 })
+	quiet(t, e)
+}
+
+// ---- opt-in per machine (ADR-059 B policy, 2026-12-11) ----
+
+func TestTerminalDisabledByDefaultOffersNothingAndTypesNothing(t *testing.T) {
+	e := termHarness(t)
+	e.enabled.Store(false)
+	e.start(t)
+	time.Sleep(150 * time.Millisecond)
+	e.f.mu.Lock()
+	n := len(e.f.offers)
+	e.f.mu.Unlock()
+	if n != 0 {
+		t.Fatal("offered while owner terminals are off")
+	}
+	if p, k := runTyped(e.z); len(p) != 0 || len(k) != 0 {
+		t.Fatalf("typed %v %v", p, k)
+	}
+	quiet(t, e)
+}
+
+// The real default reads the config: with nothing configured it is off, with `allow` it is on.
+func TestTerminalConfigDefaultIsOff(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	if ownerTerminalEnabledInConfig() {
+		t.Fatal("on by default")
+	}
+	on := true
+	if err := clicore.SaveConfig(clicore.Config{Daemon: &clicore.DaemonConfig{OwnerTerminal: &on}}); err != nil {
+		t.Fatal(err)
+	}
+	if !ownerTerminalEnabledInConfig() {
+		t.Fatal("not on after the config enabled it")
+	}
+}
+
+func TestTerminalAllowedOffersAndNotifiesAndRetitlesThePane(t *testing.T) {
+	e := termHarness(t)
+	e.start(t)
+	b := e.open(t)
+	b.waitScreen("password")
+	b.send(`{"t":"text","s":"x"}`)
+	eventually(t, "typed", func() bool { p, _ := runTyped(e.z); return len(p) == 1 })
+	eventually(t, "open notice", func() bool { return strings.Contains(e.notes.all(), "Owner terminal OPEN:") })
+	if got := e.z.titleLog(); len(got) == 0 || got[0] != "[owner terminal open]" {
+		t.Fatalf("titles %v", got)
+	}
+	b.send(`{"t":"close"}`)
+	eventually(t, "closed", func() bool { return len(e.f.closeReasons()) > 0 })
+	eventually(t, "close notice", func() bool { return strings.Contains(e.notes.all(), "Owner terminal closed (owner_closed)") })
+	eventually(t, "title restored", func() bool { got := e.z.titleLog(); return len(got) == 2 && got[1] != "[owner terminal open]" })
+	if out := e.logs.String(); strings.Contains(out, "x\n") && strings.Contains(out, "password for me") {
+		t.Fatalf("log leaks content")
+	}
+	quiet(t, e)
+}
+
+// deny mid-session: closes with "disabled" and nothing more is typed, even inputs already queued.
+func TestTerminalDenyMidSessionClosesDisabledAndTypesNothingMore(t *testing.T) {
+	e := termHarness(t)
+	slowWatch() // so the per-input check, not the watchdog, is what must stop the typing
+	e.start(t)
+	b := e.open(t)
+	b.send(`{"t":"text","s":"before"}`)
+	eventually(t, "typed before", func() bool { p, _ := runTyped(e.z); return len(p) == 1 })
+	e.enabled.Store(false)
+	b.send(`{"t":"text","s":"after"}`)
+	b.send(`{"t":"key","k":"Enter"}`)
+	eventually(t, "closed", func() bool { return len(e.f.closeReasons()) > 0 })
+	if r := e.f.closeReasons(); r[0] != "disabled" {
+		t.Fatalf("reasons %v", r)
+	}
+	if p, k := runTyped(e.z); len(p) != 1 || len(k) != 0 {
+		t.Fatalf("typed after deny: %v %v", p, k)
+	}
+	if _, _, enters := e.z.typed(); enters != 1 {
+		t.Fatalf("enters = %d", enters)
+	}
+	quiet(t, e)
+}
+
+// With the watchdog alone (nothing typed) the session still closes promptly.
+func TestTerminalDenyClosesWithoutAnyInput(t *testing.T) {
+	e := termHarness(t)
+	e.start(t)
+	b := e.open(t)
+	b.waitScreen("password")
+	e.enabled.Store(false)
+	b.waitClosed("disabled")
 	quiet(t, e)
 }

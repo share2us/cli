@@ -32,9 +32,11 @@ import (
 // This process is the ONLY place the exact keystrokes and screens exist. Nothing in this file may log
 // text, keys, screens, ciphertext or key material; log lines carry the session id, counts and a reason word.
 //
-// TODO(ADR-059 B): the daemon does not authenticate the BROWSER (who is on the other end of the relay):
-// anyone holding the portal session key material the relay hands over is accepted once the owner opens the
-// session. Owner policy for browser authentication is pending; do not ship this feature wide before it.
+// ADR-059 B (policy decided by the owner): owner terminals are OPT-IN PER MACHINE, off by default
+// (daemon.owner_terminal, `s2u agent terminal allow|deny|status`). The daemon offers, derives keys and types
+// only while this machine's own config has it on, re-read before every offer, identity check and keystroke.
+// On an enabled machine the browser key is still unauthenticated to the daemon (a compromised API could
+// substitute it), so enabling is a trust decision; see the protocol doc.
 //
 // Fail closed, always:
 //   - every input must authenticate under the session key, carry a strictly increasing seq, be small, and
@@ -98,6 +100,9 @@ type termSupervisor struct {
 	sessionID  string // the Claude session (for logs only)
 	recheck    func(context.Context) error
 	signingKey func() (string, error)
+	project    string      // base name of the bound project, for local notices only
+	enabled    func() bool // daemon.owner_terminal on THIS machine (opt-in, default off)
+	notify     func(title, message string)
 	life       context.Context
 
 	finishOnce sync.Once
@@ -116,7 +121,7 @@ func (rt *Runtime) lifeCtx() context.Context {
 
 // newTerminalSupervisor returns nil when this daemon cannot offer a terminal (no terminal-capable API
 // client or no signing key); the run then behaves exactly as before.
-func (rt *Runtime) newTerminalSupervisor(client AgentClient, z zellijDriver, pane resolvedZellijPane, approvalID, session string, recheck func(context.Context) error) *termSupervisor {
+func (rt *Runtime) newTerminalSupervisor(client AgentClient, z zellijDriver, pane resolvedZellijPane, approvalID, session, project string, recheck func(context.Context) error) *termSupervisor {
 	api, ok := apiClient(client).(terminalClient)
 	if !ok {
 		return nil
@@ -125,11 +130,23 @@ func (rt *Runtime) newTerminalSupervisor(client AgentClient, z zellijDriver, pan
 	if signer == nil {
 		signer = defaultTerminalSigningKey
 	}
+	enabled := rt.ownerTerminalOn
+	if enabled == nil {
+		enabled = ownerTerminalEnabledInConfig
+	}
 	return &termSupervisor{
 		api: api, z: z, pane: pane, approvalID: approvalID, sessionID: session, recheck: recheck,
+		project: project, enabled: enabled, notify: rt.notify,
 		signingKey: signer, life: rt.lifeCtx(),
 		finished: make(chan struct{}), done: make(chan struct{}),
 	}
+}
+
+// ownerTerminalEnabledInConfig reads daemon.owner_terminal from this machine's own config file, fresh on
+// every call. An unreadable config counts as off (fail closed).
+func ownerTerminalEnabledInConfig() bool {
+	cfg, err := clicore.LoadConfig()
+	return err == nil && cfg.DaemonSettings().OwnerTerminal
 }
 
 func defaultTerminalSigningKey() (string, error) {
@@ -186,6 +203,10 @@ func (s *termSupervisor) run() {
 	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(s.life))
 	defer cancel()
+	// Opt-in per machine (ADR-059): no offer, no keys, nothing typed unless the owner enabled it here.
+	if !s.enabled() {
+		return
+	}
 	if err := s.recheck(ctx); err != nil {
 		return
 	}
@@ -259,6 +280,8 @@ type termSession struct {
 	textBytes int
 	recent    []time.Time
 	badFrames int
+	announced bool   // the open notice was shown
+	prevTitle string // pane title to restore
 }
 
 func (t *termSession) cursorOf() uint64 {
@@ -307,6 +330,61 @@ func (t *termSession) closeWith(reason string) {
 	}
 	_ = t.sup.api.CloseTerminal(ctx, t.id, reason)
 	log.Printf("terminal %s: closed (%s)", t.id, reason)
+	t.announceClose(reason)
+}
+
+// paneRenamer is implemented by a zellij driver that can retitle a pane (best effort, optional).
+type paneRenamer interface {
+	RenamePane(ctx context.Context, session, pane, name string) error
+}
+
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+// announceOpen tells the person at this machine, locally, that an owner terminal is open: a notification
+// and (best effort, never fatal) a pane title. Ids only; never content.
+func (t *termSession) announceOpen(ctx context.Context) {
+	t.mu.Lock()
+	t.announced = true
+	t.mu.Unlock()
+	if t.sup.notify != nil {
+		t.sup.notify("Share2Us", fmt.Sprintf("Owner terminal OPEN: %s, session %s", t.sup.project, shortID(t.id)))
+	}
+	if r, ok := t.sup.z.(paneRenamer); ok {
+		pane := t.sup.pane
+		if infos, err := t.sup.z.Panes(ctx, pane.Session); err == nil {
+			for _, p := range infos {
+				if !p.Plugin && p.paneID() == pane.Pane {
+					t.mu.Lock()
+					t.prevTitle = p.Title
+					t.mu.Unlock()
+				}
+			}
+		}
+		_ = r.RenamePane(ctx, pane.Session, pane.Pane, "[owner terminal open]")
+	}
+}
+
+func (t *termSession) announceClose(reason string) {
+	t.mu.Lock()
+	announced, prev := t.announced, t.prevTitle
+	t.mu.Unlock()
+	if !announced {
+		return // never opened: nothing was shown
+	}
+	if r, ok := t.sup.z.(paneRenamer); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		pane := t.sup.pane
+		_ = r.RenamePane(ctx, pane.Session, pane.Pane, prev)
+	}
+	if t.sup.notify != nil {
+		t.sup.notify("Share2Us", fmt.Sprintf("Owner terminal closed (%s): %s, session %s", reason, t.sup.project, shortID(t.id)))
+	}
 }
 
 // serve runs the poll loop in this goroutine and the watchdog and screen pump beside it. It returns when
@@ -337,6 +415,10 @@ func (t *termSession) watchdog(ctx context.Context) {
 			t.closeWith("daemon_shutdown")
 			return
 		case <-tick.C:
+		}
+		if !t.sup.enabled() {
+			t.closeWith("disabled")
+			return
 		}
 		t.mu.Lock()
 		opened, openedAt := t.sess != nil, t.openedAt
@@ -397,6 +479,10 @@ func (t *termSession) pollLoop(ctx context.Context) {
 		if st.State != "open" {
 			continue // still offered: inputs are not read before the owner has opened it
 		}
+		if !t.sup.enabled() {
+			t.closeWith("disabled") // no key is derived and nothing in this poll is applied
+			return
+		}
 		if !t.ensureSession(ctx, st.BrowserPub) {
 			return
 		}
@@ -444,6 +530,7 @@ func (t *termSession) ensureSession(ctx context.Context, browserPub string) bool
 	t.mu.Unlock()
 	t.sup.setLive(true)
 	log.Printf("terminal %s: opened by the owner", t.id)
+	t.announceOpen(ctx)
 	go t.screenPump(ctx)
 	return true
 }
@@ -492,6 +579,9 @@ func (t *termSession) applyBatch(ctx context.Context, inputs []clicore.TerminalI
 // reads the screen: if Claude's own input box (idle, with text, busy) or one of its dialogs is showing,
 // the command is over and whatever the owner types would land in Claude's prompt, so the session closes.
 func (t *termSession) guardLocked(ctx context.Context) string {
+	if !t.sup.enabled() {
+		return "disabled"
+	}
 	if err := t.sup.recheck(ctx); err != nil {
 		return "pane_changed"
 	}
