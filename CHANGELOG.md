@@ -12,6 +12,10 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Fixed
+
+- Package managers: the apt repository and the winget package were not updated for the previous release (20261210120953). This release publishes both, so `apt upgrade` and `winget upgrade` pick up the owner Run card feature (`s2u agent suggest-run`).
+
 ## [20261210120953] - 2026-12-10
 
 ### Added
