@@ -58,7 +58,7 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 	switch {
 	case strings.HasPrefix(tool, "mcp__"+ChannelServerName+"__"):
 		switch strings.TrimPrefix(tool, "mcp__"+ChannelServerName+"__") {
-		case "report", "list_agents", "request_status", "channel_read", "request_consent", "consent_status":
+		case "report", "list_agents", "request_status", "channel_read", "request_consent", "consent_status", "suggest_run":
 			return false, ""
 		}
 		return true, "Share2Us: a delivered prompt may not send to or cancel other agents' requests; report back to its sender instead."
@@ -84,6 +84,9 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 	case tool == "Bash" && IsConsentCommand(cwd, bashCommand(input)):
 		// Asking the owner for an OK is always allowed (ADR-055); it grants nothing itself.
 		return false, ""
+	case tool == "Bash" && IsSuggestRunCommand(bashCommand(input)):
+		// Suggesting a command to the owner is always allowed (ADR-059); it runs nothing itself.
+		return false, ""
 	case tool == "Bash" && priv == PrivilegePrivileged:
 		// The owner set this agent to privileged (network and pushes, for deploying):
 		// only the deny rules above apply, as in a headless privileged hop. It used to
@@ -106,7 +109,7 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 		}
 		for _, part := range parts {
 			if !anyRuleMatches(allowed, "Bash", map[string]any{"command": part}) || !readCommandInside(cwd, part) {
-				return true, "Share2Us: a delivered prompt may run only read-only commands (ls, cat, grep and similar; not git status, which can run repository-configured programs); `" + part + "` would need your approval. Run it yourself if you want it."
+				return true, "Share2Us: a delivered prompt may run only read-only commands (ls, cat, grep and similar; not git status, which can run repository-configured programs); `" + part + "` would need your approval, or ask with s2u agent suggest-run. Run it yourself if you want it."
 			}
 		}
 		return false, ""

@@ -93,6 +93,32 @@ func (a app) channelAgentTools() []daemon.ChannelTool {
 			},
 		},
 		{
+			Name: "suggest_run",
+			Description: "Suggest ONE shell command for your owner to run in this session (they press Run or Dismiss in the Share2Us portal). " +
+				"Use it instead of telling them \"run this\" in a window nobody may be watching. It returns at once and runs nothing itself; " +
+				"if they press Run, the command is typed into this session as `! command` and its output appears in this session. " +
+				"One line, at most 500 characters, no secrets.",
+			Properties: map[string]any{
+				"command": str("The one-line command (max 500 characters, no secrets)"),
+				"reason":  str("Optional: why it needs running (max 300 characters)"),
+			},
+			Required: []string{"command"},
+			Run: func(ctx context.Context, raw json.RawMessage) (string, bool) {
+				var in struct {
+					Command string `json:"command"`
+					Reason  string `json:"reason"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil || strings.TrimSpace(in.Command) == "" {
+					return "suggest_run needs a `command`.", true
+				}
+				args := []string{"agent", "suggest-run", "--cmd", in.Command}
+				if strings.TrimSpace(in.Reason) != "" {
+					args = append(args, "--why", in.Reason)
+				}
+				return a.runCaptured(ctx, args...)
+			},
+		},
+		{
 			Name:        "list_agents",
 			Description: "List the agent sessions this session can send work to: the owner's other machines, and agents in shared projects. Shows each agent's id, tool, status, name and device.",
 			Properties:  map[string]any{},
