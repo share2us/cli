@@ -12,6 +12,18 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Fixed
+- **A typed delivery whose window died, or whose prompt never started a turn, no longer holds the session's guard for 24 hours.**
+  The background service marks a delivered prompt active before it types it, and ended it only when that turn finished. If the
+  window closed or was replaced, or the typed text never started a turn, nothing ended it, and the read-only guard stayed on the
+  whole session, including your own typed input, until the service restarted. The service now gives the hop up (the sender is told
+  why, as a failed request) when its Claude process no longer exists, or when the window sits idle for 45 seconds with the prompt
+  never started. A hop queued behind your own long turn is not given up: the window is busy, not idle.
+- **A request whose Claude session ended is ended too** (channel requests, checked every 30 seconds and whenever a guard is
+  checked), instead of waiting for a report that can never come.
+- **The background service no longer logs "typed delivery paused ... hourly cap reached" every 3 seconds.** It logs once per session
+  and reason, then stays quiet for 10 minutes (it wrote the line 469 times in 24 minutes).
+
 ## [20261209152226] - 2026-12-09
 
 ### Fixed

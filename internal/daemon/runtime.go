@@ -33,6 +33,7 @@ const (
 	// Secure ShareNet bookkeeping: hand the key to members who joined, rotate after one
 	// left. Members wait at most this long when no other member's device is online.
 	secureKeysSyncEvery = 5 * time.Minute
+	guardSweepEvery     = 30 * time.Second
 	updateCheckEvery    = 6 * time.Hour
 	cleanupEvery        = 6 * time.Hour
 	schedulerTick       = 30 * time.Second
@@ -116,6 +117,7 @@ type Deps struct {
 // Runtime holds run state (start time, what it owns, the stop hook) so the
 // control server can answer status/owns-receiver and honour a stop request.
 type Runtime struct {
+	pausedLog pausedLogGate // rate-limits the "typed delivery paused" log line
 	// Owner approvals (ADR-052): grant cache, parked requests, the bridge for continuations.
 	approvalsOnce    sync.Once
 	approvalsState   *approvalState
@@ -421,6 +423,13 @@ func (rt *Runtime) scheduler(ctx context.Context, opts Options, deps Deps) {
 		{name: "own-devices-refresh", every: ownDevicesRefreshEvery, run: func(c context.Context) error {
 			if opts.AgentBridge && opts.LANDiscoverable && deps.RefreshOwnDevices != nil {
 				deps.RefreshOwnDevices(c)
+			}
+			return nil
+		}},
+		{name: "guard-sweep", every: guardSweepEvery, run: func(c context.Context) error {
+			// A channel request whose Claude process died can never be reported; end it instead of guarding for 24h.
+			if n := rt.hub().dropDead(processAlive); n > 0 {
+				deps.logf("agent-bridge: ended %d request(s) whose Claude session no longer exists", n)
 			}
 			return nil
 		}},
