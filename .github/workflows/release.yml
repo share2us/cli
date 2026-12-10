@@ -86,7 +86,6 @@ jobs:
             exit 0
           fi
           sudo apt-get update -qq
-          sudo apt-get update -qq
           sudo apt-get install -y -qq osslsigncode
           printf '%s' "$SIGN_PFX_B64" | base64 -d > "$RUNNER_TEMP/signing.pfx"
           # -readpass, not -pass: a password on the command line is visible in the
