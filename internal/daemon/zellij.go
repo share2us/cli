@@ -143,7 +143,7 @@ func (z *systemZellij) Dump(ctx context.Context, session, pane string) (string, 
 }
 
 func (z *systemZellij) Paste(ctx context.Context, session, pane, text string) error {
-	_, err := z.run(ctx, "--session", session, "action", "paste", "--pane-id", "terminal_"+pane, text)
+	_, err := z.run(ctx, "--session", session, "action", "paste", "--pane-id", "terminal_"+pane, "--", text)
 	return err
 }
 

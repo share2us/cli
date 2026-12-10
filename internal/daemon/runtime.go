@@ -171,6 +171,12 @@ type Runtime struct {
 	processPane func(int) *ZellijPane
 	// typedMu serializes the persisted per-session delivery counter.
 	typedMu sync.Mutex
+	// life is the daemon's lifetime context (set by Run): terminal sessions close when it ends.
+	life context.Context
+	// termWG counts running interactive-terminal supervisors; Run waits briefly for them on shutdown.
+	termWG sync.WaitGroup
+	// termSigningKey returns the device's Ed25519 signing private key (tests inject one).
+	termSigningKey func() (string, error)
 }
 
 func (rt *Runtime) processZellijPane(pid int) *ZellijPane {
@@ -230,6 +236,7 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		ownsInbox: opts.RunInbox,
 		warnTab:   opts.WarnTab,
 		stop:      cancel,
+		life:      ctx,
 	}
 
 	// Single-instance lock + control endpoint. Binding it is the lock.
@@ -281,6 +288,14 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	<-ctx.Done()
 	deps.logf("share2us daemon stopping")
 	wg.Wait()
+	// Open terminal sessions close themselves when ctx ends (ADR-059 step 4); give them a moment to
+	// tell the relay, so an owner's browser does not sit on a dead terminal.
+	termDone := make(chan struct{})
+	go func() { rt.termWG.Wait(); close(termDone) }()
+	select {
+	case <-termDone:
+	case <-time.After(6 * time.Second):
+	}
 	return nil
 }
 

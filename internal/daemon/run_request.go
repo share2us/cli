@@ -26,8 +26,9 @@ import (
 // session, the daemon types `! <command>` into the agent's own Claude window through the same
 // guarded path as a typed delivery, then reports the screen's new output back to the sender.
 //
-// TODO(ADR-059 step 4): a screen that is not Claude's input (sudo or y/N prompt) will later
-// upgrade the card to an interactive terminal. Until then nothing is ever typed into one.
+// ADR-059 step 4 (terminal.go): a command that is still running after a few seconds (a sudo or y/N
+// prompt) is offered to the owner as an interactive terminal on that one pane. Only an owner-opened
+// session ever types into a non-Claude screen; the daemon itself never does.
 
 const (
 	runMaxCommand = 500
@@ -248,7 +249,7 @@ const (
 func (rt *Runtime) executeRun(parent context.Context, client AgentClient, id string, p pendingRun) {
 	// The approval's polling deadline must not cut a typing attempt in half (a pasted command left in
 	// the window, a cleanup that never runs): give the attempt its own bounded context.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), runBusyWindow+runScreenMax+time.Minute)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), runBusyWindow+runScreenMax+termOfferLife+termOpenLife+time.Minute)
 	defer cancel()
 	report := func(status, text string) {
 		if p.requestID != "" {
@@ -363,7 +364,26 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	if err := z.Enter(ctx, pane.Session, pane.Pane); err != nil {
 		return runFailed, "pressing Enter failed; the command may or may not have started."
 	}
-	return runDone, rt.collectRunOutput(ctx, z, pane, before, p.command)
+	// ADR-059 step 4: if the command is still going after a few seconds, offer the owner an interactive
+	// terminal for this one pane. Nothing here types anything; the session does, only for the owner.
+	recheck := func(c context.Context) error {
+		list, _ := LoadBindings()
+		b, ok := BindingForSession(list, p.session)
+		if !ok || b.AgentID != p.agentID || b.Zellij == nil || binding.Zellij == nil || *b.Zellij != *binding.Zellij ||
+			b.TypedDeliveryDisabled || b.Paused || !TerminalTypedReady(p.session, found.PID) {
+			return errors.New("the session's binding or process identity changed")
+		}
+		cur, err := resolveZellijPaneWith(c, z, b, *found, processPane)
+		if err != nil || cur != pane {
+			return errors.New("the session's pane identity changed")
+		}
+		return nil
+	}
+	sup := rt.newTerminalSupervisor(client, z, pane, id, p.session, recheck)
+	if sup != nil {
+		sup.start(rt)
+	}
+	return runDone, rt.collectRunOutput(ctx, z, pane, before, p.command, sup)
 }
 
 // waitForPastedRun: the input shows exactly the command (Claude may drop or keep the leading
@@ -395,10 +415,14 @@ func waitForPastedRun(ctx context.Context, z zellijDriver, pane resolvedZellijPa
 
 // collectRunOutput watches the pane until Claude's prompt is back (screen settled and changed
 // from before) or runScreenMax, and returns the new output with secrets withheld.
-func (rt *Runtime) collectRunOutput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, before, command string) string {
+func (rt *Runtime) collectRunOutput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, before, command string, sup *termSupervisor) string {
+	if sup != nil {
+		// The run is over when this returns, however it ends: the terminal (if any) closes with it.
+		defer func() { sup.finish(); sup.wait() }()
+	}
 	end := time.Now().Add(runScreenMax)
-	last, stable := "", 0
-	timedOut := false
+	last := ""
+	var idleSince time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -409,22 +433,21 @@ func (rt *Runtime) collectRunOutput(ctx context.Context, z zellijDriver, pane re
 		if err != nil {
 			return "Ran the command, but the window could not be read for its output."
 		}
+		// Claude's idle prompt must be back, and stay unchanged, for runIdleFor.
 		if safeClaudeInput(screen) && screen != before {
-			if screen == last {
-				stable++
-			} else {
-				stable = 0
+			if screen != last || idleSince.IsZero() {
+				idleSince = time.Now()
 			}
-			if stable >= 1 {
+			if time.Since(idleSince) >= runIdleFor {
 				return finishRunOutput(screen, before, command, false)
 			}
 		} else {
-			stable = 0
+			idleSince = time.Time{}
 		}
 		last = screen
-		if !time.Now().Before(end) {
-			timedOut = true
-			return finishRunOutput(screen, before, command, timedOut)
+		// An owner-opened terminal keeps the watch going (it has its own 10 minute limit).
+		if !time.Now().Before(end) && !(sup != nil && sup.live()) {
+			return finishRunOutput(screen, before, command, true)
 		}
 	}
 }

@@ -12,6 +12,18 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+
+- Interactive terminal for an approved run: if a command the owner pressed Run on is still going after 5 seconds (a `sudo` password or a y/N prompt), the daemon offers the owner a terminal in the portal Run card. Only when the owner opens it, the daemon sends the screen (end-to-end encrypted, the Share2Us relay sees only ciphertext) and types the owner's text and a short list of keys (Enter, Backspace, Tab, Escape, arrows, Ctrl-c, Ctrl-d) into that one pane. It closes after 10 minutes, when the run finishes, when the owner closes it, when the pane or Claude process changes, or when the daemon stops, and keystrokes are never logged or stored. Requires the `agent_terminal_enabled` entitlement.
+
+### Changed
+
+- A run is now treated as finished when Claude's idle prompt has been back for 3 seconds (was: unchanged for one poll).
+
+### Fixed
+
+- Text pasted into a pane through the daemon that begins with `-` is no longer read as a zellij option.
+
 ## [20261210122444] - 2026-12-10
 
 ### Fixed
