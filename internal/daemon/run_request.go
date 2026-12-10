@@ -366,7 +366,17 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	}
 	// ADR-059 step 4: if the command is still going after a few seconds, offer the owner an interactive
 	// terminal for this one pane. Nothing here types anything; the session does, only for the owner.
+	// Process identity: the pid must still be alive AND have the start time it had when the terminal was
+	// offered, so a recycled pid (a different program) is never treated as the Claude we approved.
+	// Without a start time (unsupported platform) the identity cannot be proven: fail closed.
+	startedAt, haveStart := processStartTime(found.PID)
 	recheck := func(c context.Context) error {
+		if !haveStart || !processAlive(found.PID) {
+			return errors.New("the session's process is gone or cannot be identified")
+		}
+		if now, ok := processStartTime(found.PID); !ok || now != startedAt {
+			return errors.New("the session's process identity changed")
+		}
 		list, _ := LoadBindings()
 		b, ok := BindingForSession(list, p.session)
 		if !ok || b.AgentID != p.agentID || b.Zellij == nil || binding.Zellij == nil || *b.Zellij != *binding.Zellij ||

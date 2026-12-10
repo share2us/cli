@@ -32,22 +32,29 @@ import (
 // This process is the ONLY place the exact keystrokes and screens exist. Nothing in this file may log
 // text, keys, screens, ciphertext or key material; log lines carry the session id, counts and a reason word.
 //
+// TODO(ADR-059 B): the daemon does not authenticate the BROWSER (who is on the other end of the relay):
+// anyone holding the portal session key material the relay hands over is accepted once the owner opens the
+// session. Owner policy for browser authentication is pending; do not ship this feature wide before it.
+//
 // Fail closed, always:
 //   - every input must authenticate under the session key, carry a strictly increasing seq, be small, and
 //     parse to exactly one known message; anything else is dropped;
-//   - the pane and the Claude process identity are re-resolved every termCheckEvery and before every input
-//     batch; any mismatch closes the session and nothing more is typed;
+//   - the pane and the Claude process identity (pid alive, same start time) are re-resolved every
+//     termCheckEvery and immediately before EVERY paste or key, together with a screen check: if Claude's
+//     own input box or a Claude dialog is on screen the command is over and the session closes ("finished");
+//   - the daemon enforces its own caps (rate, count, text bytes) whatever the server does;
 //   - typing happens under the same mutex that close takes, so nothing is typed after close returns;
 //   - the session ends on owner close, expiry (10 min after opening, 30 min offered), the run finishing
 //     (Claude's idle prompt back for runIdleFor), a pane change, a relay failure and daemon shutdown.
 
 const (
-	termMaxScreen   = 32 * 1024 // bytes of sealed screen frame (the API cap on a frame)
-	termMaxText     = 256       // characters of one text input
-	termMaxInputCT  = 1024      // bytes of one sealed input (the API cap)
-	termMaxBatch    = 64        // inputs applied from one poll
-	termMaxPollFail = 5
-	termMaxPostFail = 5
+	termMaxScreen    = 32 * 1024 // bytes of sealed screen frame (the API cap on a frame)
+	termMaxText      = 256       // characters of one text input
+	termMaxInputCT   = 1024      // bytes of one sealed input (the API cap)
+	termMaxBatch     = 16        // inputs applied from one poll (each is still checked on its own)
+	termMaxBadFrames = 256       // frames that fail to authenticate before the relay is treated as hostile
+	termMaxPollFail  = 5
+	termMaxPostFail  = 5
 )
 
 var (
@@ -59,13 +66,19 @@ var (
 	termPollWait    = 25                     // long-poll seconds
 	termPollRetry   = time.Second
 	runIdleFor      = 3 * time.Second // Claude's idle prompt must be back this long to call the run finished
+
+	// Daemon-side caps, independent of anything the server enforces (ADR-059 review, 2026-12-11).
+	termMaxInputs    = 2000      // authenticated inputs per session, then close "limit"
+	termMaxTextBytes = 50 * 1024 // bytes of typed text per session, then close "limit"
+	termRatePerSec   = 20        // inputs per termRateWindow; extra ones are dropped, not typed
+	termRateWindow   = time.Second
 )
 
 // termKeys is the whole set of keys a browser may press, mapped to the zellij send-keys names.
 var termKeys = map[string]string{
 	"Enter": "Enter", "Backspace": "Backspace", "Tab": "Tab", "Escape": "Esc",
 	"Up": "Up", "Down": "Down", "Left": "Left", "Right": "Right",
-	"Ctrl-c": "Ctrl c", "Ctrl-d": "Ctrl d",
+	"Ctrl-c": "Ctrl c", // no Ctrl-d: it would end a shell or a Python REPL the owner did not mean to leave
 }
 
 // terminalClient is what the terminal needs of the API client.
@@ -176,6 +189,11 @@ func (s *termSupervisor) run() {
 	if err := s.recheck(ctx); err != nil {
 		return
 	}
+	// Offer only while something other than Claude is on the screen (a command still running or waiting).
+	// Claude's idle prompt means the run is over; offering then would aim the owner at Claude's prompt.
+	if screen, err := s.z.Dump(ctx, s.pane.Session, s.pane.Pane); err != nil || terminalScreenVerdict(screen) != "" {
+		return
+	}
 	priv, err := s.signingKey()
 	if err != nil {
 		log.Printf("terminal %s: not offered: %v", s.approvalID, err)
@@ -235,7 +253,21 @@ type termSession struct {
 	openedAt time.Time
 	closed   bool
 	cancel   context.CancelFunc
-	cursor   uint64 // highest relayed input seq seen (poll cursor only; acceptance is clicore's rule)
+	// Input accounting (all under mu). The poll cursor is NOT kept here: it is sess.LastReceived(), which
+	// only moves for frames that authenticated, never for a seq the (untrusted) relay merely claims.
+	nInputs   int
+	textBytes int
+	recent    []time.Time
+	badFrames int
+}
+
+func (t *termSession) cursorOf() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.sess == nil {
+		return 0
+	}
+	return t.sess.LastReceived()
 }
 
 func (t *termSession) isClosed() bool {
@@ -321,6 +353,11 @@ func (t *termSession) watchdog(ctx context.Context) {
 			t.closeWith("pane_changed")
 			return
 		}
+		pane := t.sup.pane
+		if screen, err := t.sup.z.Dump(ctx, pane.Session, pane.Pane); err == nil && terminalScreenVerdict(screen) != "" {
+			t.closeWith("finished") // also covers an unopened offer
+			return
+		}
 	}
 }
 
@@ -328,7 +365,10 @@ func (t *termSession) pollLoop(ctx context.Context) {
 	fails := 0
 	for ctx.Err() == nil && !t.isClosed() {
 		t.mu.Lock()
-		cursor := t.cursor
+		var cursor uint64
+		if t.sess != nil {
+			cursor = t.sess.LastReceived()
+		}
 		t.mu.Unlock()
 		pctx, pcancel := context.WithTimeout(ctx, time.Duration(termPollWait+10)*time.Second)
 		st, err := t.sup.api.PollTerminal(pctx, t.id, cursor, termPollWait)
@@ -361,6 +401,15 @@ func (t *termSession) pollLoop(ctx context.Context) {
 			return
 		}
 		t.applyBatch(ctx, st.Inputs)
+		if len(st.Inputs) > 0 && t.cursorOf() == cursor {
+			// Nothing authenticated, so the cursor stood still and the relay would hand the same
+			// frames straight back: wait instead of spinning.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(termPollRetry):
+			}
+		}
 	}
 }
 
@@ -405,98 +454,172 @@ type termInput struct {
 	K *string `json:"k,omitempty"`
 }
 
-// applyBatch opens, validates and types one poll's inputs. Identity is re-checked first; a mismatch
-// closes the session before anything is typed.
+// applyBatch opens, validates and types one poll's inputs (at most termMaxBatch). The pane/process
+// identity and the screen are checked again immediately before EVERY keystroke inside applyOne, so a
+// swap or a finished command cannot slip through while a batch is being typed.
 func (t *termSession) applyBatch(ctx context.Context, inputs []clicore.TerminalInput) {
 	if len(inputs) == 0 {
 		return
 	}
 	sort.Slice(inputs, func(i, j int) bool { return inputs[i].Seq < inputs[j].Seq })
 	if len(inputs) > termMaxBatch {
-		inputs = inputs[:termMaxBatch]
-	}
-	t.mu.Lock()
-	for _, in := range inputs {
-		if in.Seq > t.cursor {
-			t.cursor = in.Seq
-		}
-	}
-	t.mu.Unlock()
-	if err := t.sup.recheck(ctx); err != nil {
-		t.closeWith("pane_changed")
-		return
+		inputs = inputs[:termMaxBatch] // the rest stay behind the cursor and come back next poll
 	}
 	dropped := 0
 	for _, in := range inputs {
-		closeNow, ok := t.applyOne(ctx, in)
+		reason, ok := t.applyOne(ctx, in)
 		if !ok {
 			dropped++
 		}
-		if closeNow {
-			t.closeWith("owner_closed")
+		if reason != "" {
+			t.closeWith(reason)
 			return
 		}
 	}
 	if dropped > 0 {
 		log.Printf("terminal %s: dropped %d input(s)", t.id, dropped)
 	}
+	t.mu.Lock()
+	bad := t.badFrames
+	t.mu.Unlock()
+	if bad > termMaxBadFrames {
+		t.closeWith("relay_error")
+	}
 }
 
-// applyOne handles one frame. ok=false means it was dropped. Typing happens under mu with the closed
-// check, so a close that has returned is never followed by a keystroke.
-func (t *termSession) applyOne(ctx context.Context, in clicore.TerminalInput) (closeNow, ok bool) {
-	if len(in.CT) > base64.StdEncoding.EncodedLen(termMaxInputCT) {
-		return false, false
+// guardLocked is called with mu held, immediately before a Paste or Key. It returns "" when typing is
+// allowed, else the reason to close the session. It re-resolves the pane and Claude process identity and
+// reads the screen: if Claude's own input box (idle, with text, busy) or one of its dialogs is showing,
+// the command is over and whatever the owner types would land in Claude's prompt, so the session closes.
+func (t *termSession) guardLocked(ctx context.Context) string {
+	if err := t.sup.recheck(ctx); err != nil {
+		return "pane_changed"
 	}
-	ct, err := base64.StdEncoding.DecodeString(in.CT)
-	if err != nil || len(ct) > termMaxInputCT {
-		return false, false
+	pane := t.sup.pane
+	screen, err := t.sup.z.Dump(ctx, pane.Session, pane.Pane)
+	if err != nil {
+		return "screen_unreadable" // cannot see what we would type into: fail closed
 	}
+	return terminalScreenVerdict(screen)
+}
+
+// terminalScreenVerdict is "" when the screen is NOT Claude's own chrome (a command waiting for input, or
+// Claude's bash-mode box with its "! for shell mode" footer), else "finished". Claude's normal "❯" input
+// box (empty or holding text) means the command is over; so does a Claude dialog, which is a boxed block
+// between horizontal rules. A bare "Do you want to continue? [Y/n]" from a command has no rules and is
+// still the command's own question, so it stays typeable.
+func terminalScreenVerdict(screen string) string {
+	if claudeUIReady(screen) {
+		return "finished"
+	}
+	if parseClaudeScreen(screen).Dialog {
+		lines := strings.Split(ansiSequence.ReplaceAllString(screen, ""), "\n")
+		for i := len(lines) - 1; i >= 0 && i >= len(lines)-15; i-- {
+			if claudeHorizontalRule(lines[i]) {
+				return "finished"
+			}
+		}
+	}
+	return ""
+}
+
+// applyOne handles one frame. ok=false means it was dropped; a non-empty reason means close the session
+// with it. Typing happens under mu with the closed check, so a close that has returned is never followed
+// by a keystroke.
+func (t *termSession) applyOne(ctx context.Context, in clicore.TerminalInput) (closeReason string, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed || t.sess == nil {
-		return false, false
+		return "", false
+	}
+	if len(in.CT) > base64.StdEncoding.EncodedLen(termMaxInputCT) {
+		t.badFrames++
+		return "", false
+	}
+	ct, err := base64.StdEncoding.DecodeString(in.CT)
+	if err != nil || len(ct) > termMaxInputCT {
+		t.badFrames++
+		return "", false
 	}
 	pt, err := t.sess.Open(in.Seq, ct)
 	if err != nil {
-		return false, false // replay, wrong key/direction/session, tampered, oversize
+		t.badFrames++
+		return "", false // replay, wrong key/direction/session, tampered, oversize
 	}
 	var msg termInput
 	dec := json.NewDecoder(strings.NewReader(string(pt)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&msg); err != nil || dec.More() {
-		return false, false
+		return "", false
 	}
 	pane := t.sup.pane
 	switch {
 	case msg.T == "close" && msg.S == nil && msg.K == nil:
-		return true, true
+		return "owner_closed", true
 	case msg.T == "text" && msg.S != nil && msg.K == nil:
 		if !validTermText(*msg.S) {
-			return false, false
+			return "", false
 		}
-		return false, t.sup.z.Paste(ctx, pane.Session, pane.Pane, *msg.S) == nil
+		if admit, r := t.admitLocked(len(*msg.S)); !admit {
+			return r, false
+		}
+		if r := t.guardLocked(ctx); r != "" {
+			return r, false
+		}
+		return "", t.sup.z.Paste(ctx, pane.Session, pane.Pane, *msg.S) == nil
 	case msg.T == "key" && msg.K != nil && msg.S == nil:
 		name, allowed := termKeys[*msg.K]
 		if !allowed {
-			return false, false
+			return "", false
+		}
+		if admit, r := t.admitLocked(0); !admit {
+			return r, false
+		}
+		if r := t.guardLocked(ctx); r != "" {
+			return r, false
 		}
 		if name == "Enter" {
-			return false, t.sup.z.Enter(ctx, pane.Session, pane.Pane) == nil
+			return "", t.sup.z.Enter(ctx, pane.Session, pane.Pane) == nil
 		}
-		return false, t.sup.z.Key(ctx, pane.Session, pane.Pane, name) == nil
+		return "", t.sup.z.Key(ctx, pane.Session, pane.Pane, name) == nil
 	}
-	return false, false
+	return "", false
 }
 
-// validTermText: 1-256 printable characters. Control characters (including ESC, which could end a
+// admitLocked applies the daemon's own caps to one authenticated input about to be typed. admit=false
+// with reason "limit" means the session's total budget is spent (close it); admit=false with no reason
+// means it came too fast and is dropped.
+func (t *termSession) admitLocked(textBytes int) (admit bool, reason string) {
+	if t.nInputs >= termMaxInputs || t.textBytes+textBytes > termMaxTextBytes {
+		return false, "limit"
+	}
+	now := time.Now()
+	keep := t.recent[:0]
+	for _, at := range t.recent {
+		if now.Sub(at) < termRateWindow {
+			keep = append(keep, at)
+		}
+	}
+	t.recent = keep
+	if len(t.recent) >= termRatePerSec {
+		return false, ""
+	}
+	t.recent = append(t.recent, now)
+	t.nInputs++
+	t.textBytes += textBytes
+	return true, ""
+}
+
+// validTermText: 1-256 printable characters. Format characters (Unicode Cf: bidi overrides, zero-width
+// space/joiners, U+FEFF, soft hyphen) are refused so nothing invisible lands in a password or command.
+// Control characters (including ESC, which could end a
 // bracketed paste early, CR and LF; Enter is a key), line/paragraph separators and invalid UTF-8 are refused.
 func validTermText(s string) bool {
 	if s == "" || !utf8.ValidString(s) || utf8.RuneCountInString(s) > termMaxText {
 		return false
 	}
 	for _, r := range s {
-		if unicode.IsControl(r) || r == ' ' || r == ' ' || r == utf8.RuneError {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == ' ' || r == ' ' || r == utf8.RuneError {
 			return false
 		}
 	}
@@ -527,6 +650,10 @@ func (t *termSession) screenPump(ctx context.Context) {
 				return
 			}
 			continue
+		}
+		if terminalScreenVerdict(screen) != "" {
+			t.closeWith("finished") // Claude's own prompt or a dialog is showing: the command is over
+			return
 		}
 		if !first && screen == last {
 			continue
