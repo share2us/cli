@@ -60,9 +60,10 @@ func TestRunInWindowPassesThroughAndTakesEscape(t *testing.T) {
 	os.Stdin, os.Stdout = slave, slave
 	defer func() { os.Stdin, os.Stdout = oldIn, oldOut }()
 
-	// The child records its window socket like a hook would, then reads 2 bytes (a typed
-	// "a" and the Escape) and prints them in hex.
-	cmd := exec.Command("sh", "-c", `printf %s "$S2U_WINDOW_CONTROL" > "$SOCKFILE"; stty raw -echo; v=$(dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n'); printf "GOT:%s\n" "$v"; exit 7`)
+	// The child records its window socket like a hook would, reads the typed "a", drops a marker file so the test knows the
+	// "a" has gone all the way through, then reads the Escape and prints both in hex. (The marker is what keeps the order
+	// strict: the typed key and the daemon's Escape travel different paths, so sending them back to back raced.)
+	cmd := exec.Command("sh", "-c", `printf %s "$S2U_WINDOW_CONTROL" > "$SOCKFILE"; stty raw -echo; a=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); : > "$SOCKFILE.first"; b=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); printf "GOT:%s%s\n" "$a" "$b"; exit 7`)
 	sockFile := filepath.Join(t.TempDir(), "sock")
 	cmd.Env = append(os.Environ(), "SOCKFILE="+sockFile)
 	done := make(chan error, 1)
@@ -81,6 +82,15 @@ func TestRunInWindowPassesThroughAndTakesEscape(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)                   // let the child reach raw mode
 	if _, err := master.Write([]byte("a")); err != nil { // the user types
 		t.Fatal(err)
+	}
+	for i := 0; i < 500; i++ { // wait for the child to have READ the typed key, so the Escape cannot overtake it
+		if _, err := os.Stat(sockFile + ".first"); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(sockFile + ".first"); err != nil {
+		t.Fatal("the typed key never reached the child")
 	}
 	t.Setenv(windowControlEnv, sock)
 	RecordWindowControl("sess-2")

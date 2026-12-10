@@ -47,7 +47,11 @@ func (a app) agentGuards() int {
 		if !g.Since.IsZero() {
 			age = time.Since(g.Since).Round(time.Second).String()
 		}
-		fmt.Fprintf(a.stdout, "%s  %-7s  session %s  held for %s\n", g.Request, kind, shortID(g.Session), age)
+		turns := ""
+		if g.Channel && g.Turns > 0 {
+			turns = fmt.Sprintf(", %d turn(s) ended since without a report", g.Turns)
+		}
+		fmt.Fprintf(a.stdout, "%s  %-7s  session %s  held for %s%s\n", g.Request, kind, shortID(g.Session), age, turns)
 	}
 	fmt.Fprintf(a.stdout, "If one is finished, end its guard with: %s agent release <request-id>\n", commandName)
 	return 0

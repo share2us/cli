@@ -431,6 +431,12 @@ func (rt *Runtime) scheduler(ctx context.Context, opts Options, deps Deps) {
 			if n := rt.hub().dropDead(processAlive); n > 0 {
 				deps.logf("agent-bridge: ended %d request(s) whose Claude session no longer exists", n)
 			}
+			now := time.Now()
+			for _, g := range rt.hub().staleChannelGuards(now, staleGuardAfter) {
+				title, body := staleGuardMessage(g, now)
+				deps.logf("agent-bridge: request %s has held the guard of session %s for %s (%d turn(s) ended since)", g.Request, g.Session, now.Sub(g.Since).Round(time.Minute), g.Turns)
+				rt.notify(title, body)
+			}
 			return nil
 		}},
 		{name: "secure-keys-sync", every: secureKeysSyncEvery, run: func(c context.Context) error {
