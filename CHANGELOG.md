@@ -12,6 +12,17 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+- **You are told when a delivered request is still holding a session's read-only guard.** A request delivered through the channel
+  ends only when the agent reports its result; if the agent answered some other way, the guard stays on that session, your own
+  prompts included. After 30 minutes, once at least one turn has ended since, the background service sends one notification
+  naming the request and the command that ends it (`s2u agent release <request-id>`). `s2u agent guards` now also shows how
+  many turns have ended since each channel request was picked up.
+
+### Fixed
+- Test only: `TestRunInWindowPassesThroughAndTakesEscape` raced (a typed key and the daemon's Escape take different paths); it now
+  waits for the typed key to arrive before sending the Escape (the old version failed 32 of 80 runs under load, the new one 0 of 60).
+
 ## [20261210065846] - 2026-12-10
 
 ### Fixed

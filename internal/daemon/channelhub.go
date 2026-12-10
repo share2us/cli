@@ -56,6 +56,8 @@ type channelHub struct {
 	awaiting  map[string][]string          // request -> refused uses its owner is still deciding (with the approval page)
 	since     map[string]time.Time         // request -> when it became active (shown by `s2u agent guards`)
 	endReason map[string]string            // typed request -> why the daemon ended it (read once by the hop that waits on it)
+	turns     map[string]int               // channel request -> turns that ended since it was picked up without a report
+	told      map[string]bool              // channel request -> the owner was already notified that it holds the guard
 }
 
 func newChannelHub() *channelHub {
@@ -65,6 +67,7 @@ func newChannelHub() *channelHub {
 		active: map[string]map[string]bool{}, activePID: map[string]int{}, owner: map[string]string{},
 		guard: map[string]bool{}, guardPID: map[string]int{}, proven: map[string]bool{}, channel: map[string]bool{},
 		reported: map[string]string{}, denied: map[string][]string{}, awaiting: map[string][]string{}, since: map[string]time.Time{}, endReason: map[string]string{},
+		turns: map[string]int{}, told: map[string]bool{},
 	}
 }
 
@@ -377,7 +380,8 @@ func (h *channelHub) turnEndedForCaller(session, requestID string, verifyTyped b
 		}
 		out, reported := h.reported[id]
 		if h.channel[id] && !reported {
-			continue // an unrelated owner turn is not this request's report
+			h.turns[id]++ // counted so the owner can be told when it is still holding the guard (staleChannelGuards)
+			continue      // an unrelated owner turn is not this request's report
 		}
 		if !reported && id == requestID && reply != "" {
 			out = replyForSender(reply)
@@ -422,6 +426,8 @@ func (h *channelHub) forget(requestID string) {
 	delete(h.awaiting, requestID)
 	delete(h.activePID, requestID)
 	delete(h.since, requestID)
+	delete(h.turns, requestID)
+	delete(h.told, requestID)
 	if s, ok := h.owner[requestID]; ok {
 		delete(h.active[s], requestID)
 		if len(h.active[s]) == 0 {

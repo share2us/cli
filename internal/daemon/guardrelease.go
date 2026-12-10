@@ -20,6 +20,8 @@ type GuardInfo struct {
 	Request string    `json:"request"`
 	Channel bool      `json:"channel"`
 	Since   time.Time `json:"since"`
+	// Turns: turns that ended since a channel request was picked up, none of them its report.
+	Turns int `json:"turns,omitempty"`
 }
 
 // holderInfo is the oldest request holding session's guard (zero value when none).
@@ -64,7 +66,7 @@ func (h *channelHub) Guards() []GuardInfo {
 	var out []GuardInfo
 	for session, ids := range h.active {
 		for id := range ids {
-			out = append(out, GuardInfo{Session: session, Request: id, Channel: h.channel[id], Since: h.since[id]})
+			out = append(out, GuardInfo{Session: session, Request: id, Channel: h.channel[id], Since: h.since[id], Turns: h.turns[id]})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Since.Before(out[j].Since) })
@@ -145,4 +147,44 @@ func (h *channelHub) dropDead(alive func(int) bool) int {
 		}
 	}
 	return n
+}
+
+// staleGuardAfter: how long a channel request must have held a guard (with a turn ended since) before the owner is told.
+var staleGuardAfter = 30 * time.Minute
+
+// staleChannelGuards returns the channel requests that have held a guard for at least minAge, with at least one turn
+// ended since they were picked up, and that the owner has not been told about yet (each is returned once). A channel
+// request is completed only by the agent's report; one whose agent answered some other way stays until released, and
+// the guard applies to the owner's own prompts in that session too, so it is surfaced instead of left silent.
+func (h *channelHub) staleChannelGuards(now time.Time, minAge time.Duration) []GuardInfo {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []GuardInfo
+	for session, ids := range h.active {
+		for id := range ids {
+			if !h.channel[id] || h.told[id] || h.turns[id] < 1 {
+				continue
+			}
+			since := h.since[id]
+			if since.IsZero() || now.Sub(since) < minAge {
+				continue
+			}
+			h.told[id] = true
+			out = append(out, GuardInfo{Session: session, Request: id, Channel: true, Since: since, Turns: h.turns[id]})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Since.Before(out[j].Since) })
+	return out
+}
+
+// staleGuardMessage is the desktop notification for a stale channel guard.
+func staleGuardMessage(g GuardInfo, now time.Time) (title, body string) {
+	short := g.Session
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	held := now.Sub(g.Since).Round(time.Minute)
+	return "Share2Us: a request is still holding a guard",
+		"A delivered request has kept session " + short + " read-only for " + held.String() +
+			" (including your own prompts there). If it is finished, run: s2u agent release " + g.Request
 }
