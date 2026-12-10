@@ -313,6 +313,7 @@ func askOwner(in hookInput, reason string, hold time.Duration, call func(daemonc
 	text := daemon.ActionText(in.ToolName, in.ToolInput)
 	// The guard's message speaks to the agent ("run it yourself"); the owner sees the why only.
 	ownerReason := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(reason, "Share2Us: "), " Run it yourself if you want it."))
+	ownerReason = strings.ReplaceAll(ownerReason, ", or ask with s2u agent suggest-run.", ".")
 	resp, ok := call(daemonctl.Request{Op: "approval-check", Args: map[string]string{
 		"session": in.SessionID, "tool": in.ToolName, "text": text, "reason": ownerReason}})
 	var check struct {

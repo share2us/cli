@@ -207,6 +207,8 @@ func (rt *Runtime) approvalControl(req daemonctl.Request) (daemonctl.Response, b
 		return rt.consentRequestOp(ctx, req.Args), true
 	case "consent-status":
 		return rt.consentStatusOp(ctx, req.Args["id"]), true
+	case "run-request", "run_request":
+		return rt.runRequestOp(ctx, req.Args), true
 	case "approval-park":
 		rt.parkApproval(req.Args["id"], req.Args["session"])
 		return daemonctl.Response{OK: true}, true

@@ -39,6 +39,12 @@ func typedUsagePath() (string, error) {
 // A corrupt/unwritable counter fails closed: channel or waiting delivery may
 // still proceed, but automatic typing does not.
 func reserveTypedDeliveryAt(path, session string, now time.Time) (count int, reason string, err error) {
+	return reserveUsageAt(path, session, typedDeliveryCap, now)
+}
+
+// reserveUsageAt is reserveTypedDeliveryAt with the cap as a parameter: an owner-approved run
+// (ADR-059) counts under its own key and cap, never against the 30/hour typed deliveries.
+func reserveUsageAt(path, session string, limit int, now time.Time) (count int, reason string, err error) {
 	if session == "" {
 		return 0, "session required", os.ErrInvalid
 	}
@@ -68,7 +74,7 @@ func reserveTypedDeliveryAt(path, session string, now time.Time) (count int, rea
 		}
 	}
 	times := usage[session]
-	if len(times) >= typedDeliveryCap {
+	if len(times) >= limit {
 		return len(times), "hourly cap reached", nil
 	}
 	if typedDeliveryCooldown > 0 && len(times) != 0 && now.Sub(times[len(times)-1]) < typedDeliveryCooldown {
@@ -112,4 +118,15 @@ func (rt *Runtime) reserveTypedDelivery(session string) (int, string, error) {
 		return 0, "", err
 	}
 	return reserveTypedDeliveryAt(path, session, time.Now())
+}
+
+// reserveRun counts one owner-approved run for the session against runHourlyCap (10/hour).
+func (rt *Runtime) reserveRun(session string) (int, string, error) {
+	rt.typedMu.Lock()
+	defer rt.typedMu.Unlock()
+	path, err := typedUsagePath()
+	if err != nil {
+		return 0, "", err
+	}
+	return reserveUsageAt(path, "run:"+session, runHourlyCap, time.Now())
 }

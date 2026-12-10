@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hassan Khurram
+
+package daemon
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	clicore "github.com/share2us/cli-core"
+	"github.com/share2us/cli-core/daemonctl"
+)
+
+type runFake struct {
+	approvalsFake
+	asked []clicore.RunRequest
+	st    clicore.ApprovalState
+	err   error
+}
+
+func (f *runFake) RequestRun(_ context.Context, in clicore.RunRequest) (string, string, bool, error) {
+	if f.err != nil {
+		return "", "", false, f.err
+	}
+	f.asked = append(f.asked, in)
+	return "r-1", "https://portal.example/approvals/r-1/", true, nil
+}
+func (f *runFake) GetConsent(context.Context, string) (clicore.ApprovalState, error) {
+	return f.st, nil
+}
+
+// runZellij shows Claude's input until Enter is pressed, then a screen with the command's output.
+type runZellij struct {
+	*fakeZellij
+	after string
+}
+
+func (z *runZellij) Dump(ctx context.Context, s, p string) (string, error) {
+	if z.enters() > 0 {
+		return z.after, nil
+	}
+	return z.fakeZellij.Dump(ctx, s, p)
+}
+
+func fastRun(t *testing.T) {
+	t.Helper()
+	of, om, ob, or, os, osm := runPollFirst, runPollMax, runBusyWindow, runBusyRetry, runScreenPoll, runScreenMax
+	runPollFirst, runPollMax, runBusyWindow, runBusyRetry, runScreenPoll, runScreenMax =
+		time.Millisecond, time.Millisecond, 40*time.Millisecond, 5*time.Millisecond, time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() {
+		runPollFirst, runPollMax, runBusyWindow, runBusyRetry, runScreenPoll, runScreenMax = of, om, ob, or, os, osm
+	})
+}
+
+// runHarness binds win-1 in a zellij pane whose Claude input holds `input`.
+func runHarness(t *testing.T, input string, state clicore.ApprovalState) (*Runtime, *runFake, *runZellij) {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	fastRun(t)
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{text: input}
+	rz := &runZellij{fakeZellij: z, after: claudeFixture("! echo hi\n  ⎿  hi there\n\n│ ❯  │")}
+	runtime.zellij = rz
+	f := &runFake{st: state}
+	f.reportNotify = make(chan struct{}, 32)
+	runtime.setApprovalBridge(f, map[string]AgentRunner{"claude": typedRunner(dir)}, keyedDeps())
+	return runtime, f, rz
+}
+
+func suggest(t *testing.T, runtime *Runtime, command string) daemonctl.Response {
+	t.Helper()
+	resp, ok := runtime.approvalControl(daemonctl.Request{Op: "run-request", Args: map[string]string{
+		"session": "win-1", "command": command, "reason": "check it", "expires_minutes": "5",
+	}})
+	if !ok {
+		t.Fatal("run-request not served")
+	}
+	return resp
+}
+
+func TestApprovedRunIsTypedOnceAndOutputReported(t *testing.T) {
+	runtime, f, z := runHarness(t, "", clicore.ApprovalState{ID: "r-1", Kind: "run", Status: "approved"})
+	runtime.approvals().mu.Lock()
+	runtime.approvals().headless = map[string]string{"win-1": "req-9"}
+	runtime.approvals().mu.Unlock()
+	resp := suggest(t, runtime, "echo hi")
+	if !resp.OK || len(f.asked) != 1 || f.asked[0].Command != "echo hi" || f.asked[0].Reason != "check it" || f.asked[0].ExpiresMinutes != 5 {
+		t.Fatalf("filed %+v %+v", resp, f.asked)
+	}
+	waitIdle(t, runtime)
+	if len(z.pasted) != 1 || z.pasted[0] != "! echo hi" || z.enters() != 1 {
+		t.Fatalf("typed %v, enter=%d", z.pasted, z.enters())
+	}
+	// A run is not a typed delivery: its own counter, the typed cap is untouched.
+	if n, reason, err := runtime.reserveTypedDelivery("win-1"); err != nil || reason != "" || n != 1 {
+		t.Fatalf("typed counter = %d %q %v, want 1 (runs must not count)", n, reason, err)
+	}
+	var done string
+	for _, r := range f.reportsSnapshot() {
+		if r[0] == "done" {
+			done = r[1]
+		}
+	}
+	if !strings.Contains(done, "hi there") || strings.Contains(done, "❯") {
+		t.Fatalf("final report = %q", done)
+	}
+	if TypedGuardRequest("win-1") != "" {
+		t.Fatal("the guard was left open")
+	}
+	// The remembered command is gone: a second approval poll can never run it again.
+	if _, ok := runtime.runs().take("r-1"); ok {
+		t.Fatal("command kept in memory after it ran")
+	}
+}
+
+// Mutation guard: only a row of kind "run" ever types anything. A consent or action row with
+// the same id, even approved, must not.
+func TestOnlyARunRowTypesAnything(t *testing.T) {
+	for _, kind := range []string{"consent", "action", ""} {
+		runtime, f, z := runHarness(t, "", clicore.ApprovalState{ID: "r-1", Kind: kind, Status: "approved"})
+		suggest(t, runtime, "echo hi")
+		waitIdle(t, runtime)
+		if len(z.pasted) != 0 || z.enters() != 0 {
+			t.Fatalf("kind %q typed %v enter=%d", kind, z.pasted, z.enters())
+		}
+		_ = f
+	}
+}
+
+func TestDeniedOrExpiredRunTypesNothing(t *testing.T) {
+	for _, status := range []string{"denied", "expired"} {
+		runtime, f, z := runHarness(t, "", clicore.ApprovalState{ID: "r-1", Kind: "run", Status: status})
+		suggest(t, runtime, "echo hi")
+		waitIdle(t, runtime)
+		if len(z.pasted) != 0 || z.enters() != 0 {
+			t.Fatalf("%s typed %v", status, z.pasted)
+		}
+		if _, ok := runtime.runs().take("r-1"); ok {
+			t.Fatalf("%s left the command in memory", status)
+		}
+		_ = f
+	}
+}
+
+func TestBusyInputIsNeverTypedOverAndSenderIsTold(t *testing.T) {
+	runtime, f, z := runHarness(t, "half-written owner draft", clicore.ApprovalState{ID: "r-1", Kind: "run", Status: "approved"})
+	z.live.busy = false
+	// The sender is the active request, so the report reaches it.
+	runtime.approvals().mu.Lock()
+	runtime.approvals().headless = map[string]string{"win-1": "req-9"}
+	runtime.approvals().mu.Unlock()
+	suggest(t, runtime, "echo hi")
+	waitIdle(t, runtime)
+	if len(z.pasted) != 0 || z.enters() != 0 {
+		t.Fatalf("typed over a draft: %v", z.pasted)
+	}
+	waitForReport(t, &f.fakeAgentClient, "running", "the session is busy")
+}
+
+func TestRunRefusals(t *testing.T) {
+	runtime, f, _ := runHarness(t, "", clicore.ApprovalState{Kind: "run", Status: "pending"})
+	for name, cmd := range map[string]string{
+		"secret":   "deploy AKIAIOSFODNN7EXAMPLE aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+		"newline":  "ls\nrm -rf /",
+		"carriage": "ls\rrm",
+		"nul":      "ls\x00",
+		"escape":   "ls \x1b[201~ rm",
+		"empty":    "   ",
+		"too long": strings.Repeat("a", 501),
+	} {
+		if resp := suggest(t, runtime, cmd); resp.Err == "" || len(f.asked) != 0 {
+			t.Fatalf("%s: %+v, filed %d", name, resp, len(f.asked))
+		}
+	}
+	// Unbound session.
+	if resp, _ := runtime.approvalControl(daemonctl.Request{Op: "run-request", Args: map[string]string{"session": "nope", "command": "ls"}}); resp.Err == "" || len(f.asked) != 0 {
+		t.Fatalf("unbound: %+v", resp)
+	}
+	// The API refusing (plan without the entitlement) is passed through and nothing is remembered.
+	f.err = errors.New("terminal_not_in_plan")
+	if resp := suggest(t, runtime, "ls"); !strings.Contains(resp.Err, "terminal_not_in_plan") {
+		t.Fatalf("api refusal: %+v", resp)
+	}
+	if len(runtime.runs().pending) != 0 {
+		t.Fatal("a refused suggestion was remembered")
+	}
+	waitIdle(t, runtime)
+}
+
+func TestRunHasItsOwnHourlyCap(t *testing.T) {
+	path := t.TempDir() + "/u.json"
+	now := time.Now()
+	for i := 0; i < runHourlyCap; i++ {
+		if _, reason, err := reserveUsageAt(path, "run:s", runHourlyCap, now); err != nil || reason != "" {
+			t.Fatalf("run %d: %q %v", i, reason, err)
+		}
+	}
+	if _, reason, _ := reserveUsageAt(path, "run:s", runHourlyCap, now); reason == "" {
+		t.Fatal("11th run in an hour allowed")
+	}
+	if _, reason, _ := reserveTypedDeliveryAt(path, "s", now); reason != "" {
+		t.Fatal("typed deliveries share the run counter")
+	}
+}
+
+func TestSuggestRunPassesTheGuard(t *testing.T) {
+	dir := t.TempDir()
+	for cmd, want := range map[string]bool{
+		`s2u agent suggest-run --cmd 'npm test' --why "tests"`: true,
+		`share2us agent suggest-run --cmd 'ls -la'`:            true,
+		`s2u agent suggest-run --cmd 'a' ; rm -rf /`:           false,
+		`s2u agent suggest-run --cmd "$(whoami)"`:              false,
+		`s2u agent suggest-run --cmd x | sh`:                   false,
+		`s2u agent consent request --summary x`:                true, // unchanged
+		`s2u agent send --to x --prompt y`:                     false,
+		`echo s2u agent suggest-run`:                           false,
+	} {
+		deny, _ := HookDecision(dir, "Bash", map[string]any{"command": cmd}, true)
+		if deny == want {
+			t.Errorf("%q: denied=%v, want allowed=%v", cmd, deny, want)
+		}
+	}
+	if deny, _ := HookDecision(dir, "mcp__"+ChannelServerName+"__suggest_run", map[string]any{}, true); deny {
+		t.Error("the suggest_run tool was refused")
+	}
+	if deny, why := HookDecision(dir, "Bash", map[string]any{"command": "make build"}, true); !deny || !strings.Contains(why, "s2u agent suggest-run") {
+		t.Errorf("refusal should point at suggest-run: %v %q", deny, why)
+	}
+}
+
+func TestRunScreenDelta(t *testing.T) {
+	before := claudeFixture("│ ❯  │")
+	after := "● earlier\n! ls\n  ⎿  a.txt\n     b.txt\n" + claudeFixture("│ ❯  │")
+	if got := runScreenDelta(after, before, "ls"); got != "⎿  a.txt\n     b.txt" {
+		t.Fatalf("delta = %q", got)
+	}
+	if out := finishRunOutput("! echo hi\n  ⎿  key AKIAIOSFODNN7EXAMPLE aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"+before, before, "echo hi", false); !strings.Contains(out, "withheld") {
+		t.Fatalf("secret not withheld: %q", out)
+	}
+}

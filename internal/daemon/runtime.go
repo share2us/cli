@@ -121,6 +121,8 @@ type Runtime struct {
 	// Owner approvals (ADR-052): grant cache, parked requests, the bridge for continuations.
 	approvalsOnce    sync.Once
 	approvalsState   *approvalState
+	runsOnce         sync.Once // owner-approved run suggestions (ADR-059)
+	runsState        *runState
 	codexLiveOnce    sync.Once
 	codexLiveSt      *codexLiveState
 	taskProjectsOnce sync.Once

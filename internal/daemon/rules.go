@@ -80,6 +80,8 @@ var hopReadOnly = []string{
 var consentAllowed = []string{
 	"Bash(s2u agent consent request:*)", "Bash(s2u agent consent wait:*)",
 	"Bash(share2us agent consent request:*)", "Bash(share2us agent consent wait:*)",
+	// Suggesting a command to the owner (ADR-059) runs nothing itself.
+	"Bash(s2u agent suggest-run:*)", "Bash(share2us agent suggest-run:*)",
 }
 
 // hardRule maps a keyword found in a prohibition to the deny patterns it compiles

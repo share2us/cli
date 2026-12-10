@@ -116,3 +116,17 @@ func rootRelative(path string) bool {
 	}
 	return strings.HasPrefix(path, "/") || strings.HasPrefix(path, "\\") || filepath.VolumeName(path) != "" || strings.Contains(path, ":")
 }
+
+// IsSuggestRunCommand: cmd is one `s2u agent suggest-run ...` (ADR-059). It only files a
+// suggestion its owner may dismiss and returns at once, so it is always allowed; what it
+// suggests runs only if the owner presses Run in the portal, never through this tool call.
+func IsSuggestRunCommand(cmd string) bool {
+	words, ok := consentShellWords(strings.TrimSpace(cmd))
+	if !ok || len(words) < 3 {
+		return false
+	}
+	if prog := words[0]; prog != "s2u" && prog != "share2us" {
+		return false
+	}
+	return words[1] == "agent" && words[2] == "suggest-run"
+}
