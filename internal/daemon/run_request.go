@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strconv"
 	"strings"
@@ -200,9 +201,11 @@ func (rt *Runtime) watchRun(rc runClient, client AgentClient, id string) {
 			rs.forget(id)
 			return
 		case err == nil && st.Kind != "run":
+			log.Printf("agent run %s: dropped: the approval is not a run (kind %q)", id, st.Kind)
 			rs.forget(id) // not a run row: never type anything for it
 			return
 		case err == nil && st.Status == "approved":
+			log.Printf("agent run %s: approved, typing it into the session", id)
 			if p, ok := rs.take(id); ok {
 				rt.executeRun(ctx, client, id, p)
 			}
@@ -256,10 +259,12 @@ func (rt *Runtime) executeRun(ctx context.Context, client AgentClient, id string
 			report("done", text)
 			return
 		case runFailed:
+			log.Printf("agent run %s: not run: %s", id, text)
 			report("running", "Could not run the command: "+text)
 			return
 		}
 		if !time.Now().Before(deadline) || ctx.Err() != nil {
+			log.Printf("agent run %s: not run: the session stayed busy for %s", id, runBusyWindow)
 			report("running", "Could not run the command: the session is busy.")
 			return
 		}
@@ -282,6 +287,7 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	}
 	sessions, err := runner.Discover(ctx)
 	if err != nil {
+		log.Printf("agent run %s: busy: finding the Claude sessions failed: %v", id, err)
 		return runBusy, ""
 	}
 	var found *DiscoveredSession
@@ -308,21 +314,26 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	}
 	pane, err := resolveZellijPaneWith(ctx, z, binding, *found, processPane)
 	if err != nil {
+		log.Printf("agent run %s: pane identity: %v", id, err)
 		return runFailed, "the session's terminal pane could not be identified safely."
 	}
 	before, err := z.Dump(ctx, pane.Session, pane.Pane)
 	if err != nil {
+		log.Printf("agent run %s: busy: reading the window failed: %v", id, err)
 		return runBusy, ""
 	}
 	// Only Claude's own idle, empty input. Never a dialog, a password prompt or someone's draft.
 	if !safeClaudeInput(before) {
+		log.Printf("agent run %s: busy: %s", id, typedBlockReason(before))
 		return runBusy, ""
 	}
 	if rt.hub().activeRequest(p.session) != "" || TypedGuardRequest(p.session) != "" {
+		log.Printf("agent run %s: busy: a delivered task is active in the window", id)
 		return runBusy, "" // a delivered task is being worked on in this window
 	}
 	guardID := "run:" + id
 	if err := beginTypedGuard(p.session, guardID, found.PID, false); err != nil {
+		log.Printf("agent run %s: busy: the typed guard could not begin: %v", id, err)
 		return runBusy, ""
 	}
 	defer func() { _ = EndTypedGuard(p.session, guardID) }()
@@ -360,6 +371,12 @@ func waitForPastedRun(ctx context.Context, z zellijDriver, pane resolvedZellijPa
 		after, err := z.Dump(ctx, pane.Session, pane.Pane)
 		if err != nil {
 			return false
+		}
+		// Typing "!" switches Claude into bash mode: its prompt character becomes "!" and its footer
+		// "! for shell mode", which the normal prompt parser does not recognise (found against a
+		// real Claude 2.1.341, 2026-12-10). Read that screen on its own terms.
+		if input, ok := bashModeInput(after); ok && withoutWhitespace(input) == want {
+			return true
 		}
 		st := parseClaudeScreen(after)
 		got := withoutWhitespace(strings.TrimPrefix(strings.TrimSpace(st.Input), "!"))
@@ -460,4 +477,35 @@ func runScreenDelta(screen, before, command string) string {
 		out = append(out, t)
 	}
 	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+// bashModeInput reads Claude's input box while it is in bash mode. The box is a pair of horizontal
+// rules around the prompt line, which starts with "!" (not the usual "❯"), and the footer under
+// the lower rule says "! for shell mode". The text may wrap over several lines; the continuation
+// lines are indented. ok is false for anything else, including a dialog over the box.
+func bashModeInput(screen string) (string, bool) {
+	lines := strings.Split(ansiSequence.ReplaceAllString(screen, ""), "\n")
+	for i := len(lines) - 1; i > 0; i-- {
+		first := strings.TrimLeft(lines[i], " ")
+		if !strings.HasPrefix(first, "!") || !claudeHorizontalRule(lines[i-1]) {
+			continue
+		}
+		if len(first) > 1 && first[1] != ' ' && !strings.HasPrefix(first[1:], "\u00a0") {
+			continue
+		}
+		text := []string{strings.TrimPrefix(first, "!")}
+		j := i + 1
+		for ; j < len(lines) && !claudeHorizontalRule(lines[j]); j++ {
+			text = append(text, strings.TrimSpace(lines[j]))
+		}
+		if j >= len(lines) {
+			continue // no lower rule: not a finished input box (maybe the footer line itself)
+		}
+		footer := strings.ToLower(strings.Join(lines[j+1:min(j+4, len(lines))], "\n"))
+		if !strings.Contains(footer, "! for shell mode") || strings.Contains(footer, "esc to cancel") || strings.Contains(footer, "enter to confirm") {
+			return "", false // a dialog or another mode sits over the box
+		}
+		return strings.Join(strings.Fields(strings.Join(text, " ")), " "), true
+	}
+	return "", false
 }

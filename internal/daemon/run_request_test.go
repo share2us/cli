@@ -241,3 +241,28 @@ func TestRunScreenDelta(t *testing.T) {
 		t.Fatalf("secret not withheld: %q", out)
 	}
 }
+
+// The real Claude Code 2.1.341 screen after pasting "! echo run-card-ok-manual" at an empty
+// input: the prompt character is "!" and the footer says "! for shell mode".
+func TestBashModeInputReadsTheRealScreen(t *testing.T) {
+	rule := strings.Repeat("─", 50)
+	screen := "● earlier output\n✻ Cooked for 5s · done 2:43 PM\n" + rule + "\n!  echo run-card-ok-manual\n" + rule + "\n  ! for shell mode\n"
+	got, ok := bashModeInput(screen)
+	if !ok || got != "echo run-card-ok-manual" {
+		t.Fatalf("bashModeInput = %q, %v", got, ok)
+	}
+	wrapped := "x\n" + rule + "\n!  echo one two\n  three four\n" + rule + "\n  ! for shell mode\n"
+	if got, ok := bashModeInput(wrapped); !ok || got != "echo one two three four" {
+		t.Fatalf("wrapped = %q, %v", got, ok)
+	}
+	for name, s := range map[string]string{
+		"normal prompt":            "x\n" + rule + "\n❯  echo hi\n" + rule + "\n  ⏵⏵ auto mode on\n",
+		"dialog":                   "x\n" + rule + "\n!  echo hi\n" + rule + "\n  enter to confirm · esc to cancel\n",
+		"no lower rule":            "x\n" + rule + "\n!  echo hi\n",
+		"a bang in the transcript": "!important note\n" + rule + "\n❯ \n" + rule + "\n  ⏵⏵ auto mode on\n",
+	} {
+		if got, ok := bashModeInput(s); ok {
+			t.Errorf("%s: read %q, want not ok", name, got)
+		}
+	}
+}
