@@ -125,7 +125,9 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if limitErr != nil || limitReason != "" {
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
-		deps.logf("agent-bridge: typed delivery paused for %s: %s %v", req.TargetSessionID, limitReason, limitErr)
+		if rt.pausedLog.allow(req.TargetSessionID+"|"+limitReason, time.Now()) {
+			deps.logf("agent-bridge: typed delivery paused for %s: %s %v (repeats are not logged for %s)", req.TargetSessionID, limitReason, limitErr, pausedLogEvery)
+		}
 		if limitReason != "" {
 			rt.noteTypedBlock(req.ID, "typing into the window is rate limited here ("+limitReason+")")
 		}
@@ -289,6 +291,7 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 		ticker := time.NewTicker(poll)
 		defer ticker.Stop()
 		approvals := approvalWatch{}
+		stuck := typedStuckWatch{}
 		var out string
 	wait:
 		for {
@@ -296,9 +299,14 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 			case out = <-result:
 				break wait
 			case <-aborted:
+				msg := rt.hub().takeEndReason(req.ID)
+				if msg == "" {
+					msg = "The typed turn was interrupted by a later owner turn."
+				}
+				_ = EndTypedGuard(req.TargetSessionID, req.ID)
 				hop.Status = "failed"
 				_ = AppendHop(hop)
-				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed turn was interrupted by a later owner turn.")
+				_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
 				return
 			case <-deadline.C:
 				rt.hub().withdraw(req.TargetSessionID, req.ID)
@@ -316,6 +324,15 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 					return
 				}
 				approvals.check(ctx, rt, client, req, pane)
+				if reason := rt.typedStuck(&stuck, req.ID, req.TargetSessionID, approvals.screen, approvals.screenOK); reason != "" {
+					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, reason)
+					rt.hub().withdraw(req.TargetSessionID, req.ID)
+					_ = EndTypedGuard(req.TargetSessionID, req.ID)
+					hop.Status = "failed"
+					_ = AppendHop(hop)
+					_ = client.AgentReportResult(ctx, req.ID, "failed", reason)
+					return
+				}
 			case <-ctx.Done():
 				return
 			}
@@ -341,10 +358,14 @@ var approvalPoll = 5 * time.Second
 // approvalWatch tracks Claude's "Do you want to ...?" dialog during a typed turn.
 type approvalWatch struct {
 	showing, seen bool
+	// The screen this tick read, shared with the stuck-hop watch so a tick dumps the window once.
+	screen   string
+	screenOK bool
 }
 
 func (w *approvalWatch) check(ctx context.Context, rt *Runtime, client AgentClient, req clicore.AgentRequest, pane resolvedZellijPane) {
 	screen, err := rt.paneDriver().Dump(ctx, pane.Session, pane.Pane)
+	w.screen, w.screenOK = screen, err == nil
 	if err != nil {
 		return
 	}
