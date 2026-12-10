@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261210120953] - 2026-12-10
+
 ### Added
 
 - `s2u agent suggest-run --cmd "..." [--why "..."]` (and the `suggest_run` tool): an agent suggests one shell command
