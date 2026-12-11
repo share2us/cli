@@ -260,10 +260,7 @@ func termHarness(t *testing.T) *termEnv {
 	alive, started := &atomic.Bool{}, &atomic.Uint64{}
 	alive.Store(true)
 	started.Store(1000)
-	oldAlive, oldStart := processAlive, processStartTime
-	processAlive = func(int) bool { return alive.Load() }
-	processStartTime = func(int) (uint64, bool) { return started.Load(), true }
-	t.Cleanup(func() { processAlive, processStartTime = oldAlive, oldStart })
+	t.Cleanup(setProcHooks(func(int) bool { return alive.Load() }, func(int) (uint64, bool) { return started.Load(), true }))
 	enabled := &atomic.Bool{}
 	enabled.Store(true)
 	runtime.ownerTerminalOn = enabled.Load
@@ -970,7 +967,7 @@ func TestProcStatStartTimeParsing(t *testing.T) {
 // No start time available (unsupported platform): the terminal is never offered.
 func TestTerminalNotOfferedWithoutAProcessStartTime(t *testing.T) {
 	e := termHarness(t)
-	processStartTime = func(int) (uint64, bool) { return 0, false }
+	t.Cleanup(setProcHooks(nil, func(int) (uint64, bool) { return 0, false }))
 	e.start(t)
 	time.Sleep(150 * time.Millisecond)
 	if len(e.f.offers) != 0 {
