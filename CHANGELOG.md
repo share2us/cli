@@ -12,6 +12,20 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+
+- "Run in a terminal" for an approved run: the portal Run card now has a second button. Instead of typing the command into the agent's window (where a command has no input and Claude keeps its own prompt on screen), the daemon opens a new pane next to the agent's in the same zellij session and runs exactly the approved command in a real terminal there. The owner opens the end-to-end encrypted terminal at once and can answer a `sudo` password or y/N prompt. Nothing is ever typed into the agent's own pane; the daemon re-checks that the pane is still the one it created, running the approved command, before every input. The agent is told only that it ran and its exit status, never the output. Needs `s2u agent terminal allow` on that machine; with terminals off the command is not run and the sender is told. The pane closes when the owner closes the terminal, after 10 minutes, or shortly after the command exits.
+- Interactive terminal for an approved run: if a command the owner pressed Run on is still going after 5 seconds (a `sudo` password or a y/N prompt), the daemon offers the owner a terminal in the portal Run card. Only when the owner opens it, the daemon sends the screen (end-to-end encrypted, the Share2Us relay sees only ciphertext) and types the owner's text and a short list of keys (Enter, Backspace, Tab, Escape, arrows, Ctrl-c) into that one pane. It is OFF by default on every machine: run `s2u agent terminal allow` once on a machine to let your owner use the Run card terminal there (`s2u agent terminal deny` turns it off and closes an open one at once, `s2u agent terminal status` shows the setting). While one is open the machine shows a notification and the pane is titled `[owner terminal open]`. It also closes if Claude's own prompt or a dialog appears, and is capped at 20 inputs per second, 2000 inputs and 50 KB of text. It closes after 10 minutes, when the run finishes, when the owner closes it, when the pane or Claude process changes, or when the daemon stops, and keystrokes are never logged or stored. Requires the `agent_terminal_enabled` entitlement.
+
+### Changed
+
+- The inline Run no longer keeps the agent read-only after the command is started: the typed-input guard is released right after Enter, so the agent's own tool calls are not blocked while the command runs.
+- A run is now treated as finished when Claude's idle prompt has been back for 3 seconds (was: unchanged for one poll).
+
+### Fixed
+
+- Text pasted into a pane through the daemon that begins with `-` is no longer read as a zellij option.
+
 ## [20261210122444] - 2026-12-10
 
 ### Fixed

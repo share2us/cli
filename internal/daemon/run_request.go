@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -26,8 +27,9 @@ import (
 // session, the daemon types `! <command>` into the agent's own Claude window through the same
 // guarded path as a typed delivery, then reports the screen's new output back to the sender.
 //
-// TODO(ADR-059 step 4): a screen that is not Claude's input (sudo or y/N prompt) will later
-// upgrade the card to an interactive terminal. Until then nothing is ever typed into one.
+// ADR-059 step 4 (terminal.go): a command that is still running after a few seconds (a sudo or y/N
+// prompt) is offered to the owner as an interactive terminal on that one pane. Only an owner-opened
+// session ever types into a non-Claude screen; the daemon itself never does.
 
 const (
 	runMaxCommand = 500
@@ -207,7 +209,7 @@ func (rt *Runtime) watchRun(rc runClient, client AgentClient, id string) {
 		case err == nil && st.Status == "approved":
 			log.Printf("agent run %s: approved, typing it into the session", id)
 			if p, ok := rs.take(id); ok {
-				rt.executeRun(ctx, client, id, p)
+				rt.executeRun(ctx, client, id, p, st.EffectiveRunMode())
 			}
 			return
 		case err == nil && (st.Status == "denied" || st.Status == "expired"):
@@ -245,10 +247,10 @@ const (
 
 // executeRun types the approved command into the agent's Claude window. It waits up to
 // runBusyWindow for an idle, empty input and otherwise tells the sender the session is busy.
-func (rt *Runtime) executeRun(parent context.Context, client AgentClient, id string, p pendingRun) {
+func (rt *Runtime) executeRun(parent context.Context, client AgentClient, id string, p pendingRun, mode string) {
 	// The approval's polling deadline must not cut a typing attempt in half (a pasted command left in
 	// the window, a cleanup that never runs): give the attempt its own bounded context.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), runBusyWindow+runScreenMax+time.Minute)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), runBusyWindow+runScreenMax+termOfferLife+termOpenLife+time.Minute)
 	defer cancel()
 	report := func(status, text string) {
 		if p.requestID != "" {
@@ -257,7 +259,14 @@ func (rt *Runtime) executeRun(parent context.Context, client AgentClient, id str
 	}
 	deadline := time.Now().Add(runBusyWindow)
 	for {
-		out, text := rt.runOnce(ctx, client, id, p)
+		var out runOutcome
+		var text string
+		if mode == clicore.RunModeTerminal {
+			// The owner chose "Run in a terminal": the command gets its own pane; Claude's is untouched.
+			out, text = rt.runTerminalOnce(ctx, client, id, p)
+		} else {
+			out, text = rt.runOnce(ctx, client, id, p)
+		}
 		switch out {
 		case runDone:
 			report("done", text)
@@ -340,7 +349,11 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 		log.Printf("agent run %s: busy: the typed guard could not begin: %v", id, err)
 		return runBusy, ""
 	}
-	defer func() { _ = EndTypedGuard(p.session, guardID) }()
+	// Released right after Enter (below) so the agent's own tool calls are not blocked while the command
+	// runs; the defer covers every earlier return. EndTypedGuard only removes this run's own marker.
+	var releaseOnce sync.Once
+	releaseGuard := func() { releaseOnce.Do(func() { _ = EndTypedGuard(p.session, guardID) }) }
+	defer releaseGuard()
 	if _, reason, err := rt.reserveRun(p.session); err != nil || reason != "" {
 		return runFailed, "too many owner-approved commands this hour in this session."
 	}
@@ -363,7 +376,37 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	if err := z.Enter(ctx, pane.Session, pane.Pane); err != nil {
 		return runFailed, "pressing Enter failed; the command may or may not have started."
 	}
-	return runDone, rt.collectRunOutput(ctx, z, pane, before, p.command)
+	releaseGuard()
+	// ADR-059 step 4: if the command is still going after a few seconds, offer the owner an interactive
+	// terminal for this one pane. Nothing here types anything; the session does, only for the owner.
+	// Process identity: the pid must still be alive AND have the start time it had when the terminal was
+	// offered, so a recycled pid (a different program) is never treated as the Claude we approved.
+	// Without a start time (unsupported platform) the identity cannot be proven: fail closed.
+	startedAt, haveStart := processStartTime(found.PID)
+	recheck := func(c context.Context) error {
+		if !haveStart || !processAlive(found.PID) {
+			return errors.New("the session's process is gone or cannot be identified")
+		}
+		if now, ok := processStartTime(found.PID); !ok || now != startedAt {
+			return errors.New("the session's process identity changed")
+		}
+		list, _ := LoadBindings()
+		b, ok := BindingForSession(list, p.session)
+		if !ok || b.AgentID != p.agentID || b.Zellij == nil || binding.Zellij == nil || *b.Zellij != *binding.Zellij ||
+			b.TypedDeliveryDisabled || b.Paused || !TerminalTypedReady(p.session, found.PID) {
+			return errors.New("the session's binding or process identity changed")
+		}
+		cur, err := resolveZellijPaneWith(c, z, b, *found, processPane)
+		if err != nil || cur != pane {
+			return errors.New("the session's pane identity changed")
+		}
+		return nil
+	}
+	sup := rt.newTerminalSupervisor(client, z, pane, id, p.session, filepath.Base(binding.Project), recheck)
+	if sup != nil {
+		sup.start(rt)
+	}
+	return runDone, rt.collectRunOutput(ctx, z, pane, before, p.command, sup)
 }
 
 // waitForPastedRun: the input shows exactly the command (Claude may drop or keep the leading
@@ -395,10 +438,14 @@ func waitForPastedRun(ctx context.Context, z zellijDriver, pane resolvedZellijPa
 
 // collectRunOutput watches the pane until Claude's prompt is back (screen settled and changed
 // from before) or runScreenMax, and returns the new output with secrets withheld.
-func (rt *Runtime) collectRunOutput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, before, command string) string {
+func (rt *Runtime) collectRunOutput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, before, command string, sup *termSupervisor) string {
+	if sup != nil {
+		// The run is over when this returns, however it ends: the terminal (if any) closes with it.
+		defer func() { sup.finish(); sup.wait() }()
+	}
 	end := time.Now().Add(runScreenMax)
-	last, stable := "", 0
-	timedOut := false
+	last := ""
+	var idleSince time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -409,22 +456,21 @@ func (rt *Runtime) collectRunOutput(ctx context.Context, z zellijDriver, pane re
 		if err != nil {
 			return "Ran the command, but the window could not be read for its output."
 		}
+		// Claude's idle prompt must be back, and stay unchanged, for runIdleFor.
 		if safeClaudeInput(screen) && screen != before {
-			if screen == last {
-				stable++
-			} else {
-				stable = 0
+			if screen != last || idleSince.IsZero() {
+				idleSince = time.Now()
 			}
-			if stable >= 1 {
+			if time.Since(idleSince) >= runIdleFor {
 				return finishRunOutput(screen, before, command, false)
 			}
 		} else {
-			stable = 0
+			idleSince = time.Time{}
 		}
 		last = screen
-		if !time.Now().Before(end) {
-			timedOut = true
-			return finishRunOutput(screen, before, command, timedOut)
+		// An owner-opened terminal keeps the watch going (it has its own 10 minute limit).
+		if !time.Now().Before(end) && !(sup != nil && sup.live()) {
+			return finishRunOutput(screen, before, command, true)
 		}
 	}
 }

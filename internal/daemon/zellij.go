@@ -33,14 +33,22 @@ type zellijDriver interface {
 	// NewTab opens a new, named tab in a session. Used only to surface a loud
 	// foreground warning when a bound pane cannot be located for a waiting prompt.
 	NewTab(ctx context.Context, session, name string) error
+	// NewCommandPane opens a NEW pane in a session that runs argv in a real PTY (cwd, name) without
+	// taking focus, and returns the new pane's id. Used only by the owner-terminal run (ADR-059).
+	NewCommandPane(ctx context.Context, session, cwd, name string, argv []string) (string, error)
+	// ClosePane closes one pane by id (best effort for callers).
+	ClosePane(ctx context.Context, session, pane string) error
 }
 
 type zellijPaneInfo struct {
-	ID                int    `json:"id"`
-	Plugin            bool   `json:"is_plugin"`
-	TabName           string `json:"tab_name"`
-	Title             string `json:"title"`
-	Command           string `json:"pane_command"`
+	ID      int    `json:"id"`
+	Plugin  bool   `json:"is_plugin"`
+	TabName string `json:"tab_name"`
+	Title   string `json:"title"`
+	Command string `json:"pane_command"` // the foreground process now
+	// TerminalCommand is the argv the pane was LAUNCHED with (zellij 0.46 terminal_command); unlike
+	// Command it does not change while the pane runs, so it is what a launched pane is identified by.
+	TerminalCommand   string `json:"terminal_command"`
 	CWD               string `json:"pane_cwd"`
 	Exited            bool   `json:"exited"`
 	CursorCoordinates []int  `json:"cursor_coordinates_in_pane"`
@@ -143,7 +151,7 @@ func (z *systemZellij) Dump(ctx context.Context, session, pane string) (string, 
 }
 
 func (z *systemZellij) Paste(ctx context.Context, session, pane, text string) error {
-	_, err := z.run(ctx, "--session", session, "action", "paste", "--pane-id", "terminal_"+pane, text)
+	_, err := z.run(ctx, "--session", session, "action", "paste", "--pane-id", "terminal_"+pane, "--", text)
 	return err
 }
 
@@ -159,6 +167,44 @@ func (z *systemZellij) Key(ctx context.Context, session, pane, key string) error
 
 func (z *systemZellij) NewTab(ctx context.Context, session, name string) error {
 	_, err := z.run(ctx, "--session", session, "action", "new-tab", "--name", name)
+	return err
+}
+
+var newPaneID = regexp.MustCompile(`^terminal_(\d+)$`)
+
+// NewCommandPane runs `zellij run` (verified against zellij 0.46: it prints the created pane id as
+// terminal_<n>). --no-focus is NOT used: it places the pane relative to the pane the command was issued
+// from, and the daemon is not in one ("Target pane not found", verified zellij 0.46.0 2026-12-11).
+func (z *systemZellij) NewCommandPane(ctx context.Context, session, cwd, name string, argv []string) (string, error) {
+	if len(argv) == 0 {
+		return "", errors.New("no command")
+	}
+	args := []string{"--session", session, "run", "--name", name}
+	if cwd != "" {
+		args = append(args, "--cwd", cwd)
+	}
+	args = append(args, "--")
+	args = append(args, argv...)
+	raw, err := z.run(ctx, args...)
+	if err != nil {
+		return "", err
+	}
+	m := newPaneID.FindStringSubmatch(strings.TrimSpace(string(raw)))
+	if m == nil {
+		return "", errors.New("zellij did not report the new pane id")
+	}
+	return m[1], nil
+}
+
+func (z *systemZellij) ClosePane(ctx context.Context, session, pane string) error {
+	_, err := z.run(ctx, "--session", session, "action", "close-pane", "--pane-id", "terminal_"+pane)
+	return err
+}
+
+// RenamePane retitles one pane by id (zellij action rename-pane --pane-id). Used only for the
+// "[owner terminal open]" marker; callers ignore failures.
+func (z *systemZellij) RenamePane(ctx context.Context, session, pane, name string) error {
+	_, err := z.run(ctx, "--session", session, "action", "rename-pane", "--pane-id", pane, name)
 	return err
 }
 
