@@ -170,9 +170,12 @@ approval; only this is.
 
 If you want your owner to run a shell command (instead of writing "run this" in a window nobody
 may be watching): `s2u agent suggest-run --cmd "one line" --why "why"` (or the `suggest_run`
-tool). It prints a portal link and returns at once; don't wait. If they press Run, the command is
-typed into this session as `! command` and you see its output in the session. No secrets in the command.
-If it is still running after a few seconds (a password or y/N prompt) your owner can open a terminal from the Run card and answer it themselves, but only on a machine where they ran `s2u agent terminal allow` (off by default; `s2u agent terminal status` shows it); never ask for or type passwords yourself.
+tool). It prints a portal link and returns at once; don't wait. The owner has two buttons on the card:
+**Run** types the command into this session as `! command` and you see its output here (for commands that need no input), and
+**Run in a terminal** opens a separate terminal pane next to this one, only on a machine where they ran `s2u agent terminal allow`
+(off by default; `s2u agent terminal status` shows it), so they can answer a password or y/N prompt themselves. In a terminal run
+nothing is typed into this window and you are told only that it ran and its exit status, never its output; if terminals are off
+you are told it was not run. No secrets in the command; never ask for or type passwords yourself.
 
 A prompt that starts with `[Share2Us] from device ..., request <id>:` came from another
 agent through Share2Us (or, marked "sharenet @mention", from a member who @mentioned this

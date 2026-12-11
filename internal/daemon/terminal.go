@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -105,6 +106,16 @@ type termSupervisor struct {
 	notify     func(title, message string)
 	life       context.Context
 
+	// Terminal mode (ADR-059 redesign 2026-12-11): the pane is one the daemon CREATED for the run, not
+	// Claude's. The Claude-chrome screen checks do not apply; the guard is pane identity (recheck), the
+	// hard rule that the target is never the Claude pane (forbidden), and the run's exit.
+	terminalMode bool
+	forbidden    resolvedZellijPane // the Claude pane: never a target in terminal mode
+	paneLost     atomic.Bool        // the run's pane stopped being provably ours: close "pane_changed"
+	exitKnown    atomic.Bool        // the command has exited ("[exited N]"): nothing more is typed
+	ended        atomic.Bool        // a session was closed (owner close, expiry, limit, error, ...)
+	everOpened   atomic.Bool        // the owner opened a session at some point
+
 	finishOnce sync.Once
 	finished   chan struct{} // closed when the run is over
 	done       chan struct{} // closed when the supervisor has fully stopped
@@ -194,12 +205,23 @@ func (s *termSupervisor) setLive(v bool) {
 }
 
 func (s *termSupervisor) run() {
-	select {
-	case <-s.finished:
-		return // the run ended within the offer delay: nothing to offer
-	case <-s.life.Done():
-		return
-	case <-time.After(termOfferAfter):
+	if s.terminalMode {
+		// The command runs in its own pane from the start: offer at once, no wait.
+		select {
+		case <-s.finished:
+			return
+		case <-s.life.Done():
+			return
+		default:
+		}
+	} else {
+		select {
+		case <-s.finished:
+			return // the run ended within the offer delay: nothing to offer
+		case <-s.life.Done():
+			return
+		case <-time.After(termOfferAfter):
+		}
 	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(s.life))
 	defer cancel()
@@ -212,7 +234,7 @@ func (s *termSupervisor) run() {
 	}
 	// Offer only while something other than Claude is on the screen (a command still running or waiting).
 	// Claude's idle prompt means the run is over; offering then would aim the owner at Claude's prompt.
-	if screen, err := s.z.Dump(ctx, s.pane.Session, s.pane.Pane); err != nil || terminalScreenVerdict(screen) != "" {
+	if screen, err := s.z.Dump(ctx, s.pane.Session, s.pane.Pane); err != nil || s.screenVerdict(screen) != "" {
 		return
 	}
 	priv, err := s.signingKey()
@@ -249,6 +271,26 @@ func (s *termSupervisor) run() {
 	log.Printf("terminal %s: offered session %s", s.approvalID, sid)
 	t := &termSession{sup: s, id: sid, keys: keys, offeredAt: time.Now()}
 	t.serve(ctx, cancel)
+}
+
+// screenVerdict is "" when the pane may take input, else "finished". Inline mode: Claude's own chrome
+// means the command is over. Terminal mode: the screen is the command's own, whatever it shows; the
+// run's end is the exit marker, tracked by exitKnown: guardLocked refuses input once it is set, and the
+// run's watcher closes the session "finished" after a short grace so the owner can read the result.
+func (s *termSupervisor) screenVerdict(screen string) string {
+	if s.terminalMode {
+		return ""
+	}
+	return terminalScreenVerdict(screen)
+}
+
+// paneForbidden: in terminal mode the target must never be the Claude pane (or empty). Checked before
+// every input, on top of the identity recheck, so a recheck that wrongly passed still cannot type there.
+func (s *termSupervisor) paneForbidden() bool {
+	if !s.terminalMode {
+		return false
+	}
+	return s.pane.Pane == "" || s.pane.Session == "" || (s.pane.Session == s.forbidden.Session && s.pane.Pane == s.forbidden.Pane)
 }
 
 func newTerminalSessionID() (string, error) {
@@ -321,6 +363,7 @@ func (t *termSession) closeWith(reason string) {
 	}
 	t.closed = true
 	t.mu.Unlock()
+	t.sup.ended.Store(true)
 	t.sup.setLive(false)
 	t.cancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -409,6 +452,10 @@ func (t *termSession) watchdog(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.sup.finished:
+			if t.sup.paneLost.Load() {
+				t.closeWith("pane_changed")
+				return
+			}
 			t.closeWith("finished")
 			return
 		case <-t.sup.life.Done():
@@ -436,7 +483,11 @@ func (t *termSession) watchdog(ctx context.Context) {
 			return
 		}
 		pane := t.sup.pane
-		if screen, err := t.sup.z.Dump(ctx, pane.Session, pane.Pane); err == nil && terminalScreenVerdict(screen) != "" {
+		if t.sup.paneForbidden() {
+			t.closeWith("pane_changed")
+			return
+		}
+		if screen, err := t.sup.z.Dump(ctx, pane.Session, pane.Pane); err == nil && t.sup.screenVerdict(screen) != "" {
 			t.closeWith("finished") // also covers an unopened offer
 			return
 		}
@@ -529,6 +580,7 @@ func (t *termSession) ensureSession(ctx context.Context, browserPub string) bool
 	t.openedAt = time.Now()
 	t.mu.Unlock()
 	t.sup.setLive(true)
+	t.sup.everOpened.Store(true)
 	log.Printf("terminal %s: opened by the owner", t.id)
 	t.announceOpen(ctx)
 	go t.screenPump(ctx)
@@ -582,6 +634,12 @@ func (t *termSession) guardLocked(ctx context.Context) string {
 	if !t.sup.enabled() {
 		return "disabled"
 	}
+	if t.sup.paneForbidden() {
+		return "pane_changed"
+	}
+	if t.sup.exitKnown.Load() {
+		return "finished"
+	}
 	if err := t.sup.recheck(ctx); err != nil {
 		return "pane_changed"
 	}
@@ -590,7 +648,7 @@ func (t *termSession) guardLocked(ctx context.Context) string {
 	if err != nil {
 		return "screen_unreadable" // cannot see what we would type into: fail closed
 	}
-	return terminalScreenVerdict(screen)
+	return t.sup.screenVerdict(screen)
 }
 
 // terminalScreenVerdict is "" when the screen is NOT Claude's own chrome (a command waiting for input, or
@@ -741,7 +799,7 @@ func (t *termSession) screenPump(ctx context.Context) {
 			}
 			continue
 		}
-		if terminalScreenVerdict(screen) != "" {
+		if t.sup.screenVerdict(screen) != "" {
 			t.closeWith("finished") // Claude's own prompt or a dialog is showing: the command is over
 			return
 		}

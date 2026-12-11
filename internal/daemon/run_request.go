@@ -209,7 +209,7 @@ func (rt *Runtime) watchRun(rc runClient, client AgentClient, id string) {
 		case err == nil && st.Status == "approved":
 			log.Printf("agent run %s: approved, typing it into the session", id)
 			if p, ok := rs.take(id); ok {
-				rt.executeRun(ctx, client, id, p)
+				rt.executeRun(ctx, client, id, p, st.EffectiveRunMode())
 			}
 			return
 		case err == nil && (st.Status == "denied" || st.Status == "expired"):
@@ -247,7 +247,7 @@ const (
 
 // executeRun types the approved command into the agent's Claude window. It waits up to
 // runBusyWindow for an idle, empty input and otherwise tells the sender the session is busy.
-func (rt *Runtime) executeRun(parent context.Context, client AgentClient, id string, p pendingRun) {
+func (rt *Runtime) executeRun(parent context.Context, client AgentClient, id string, p pendingRun, mode string) {
 	// The approval's polling deadline must not cut a typing attempt in half (a pasted command left in
 	// the window, a cleanup that never runs): give the attempt its own bounded context.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), runBusyWindow+runScreenMax+termOfferLife+termOpenLife+time.Minute)
@@ -259,7 +259,14 @@ func (rt *Runtime) executeRun(parent context.Context, client AgentClient, id str
 	}
 	deadline := time.Now().Add(runBusyWindow)
 	for {
-		out, text := rt.runOnce(ctx, client, id, p)
+		var out runOutcome
+		var text string
+		if mode == clicore.RunModeTerminal {
+			// The owner chose "Run in a terminal": the command gets its own pane; Claude's is untouched.
+			out, text = rt.runTerminalOnce(ctx, client, id, p)
+		} else {
+			out, text = rt.runOnce(ctx, client, id, p)
+		}
 		switch out {
 		case runDone:
 			report("done", text)
@@ -342,7 +349,11 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 		log.Printf("agent run %s: busy: the typed guard could not begin: %v", id, err)
 		return runBusy, ""
 	}
-	defer func() { _ = EndTypedGuard(p.session, guardID) }()
+	// Released right after Enter (below) so the agent's own tool calls are not blocked while the command
+	// runs; the defer covers every earlier return. EndTypedGuard only removes this run's own marker.
+	var releaseOnce sync.Once
+	releaseGuard := func() { releaseOnce.Do(func() { _ = EndTypedGuard(p.session, guardID) }) }
+	defer releaseGuard()
 	if _, reason, err := rt.reserveRun(p.session); err != nil || reason != "" {
 		return runFailed, "too many owner-approved commands this hour in this session."
 	}
@@ -365,6 +376,7 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	if err := z.Enter(ctx, pane.Session, pane.Pane); err != nil {
 		return runFailed, "pressing Enter failed; the command may or may not have started."
 	}
+	releaseGuard()
 	// ADR-059 step 4: if the command is still going after a few seconds, offer the owner an interactive
 	// terminal for this one pane. Nothing here types anything; the session does, only for the owner.
 	// Process identity: the pid must still be alive AND have the start time it had when the terminal was
