@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // The hook proves it loaded in a particular Claude process independently of
@@ -459,4 +460,35 @@ func transcriptText(raw json.RawMessage) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// Orphaned typed guards (RCA 2026-12-11, a session whose every tool call was blocked for hours). The marker file
+// outlives whatever created it: a daemon that was stopped, a run whose process ended mid-way, an unbound agent.
+// The hook denies while the file exists, so it must also be able to notice that nothing holds the guard any more.
+const (
+	// A running daemon that does NOT know the request (it answered "not guarded") for this long means the file
+	// is an orphan. The window covers the moment between writing the file and registering the hop.
+	OrphanGuardAgeDaemonUp = 2 * time.Minute
+	// With no daemon reachable nobody can complete the turn; give it a long grace, then stop blocking.
+	OrphanGuardAgeDaemonDown = 30 * time.Minute
+)
+
+// ClearOrphanTypedGuard removes session's typed-guard marker for request when its file is older than minAge, and
+// reports whether it did. A younger marker, a different request, or an unreadable file is left alone.
+func ClearOrphanTypedGuard(session, request string, minAge time.Duration) bool {
+	if request == "" {
+		return false
+	}
+	path, err := terminalGuardPath(session, "active")
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || time.Since(info.ModTime()) < minAge {
+		return false
+	}
+	if TypedGuardRequest(session) != request {
+		return false
+	}
+	return EndTypedGuard(session, request) == nil
 }

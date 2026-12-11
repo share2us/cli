@@ -161,7 +161,16 @@ func (a app) agentHook(args []string) int {
 		resp, ok := daemonctl.Call(daemonctl.Request{Op: "channel-guarded", Args: map[string]string{"session": in.SessionID}})
 		if !ok || !resp.OK {
 			if activeRequest != "" {
-				fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guarded delivered turn cannot verify its policy; tool use is blocked until the turn ends."))
+				// The daemon answered "nothing guards this session" (or is down). A marker that outlives that
+				// is an orphan: clear it instead of blocking every tool call for hours.
+				age := daemon.OrphanGuardAgeDaemonDown
+				if ok {
+					age = daemon.OrphanGuardAgeDaemonUp
+				}
+				if daemon.ClearOrphanTypedGuard(in.SessionID, activeRequest, age) {
+					return 0
+				}
+				fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guarded delivered turn cannot verify its policy; tool use is blocked until the turn ends (a stale guard clears by itself after a few minutes; the owner can also run `"+commandName+" agent release "+activeRequest+"`)."))
 			}
 			return 0
 		}
