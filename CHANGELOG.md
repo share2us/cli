@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261214063235] - 2026-12-14
+
 ### Added
 
 - "Run in a terminal" for an approved run: the portal Run card now has a second button. Instead of typing the command into the agent's window (where a command has no input and Claude keeps its own prompt on screen), the daemon opens a new pane next to the agent's in the same zellij session and runs exactly the approved command in a real terminal there. The owner opens the end-to-end encrypted terminal at once and can answer a `sudo` password or y/N prompt. Nothing is ever typed into the agent's own pane; the daemon re-checks that the pane is still the one it created, running the approved command, before every input. The agent is told only that it ran and its exit status, never the output. Needs `s2u agent terminal allow` on that machine; with terminals off the command is not run and the sender is told. The pane closes when the owner closes the terminal, after 10 minutes, or shortly after the command exits.
