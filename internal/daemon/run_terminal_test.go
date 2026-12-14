@@ -5,8 +5,10 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ type paneZellij struct {
 	screens map[string]string // by pane id
 	inputs  []string          // "paste:<pane>:<text>", "key:<pane>:<key>", "enter:<pane>"
 	mutate  func([]zellijPaneInfo) []zellijPaneInfo
+	failN   atomic.Int32 // the next N Panes calls fail (transient); a negative value fails them all
 }
 
 func (z *paneZellij) Dump(_ context.Context, _, pane string) (string, error) {
@@ -35,6 +38,11 @@ func (z *paneZellij) Dump(_ context.Context, _, pane string) (string, error) {
 func (z *paneZellij) setScreen(pane, s string) { z.smu.Lock(); z.screens[pane] = s; z.smu.Unlock() }
 
 func (z *paneZellij) Panes(_ context.Context, session string) ([]zellijPaneInfo, error) {
+	if n := z.failN.Load(); n < 0 {
+		return nil, errors.New("zellij unavailable")
+	} else if n > 0 && z.failN.CompareAndSwap(n, n-1) {
+		return nil, errors.New("zellij hiccup")
+	}
 	z.fakeZellij.mu.Lock()
 	out := append([]zellijPaneInfo(nil), z.fakeZellij.panes[session]...)
 	z.fakeZellij.mu.Unlock()
@@ -393,4 +401,57 @@ func TestInlineRunReleasesTheTypedGuardRightAfterEnter(t *testing.T) {
 	}
 	runtime.life = nil
 	waitIdle(t, runtime)
+}
+
+// watchTerminalPane: one failed verify is transient (the watch goes on and sees the exit), two in a row
+// mean the pane is lost.
+func TestWatchTerminalPaneToleratesOneFailedVerifyButNotTwo(t *testing.T) {
+	old := runPaneWatch
+	runPaneWatch = time.Millisecond
+	t.Cleanup(func() { runPaneWatch = old })
+	pane := resolvedZellijPane{Session: "s", Pane: "20"}
+	for _, tc := range []struct {
+		name   string
+		fails  int
+		exited bool
+	}{{"one failure", 1, true}, {"two failures", 2, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			z := &paneZellij{fakeZellij: &fakeZellij{}, screens: map[string]string{"20": "out\n[exited 0]\n"}}
+			calls := 0
+			verify := func(context.Context) (zellijPaneInfo, error) {
+				calls++
+				if calls <= tc.fails {
+					return zellijPaneInfo{}, errPaneListFailed
+				}
+				return zellijPaneInfo{Command: "sleep 3600"}, nil
+			}
+			rt := &Runtime{}
+			oldg := termExitGrace
+			termExitGrace = time.Millisecond
+			t.Cleanup(func() { termExitGrace = oldg })
+			code, exited := rt.watchTerminalPane(context.Background(), z, pane, verify, nil)
+			if exited != tc.exited || (exited && code != 0) {
+				t.Fatalf("code=%d exited=%v, want exited=%v", code, exited, tc.exited)
+			}
+		})
+	}
+}
+
+// When the pane list stays unreadable the session closes as pane_changed, and the daemon still closes
+// the pane it created (by its known id) instead of leaking it.
+func TestTerminalModePaneListDownStillClosesTheCreatedPane(t *testing.T) {
+	old := closePaneRetryGap
+	closePaneRetryGap = time.Millisecond
+	t.Cleanup(func() { closePaneRetryGap = old })
+	e, z := terminalModeEnv(t)
+	e.start(t)
+	b := e.open(t)
+	b.waitScreen("password for me")
+	z.failN.Store(-1)
+	b.waitClosed("pane_changed")
+	eventually(t, "pane closed", func() bool { return len(z.closedPanes()) >= 1 })
+	if got := z.closedPanes()[0]; got != "renamed/20" {
+		t.Fatalf("closed %q", got)
+	}
+	quiet(t, e)
 }

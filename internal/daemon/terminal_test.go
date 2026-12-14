@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"sort"
@@ -116,18 +117,19 @@ type termZellij struct {
 	smu     sync.Mutex
 	screen  string
 	noPanes atomic.Bool
+	exited  atomic.Bool
 	hookN   int
 	titles  []string
 	hook    func()
 }
 
 func (z *termZellij) Dump(ctx context.Context, s, p string) (string, error) {
-	if z.enters() > 0 {
-		z.smu.Lock()
-		defer z.smu.Unlock()
-		return z.screen, nil
+	if p == "4" { // Claude's own pane: idle, never part of the run (terminal mode opens its own pane)
+		return claudeFixture("│ ❯  │"), nil
 	}
-	return z.runZellij.Dump(ctx, s, p)
+	z.smu.Lock()
+	defer z.smu.Unlock()
+	return z.screen, nil
 }
 
 func (z *termZellij) setScreen(s string) { z.smu.Lock(); z.screen = s; z.smu.Unlock() }
@@ -136,7 +138,22 @@ func (z *termZellij) Panes(ctx context.Context, s string) ([]zellijPaneInfo, err
 	if z.noPanes.Load() {
 		return nil, nil // the pane is gone
 	}
-	return z.fakeZellij.Panes(ctx, s)
+	panes, err := z.fakeZellij.Panes(ctx, s)
+	panes = append([]zellijPaneInfo(nil), panes...) // never write through the shared fake's slice
+	if z.exited.Load() {
+		for i := range panes {
+			if panes[i].ID == 20 {
+				panes[i].Command = "sleep 3600"
+			}
+		}
+	}
+	return panes, err
+}
+
+// finish models the run's command exiting: the exit line on screen and the wrapper's trailing sleep.
+func (z *termZellij) finish(code int) {
+	z.setScreen(passwordScreen + fmt.Sprintf("\n\n[exited %d]\n", code))
+	z.exited.Store(true)
 }
 
 // flipAfter makes the pane show `screen` once n keys have been typed; afterKeys runs fn at that point.
@@ -264,6 +281,9 @@ func termHarness(t *testing.T) *termEnv {
 	enabled := &atomic.Bool{}
 	enabled.Store(true)
 	runtime.ownerTerminalOn = enabled.Load
+	oa, og, ow := termOfferAfter, termExitGrace, runPaneWatch
+	termOfferAfter, termExitGrace, runPaneWatch = time.Hour, 60*time.Millisecond, 2*time.Millisecond // terminal mode offers at once
+	t.Cleanup(func() { termOfferAfter, termExitGrace, runPaneWatch = oa, og, ow })
 	notes := &notifyLog{}
 	runtime.notifier = notes
 	pair, _ := clicore.NewSigningKeyPair()
@@ -271,7 +291,7 @@ func termHarness(t *testing.T) *termEnv {
 	ctx, cancel := context.WithCancel(context.Background())
 	runtime.life = ctx
 	t.Cleanup(cancel)
-	f := &termRunFake{runFake: runFake{st: clicore.ApprovalState{ID: "r-1", Kind: "run", Status: "approved"}}}
+	f := &termRunFake{runFake: runFake{st: clicore.ApprovalState{ID: "r-1", Kind: "run", Status: "approved", RunMode: clicore.RunModeTerminal}}}
 	f.reportNotify = make(chan struct{}, 64)
 	runtime.setApprovalBridge(f, map[string]AgentRunner{"claude": typedRunner(dir)}, keyedDeps())
 	// The run goroutine reads the (package-level) timings; let it finish before fastRun/fastTerm restore them.
@@ -412,10 +432,7 @@ func (b *termBrowser) screens() int {
 
 func runTyped(z *termZellij) (pasted, keys []string) {
 	p, k, _ := z.typed()
-	if len(p) > 0 {
-		p = p[1:] // the first paste is the run's own "! sudo true"
-	}
-	return p, k
+	return p, k // terminal mode types nothing of its own: every paste is the owner's
 }
 
 func quiet(t *testing.T, e *termEnv) {
@@ -444,7 +461,7 @@ func TestTerminalPasswordPromptTypingAndKeys(t *testing.T) {
 	if strings.Join(k, ",") != "Ctrl c,Backspace,Esc" {
 		t.Fatalf("keys %v", k)
 	}
-	if _, _, enters := e.z.typed(); enters != 2 { // the run's own Enter and the owner's
+	if _, _, enters := e.z.typed(); enters != 1 { // only the owner's Enter (terminal mode types nothing of its own)
 		t.Fatalf("enters = %d", enters)
 	}
 	if e.f.approvalOfferID() != "r-1" {
@@ -552,8 +569,7 @@ func TestTerminalFrameUnderAnotherKeyIgnored(t *testing.T) {
 
 func TestTerminalPaneReplacedClosesAndNothingIsTypedAfter(t *testing.T) {
 	for name, swap := range map[string]func(e *termEnv){
-		"process moved to another pane": func(e *termEnv) { e.swapped.Store(true) },
-		"pane gone":                     func(e *termEnv) { e.z.noPanes.Store(true) },
+		"pane gone": func(e *termEnv) { e.z.noPanes.Store(true) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := termHarness(t)
@@ -645,8 +661,8 @@ func TestTerminalRunFinishingClosesIt(t *testing.T) {
 	e.start(t)
 	b := e.open(t)
 	b.waitScreen("password")
-	// Claude's idle prompt comes back (and differs from before the run).
-	e.z.setScreen("● ran it\n" + claudeFixture("│ ❯  │"))
+	// The command exits: the wrapper prints its exit line and execs `sleep 3600`.
+	e.z.finish(0)
 	b.waitClosed("finished")
 	if r := e.f.closeReasons(); len(r) != 1 || r[0] != "finished" {
 		t.Fatalf("reasons %v", r)
@@ -686,17 +702,6 @@ func TestTerminalLockedEntitlementOffersNothing(t *testing.T) {
 	}
 	if p, k := runTyped(e.z); len(p) != 0 || len(k) != 0 {
 		t.Fatalf("typed %v %v", p, k)
-	}
-}
-
-func TestTerminalNotOfferedWhenRunEndsFirst(t *testing.T) {
-	e := termHarness(t)
-	termOfferAfter = 2 * time.Second
-	e.z.setScreen("● ran it\n" + claudeFixture("│ ❯  │")) // finishes immediately
-	e.start(t)
-	waitIdle(t, e.rt)
-	if len(e.f.offers) != 0 {
-		t.Fatal("offered a terminal for a run that had already finished")
 	}
 }
 
@@ -820,49 +825,6 @@ func slowWatch() { termScreenEvery, termCheckEvery = time.Hour, time.Hour }
 
 const claudeDialogScreen = "────────────────────────────────\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel\n"
 
-// A screen that is Claude's own chrome, or a dialog, at the moment of typing closes the session with
-// nothing typed. Mutation check: delete guardLocked's screen verdict and every case here types.
-func TestTerminalNeverTypesIntoClaudesOwnScreen(t *testing.T) {
-	for name, screen := range map[string]string{
-		"idle Claude prompt (command ended)": claudeFixture("│ ❯  │"),
-		"Claude input holding text":          claudeFixture("│ ❯ half a prompt │"),
-		"Claude dialog":                      claudeDialogScreen,
-	} {
-		t.Run(name, func(t *testing.T) {
-			e := termHarness(t)
-			slowWatch()
-			e.start(t)
-			b := e.open(t)
-			e.z.setScreen(screen)
-			b.send(`{"t":"text","s":"hunter2"}`)
-			b.send(`{"t":"key","k":"Enter"}`)
-			eventually(t, "closed", func() bool { return len(e.f.closeReasons()) > 0 })
-			if r := e.f.closeReasons(); r[0] != "finished" {
-				t.Fatalf("close reasons %v", r)
-			}
-			if p, k := runTyped(e.z); len(p) != 0 || len(k) != 0 {
-				t.Fatalf("typed into Claude: %v %v", p, k)
-			}
-			if _, _, enters := e.z.typed(); enters != 1 { // only the run's own Enter
-				t.Fatalf("enters = %d", enters)
-			}
-			quiet(t, e)
-		})
-	}
-}
-
-// The watchdog/pump alone (nothing typed) also closes as soon as Claude's input box shows.
-func TestTerminalClosesAtOnceWhenClaudesPromptReturnsWithoutIdleWait(t *testing.T) {
-	e := termHarness(t)
-	runIdleFor = time.Hour // the 3 s run-finished rule must not be what closes it
-	e.start(t)
-	b := e.open(t)
-	b.waitScreen("password")
-	e.z.setScreen(claudeFixture("│ ❯ draft │"))
-	b.waitClosed("finished")
-	quiet(t, e)
-}
-
 // A command's own prompt (even "Do you want to continue? [Y/n]") and Claude's bash-mode box stay typeable.
 func TestTerminalCommandPromptsAndBashModeStayTypeable(t *testing.T) {
 	rule := strings.Repeat("─", 50)
@@ -885,31 +847,13 @@ func TestTerminalCommandPromptsAndBashModeStayTypeable(t *testing.T) {
 	}
 }
 
-// The screen changes in the MIDDLE of a batch: keys before the change are typed, none after.
-func TestTerminalScreenIsCheckedBeforeEveryInputNotPerBatch(t *testing.T) {
-	e := termHarness(t)
-	slowWatch()
-	e.start(t)
-	b := e.open(t)
-	// The fake flips the screen to Claude's idle prompt after the second keystroke.
-	e.z.flipAfter(2, claudeFixture("│ ❯  │"))
-	for i := 0; i < 6; i++ {
-		b.send(`{"t":"key","k":"Left"}`)
-	}
-	eventually(t, "closed", func() bool { return len(e.f.closeReasons()) > 0 })
-	if _, k := runTyped(e.z); len(k) != 2 {
-		t.Fatalf("typed %d keys, want exactly 2 before the screen flipped", len(k))
-	}
-	quiet(t, e)
-}
-
 // The identity is re-checked before each keystroke of one batch (a pane swap mid-batch stops the rest).
 func TestTerminalIdentityIsCheckedBeforeEveryInputNotPerBatch(t *testing.T) {
 	e := termHarness(t)
 	slowWatch()
 	e.start(t)
 	b := e.open(t)
-	e.z.afterKeys(2, func() { e.swapped.Store(true) })
+	e.z.afterKeys(2, func() { e.z.noPanes.Store(true) })
 	for i := 0; i < 6; i++ {
 		b.send(`{"t":"key","k":"Left"}`)
 	}
@@ -929,31 +873,6 @@ func TestTerminalBatchIsAtMost16(t *testing.T) {
 	}
 }
 
-// PID reuse: the Claude pid died, or lives under a different start time, so the session closes.
-func TestTerminalClosesWhenTheClaudePidIsReusedOrGone(t *testing.T) {
-	for name, change := range map[string]func(e *termEnv){
-		"pid gone":              func(e *termEnv) { e.alive.Store(false) },
-		"pid reused, new start": func(e *termEnv) { e.started.Store(2000) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			e := termHarness(t)
-			slowWatch()
-			e.start(t)
-			b := e.open(t)
-			change(e)
-			b.send(`{"t":"text","s":"secret"}`)
-			eventually(t, "closed", func() bool { return len(e.f.closeReasons()) > 0 })
-			if r := e.f.closeReasons(); r[0] != "pane_changed" {
-				t.Fatalf("reasons %v", r)
-			}
-			if p, _ := runTyped(e.z); len(p) != 0 {
-				t.Fatalf("typed %v", p)
-			}
-			quiet(t, e)
-		})
-	}
-}
-
 func TestProcStatStartTimeParsing(t *testing.T) {
 	line := "123 (cl (aude) x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 20 21"
 	if v, ok := parseProcStatStart(line); !ok || v != 424242 {
@@ -962,33 +881,6 @@ func TestProcStatStartTimeParsing(t *testing.T) {
 	if _, ok := parseProcStatStart("garbage"); ok {
 		t.Fatal("garbage parsed")
 	}
-}
-
-// No start time available (unsupported platform): the terminal is never offered.
-func TestTerminalNotOfferedWithoutAProcessStartTime(t *testing.T) {
-	e := termHarness(t)
-	t.Cleanup(setProcHooks(nil, func(int) (uint64, bool) { return 0, false }))
-	e.start(t)
-	time.Sleep(150 * time.Millisecond)
-	if len(e.f.offers) != 0 {
-		t.Fatal("offered without a process identity")
-	}
-	quiet(t, e)
-}
-
-// Offer only if the screen at the 5 s mark is not Claude's idle prompt.
-func TestTerminalNotOfferedWhenClaudesPromptIsShowing(t *testing.T) {
-	e := termHarness(t)
-	e.z.setScreen(claudeFixture("│ ❯  │"))
-	e.start(t)
-	time.Sleep(200 * time.Millisecond)
-	e.f.mu.Lock()
-	n := len(e.f.offers)
-	e.f.mu.Unlock()
-	if n != 0 {
-		t.Fatal("offered while Claude's idle prompt was showing")
-	}
-	quiet(t, e)
 }
 
 func TestTerminalCtrlDIsNotAKey(t *testing.T) {
@@ -1156,7 +1048,7 @@ func TestTerminalDenyMidSessionClosesDisabledAndTypesNothingMore(t *testing.T) {
 	if p, k := runTyped(e.z); len(p) != 1 || len(k) != 0 {
 		t.Fatalf("typed after deny: %v %v", p, k)
 	}
-	if _, _, enters := e.z.typed(); enters != 1 {
+	if _, _, enters := e.z.typed(); enters != 0 {
 		t.Fatalf("enters = %d", enters)
 	}
 	quiet(t, e)

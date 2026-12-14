@@ -30,6 +30,12 @@ import (
 // wrapper (children get the default handler back) so the exit line is still printed.
 const termWrapperScript = `trap : INT; "$1" -c "$2"; c=$?; printf '\n[exited %d]\n' "$c"; exec sleep 3600`
 
+// errPaneListFailed marks a verify failure caused by not being able to read the pane list (transient),
+// as opposed to the pane provably being gone or not ours.
+var errPaneListFailed = errors.New("the session's pane list could not be read")
+
+var closePaneRetryGap = 300 * time.Millisecond
+
 const termPaneMarkerPrefix = "s2u-run-"
 
 var (
@@ -89,7 +95,7 @@ func verifyOwnedPane(ctx context.Context, z zellijDriver, pane, claude resolvedZ
 	}
 	panes, err := z.Panes(ctx, pane.Session)
 	if err != nil {
-		return zellijPaneInfo{}, err
+		return zellijPaneInfo{}, fmt.Errorf("%w: %v", errPaneListFailed, err)
 	}
 	var found []zellijPaneInfo
 	for _, p := range panes {
@@ -179,10 +185,28 @@ func (rt *Runtime) runTerminalOnce(ctx context.Context, client AgentClient, id s
 		return verifyOwnedPane(c, z, pane, claude, marker, p.command)
 	}
 	closePane := func() {
-		// Re-prove it is still ours first: never close a pane we cannot identify.
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		// Re-prove it is still ours first: never close a pane we cannot identify. A transient list/verify
+		// failure must not leak the pane, so retry; if verify still fails only for a transient reason (the
+		// list could not be read), fall back to the pane id this daemon created. A verify that answers
+		// "gone", "exited" or "not our command" means there is nothing of ours to close.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if _, err := verify(cctx); err == nil {
+		var lastErr error
+		for i := 0; i < 3; i++ {
+			if _, lastErr = verify(cctx); lastErr == nil {
+				if err := z.ClosePane(cctx, pane.Session, pane.Pane); err == nil {
+					return
+				}
+			} else if !errors.Is(lastErr, errPaneListFailed) {
+				return
+			}
+			select {
+			case <-cctx.Done():
+				i = 3
+			case <-time.After(closePaneRetryGap):
+			}
+		}
+		if errors.Is(lastErr, errPaneListFailed) && pane.Pane == newID && pane.Session == claude.Session && pane.Pane != claude.Pane {
 			_ = z.ClosePane(cctx, pane.Session, pane.Pane)
 		}
 	}
@@ -231,6 +255,7 @@ func (rt *Runtime) watchTerminalPane(ctx context.Context, z zellijDriver, pane r
 	defer limit.Stop()
 	tick := time.NewTicker(runPaneWatch)
 	defer tick.Stop()
+	failed := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -246,11 +271,16 @@ func (rt *Runtime) watchTerminalPane(ctx context.Context, z zellijDriver, pane r
 		}
 		info, err := verify(ctx)
 		if err != nil {
+			// One failed Panes/verify call can be transient: only the second in a row means the pane is lost.
+			if failed++; failed < 2 {
+				continue
+			}
 			if sup != nil {
 				sup.paneLost.Store(true) // close the owner's session as "pane_changed", not "finished"
 			}
 			return 0, false
 		}
+		failed = 0
 		screen, err := z.Dump(ctx, pane.Session, pane.Pane)
 		if err != nil {
 			continue

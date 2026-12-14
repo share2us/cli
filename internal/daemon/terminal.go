@@ -306,6 +306,7 @@ func newTerminalSessionID() (string, error) {
 // termSession is one offered/open session. mu guards closed, sess and every keystroke: close takes it,
 // so once closeWith returns nothing is typed.
 type termSession struct {
+	pump      sync.WaitGroup // the screen pump: serve waits for it so nothing outlives the session
 	sup       *termSupervisor
 	id        string
 	keys      *clicore.TerminalKeyPair
@@ -442,6 +443,7 @@ func (t *termSession) serve(ctx context.Context, cancel context.CancelFunc) {
 	t.pollLoop(ctx)
 	t.closeWith("error") // no-op when something already closed it with a real reason
 	wg.Wait()
+	t.pump.Wait()
 }
 
 func (t *termSession) watchdog(ctx context.Context) {
@@ -583,7 +585,8 @@ func (t *termSession) ensureSession(ctx context.Context, browserPub string) bool
 	t.sup.everOpened.Store(true)
 	log.Printf("terminal %s: opened by the owner", t.id)
 	t.announceOpen(ctx)
-	go t.screenPump(ctx)
+	t.pump.Add(1)
+	go func() { defer t.pump.Done(); t.screenPump(ctx) }()
 	return true
 }
 
