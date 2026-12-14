@@ -25,6 +25,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 ### Fixed
 
 - Text pasted into a pane through the daemon that begins with `-` is no longer read as a zellij option.
+- A stale guard no longer blocks an agent's tools for hours. If a delivered turn's guard marker outlives what created it (a stopped daemon, a run that ended mid-way, an unbound agent), the guard now clears itself after a few minutes instead of refusing every tool call with "cannot verify its policy". The refusal also says how the owner can release it.
 
 ## [20261210122444] - 2026-12-10
 
