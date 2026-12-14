@@ -995,8 +995,10 @@ func TestTerminalDisabledByDefaultOffersNothingAndTypesNothing(t *testing.T) {
 
 // The real default reads the config: with nothing configured it is off, with `allow` it is on.
 func TestTerminalConfigDefaultIsOff(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("HOME", t.TempDir())
+	// os.UserConfigDir reads XDG_CONFIG_HOME/HOME on Unix and APPDATA on Windows.
+	for _, k := range []string{"XDG_CONFIG_HOME", "HOME", "APPDATA", "LOCALAPPDATA", "USERPROFILE"} {
+		t.Setenv(k, t.TempDir())
+	}
 	if ownerTerminalEnabledInConfig() {
 		t.Fatal("on by default")
 	}
