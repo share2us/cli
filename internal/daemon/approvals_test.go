@@ -129,7 +129,13 @@ func TestLateApprovalContinuesTheTask(t *testing.T) {
 	runtime.setApprovalBridge(f, map[string]AgentRunner{"claude": runner}, keyedDeps())
 	runtime.parkApproval("appr-9", "win-1")
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// The continuation runs in a held-hop goroutine that reads the package poll
+	// globals. Stop it and wait for it before the test ends, or a later test that
+	// rewrites those globals races with it.
+	t.Cleanup(func() {
+		cancel()
+		waitFor(t, func() bool { return runtime.holding.Load() == 0 })
+	})
 	runtime.checkParked(ctx, runtime.approvals().parked["appr-9"])
 	waitFor(t, func() bool { return z.enters() == 1 })
 	if len(z.pasted) != 1 || !strings.Contains(z.pasted[0], "request req-9") || !strings.Contains(z.pasted[0], "for 15 minutes") {

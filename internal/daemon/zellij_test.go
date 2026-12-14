@@ -27,6 +27,12 @@ type fakeZellij struct {
 	// live, when set, models Claude's input box instead of the fixed screens: keys, pastes
 	// and Enter change it, and Dump renders it.
 	live *liveInput
+	// owner-terminal panes (NewCommandPane / ClosePane)
+	newPanes   []fakeNewPane
+	newPaneErr error
+	// newPaneForce makes NewCommandPane answer with this pane id instead of the new one's.
+	newPaneForce string
+	closed       []string
 }
 
 // liveInput is a tiny model of Claude's input box for tests that depend on what the daemon
@@ -126,6 +132,39 @@ func (f *fakeZellij) Key(_ context.Context, _, _, key string) error {
 
 func (f *fakeZellij) NewTab(_ context.Context, _, name string) error {
 	f.newTabs = append(f.newTabs, name)
+	return nil
+}
+
+// NewCommandPane / ClosePane: a recorded fake. Tests set newPaneErr or read newPanes/closed.
+type fakeNewPane struct {
+	session, cwd, name string
+	argv               []string
+	id                 string
+}
+
+func (f *fakeZellij) NewCommandPane(_ context.Context, session, cwd, name string, argv []string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.newPaneErr != nil {
+		return "", f.newPaneErr
+	}
+	id := fmt.Sprint(20 + len(f.newPanes))
+	if f.newPaneForce != "" {
+		id = f.newPaneForce // a misbehaving zellij answering with some other pane's id
+	}
+	f.newPanes = append(f.newPanes, fakeNewPane{session: session, cwd: cwd, name: name, argv: append([]string(nil), argv...), id: id})
+	if f.panes != nil {
+		// the pane list is what the daemon re-reads to verify identity
+		f.panes[session] = append(f.panes[session], zellijPaneInfo{ID: 20 + len(f.newPanes) - 1, CWD: cwd, Title: name,
+			TerminalCommand: strings.Join(argv, " "), Command: "/bin/sh"})
+	}
+	return id, nil
+}
+
+func (f *fakeZellij) ClosePane(_ context.Context, session, pane string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = append(f.closed, session+"/"+pane)
 	return nil
 }
 

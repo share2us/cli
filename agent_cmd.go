@@ -56,6 +56,8 @@ func (a app) agent(ctx context.Context, args []string) int {
 		return a.agentApprovals()
 	case "auto-approve":
 		return a.agentAutoApprove(ctx, args[1:])
+	case "terminal":
+		return a.agentTerminal(ctx, args[1:])
 	case "grants":
 		return a.agentGrants(ctx, args[1:])
 	case "pause", "disable", "resume", "enable":
@@ -121,7 +123,7 @@ func (a app) agent(ctx context.Context, args []string) int {
 }
 
 func (a app) agentUsage() int {
-	fmt.Fprintf(a.stderr, "usage: %s agent <list|pin|hide|rename|send|status|hops|pending|approve|allow|revoke|allowed|bind|unbind|retire|consent|suggest-run|typed|mentions|bindings|skill|goal|rules|policy>\n", commandName)
+	fmt.Fprintf(a.stderr, "usage: %s agent <list|pin|hide|rename|send|status|hops|pending|approve|allow|revoke|allowed|bind|unbind|retire|consent|suggest-run|terminal|typed|mentions|bindings|skill|goal|rules|policy>\n", commandName)
 	fmt.Fprintf(a.stderr, "  list [--all] [--sharenets]                 reachable agent sessions across your devices\n                                             (--all includes hidden ones; --sharenets adds the\n                                             agents in your sharenet projects, as sharenet.agent)\n")
 	fmt.Fprintf(a.stderr, "  pin|unpin <agent-id>                       pin an agent to the top of the list (or undo)\n")
 	fmt.Fprintf(a.stderr, "  hide|unhide <agent-id>                     hide an agent from the default list (or undo)\n")
@@ -137,6 +139,7 @@ func (a app) agentUsage() int {
 	fmt.Fprintf(a.stderr, "  auto-approve [--ask [--for 15m|--always]]  let an agent run any command without asking (your owner turns it on)\n")
 	fmt.Fprintf(a.stderr, "  consent request --summary TEXT [--details FILE] [--commands P,P] [--wait]\n                                             ask your owner for an OK (they answer in the portal)\n  consent wait <id>                          wait for that answer (exit 0 yes, 1 no, 2 expired)\n")
 	fmt.Fprintf(a.stderr, "  suggest-run --cmd COMMAND [--why TEXT] [--expires MIN]\n                                             suggest one shell command for your owner to run in\n                                             this session (they press Run in the portal; returns at once)\n")
+	fmt.Fprintf(a.stderr, "  terminal <allow|deny|status>               let your owner open an interactive terminal for a Run command\n                                             on THIS machine (off by default; `deny` closes an open one)\n")
 	fmt.Fprintf(a.stderr, "  grants [revoke <id>]                       permissions your agents on this device hold\n")
 	fmt.Fprintf(a.stderr, "  pause|resume [--project DIR]               do not disturb: hold incoming prompts for the agent\n                                             bound here (default: this folder) until resumed\n")
 	fmt.Fprintf(a.stderr, "  wait <request-id> [--timeout 9m]           block until it finishes, then print the result\n                                             (also: send ... --wait)\n")

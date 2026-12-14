@@ -29,7 +29,7 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	// The tests use made-up Claude process ids; the real liveness check has its own test (TestProcessAliveSeesARealExit).
-	processAlive = func(int) bool { return true }
+	setProcHooks(func(int) bool { return true }, nil)
 	run = func(name string, args ...string) error {
 		serviceCallsMu.Lock()
 		serviceCalls = append(serviceCalls, name+" "+strings.Join(args, " "))

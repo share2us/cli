@@ -57,11 +57,11 @@ func (z *runZellij) Dump(ctx context.Context, s, p string) (string, error) {
 
 func fastRun(t *testing.T) {
 	t.Helper()
-	of, om, ob, or, os, osm := runPollFirst, runPollMax, runBusyWindow, runBusyRetry, runScreenPoll, runScreenMax
-	runPollFirst, runPollMax, runBusyWindow, runBusyRetry, runScreenPoll, runScreenMax =
-		time.Millisecond, time.Millisecond, 40*time.Millisecond, 5*time.Millisecond, time.Millisecond, 100*time.Millisecond
+	of, om, ob, or, os, osm, oi := runPollFirst, runPollMax, runBusyWindow, runBusyRetry, runScreenPoll, runScreenMax, runIdleFor
+	runPollFirst, runPollMax, runBusyWindow, runBusyRetry, runScreenPoll, runScreenMax, runIdleFor =
+		time.Millisecond, time.Millisecond, 40*time.Millisecond, 5*time.Millisecond, time.Millisecond, 100*time.Millisecond, 2*time.Millisecond
 	t.Cleanup(func() {
-		runPollFirst, runPollMax, runBusyWindow, runBusyRetry, runScreenPoll, runScreenMax = of, om, ob, or, os, osm
+		runPollFirst, runPollMax, runBusyWindow, runBusyRetry, runScreenPoll, runScreenMax, runIdleFor = of, om, ob, or, os, osm, oi
 	})
 }
 
