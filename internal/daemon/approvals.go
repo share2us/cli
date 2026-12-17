@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -180,7 +181,7 @@ func (rt *Runtime) grantCovers(ctx context.Context, agentID, tool, text string) 
 			return true
 		case g.Scope == "command" && g.CommandHash == hash:
 			return true
-		case g.Scope == "command" && g.Pattern != "" && strings.HasPrefix(text, g.Pattern):
+		case g.Scope == "command" && g.Pattern != "" && grantPrefixCovers(tool, g.Pattern, text):
 			return true
 		}
 	}
@@ -410,4 +411,56 @@ func (rt *Runtime) setApprovalBridge(client AgentClient, runners map[string]Agen
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.client, s.runners, s.deps = client, runners, deps
+}
+
+// grantPrefixCovers: does a command-prefix grant cover this action? A bare HasPrefix let the prefix `git` cover
+// `git -c core.sshCommand=... push`, `ls` cover `ls; curl x | sh` and `Edit /proj` cover `Edit /project2/x` or
+// `Edit /proj/../etc/x`. The prefix now has to end on a word (or directory) boundary, and what follows it may not
+// chain, pipe, redirect or expand another command.
+func grantPrefixCovers(tool, pattern, text string) bool {
+	if pattern == "" || !strings.HasPrefix(text, pattern) {
+		return false
+	}
+	if tool != "Bash" {
+		pp, ok1 := strings.CutPrefix(pattern, tool+" ")
+		tp, ok2 := strings.CutPrefix(text, tool+" ")
+		if ok1 && ok2 {
+			pp, tp = path.Clean(strings.TrimSpace(pp)), path.Clean(strings.TrimSpace(tp))
+			return tp == pp || strings.HasPrefix(tp, strings.TrimRight(pp, "/")+"/")
+		}
+		return text == pattern
+	}
+	rest := text[len(pattern):]
+	if rest == "" {
+		return true
+	}
+	last := pattern[len(pattern)-1]
+	if last != ' ' && last != '\t' && rest[0] != ' ' && rest[0] != '\t' {
+		return false
+	}
+	return !strings.ContainsAny(rest, "\n\r;&|`<>") && !strings.Contains(rest, "$(")
+}
+
+// broadGrantProgram: programs a command-prefix grant may not name on their own. They run whatever they are given
+// (a shell, an interpreter, a wrapper), so approving the bare prefix would approve every command.
+var broadGrantProgram = map[string]bool{
+	"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true, "ksh": true, "csh": true, "tcsh": true,
+	"env": true, "xargs": true, "sudo": true, "doas": true, "eval": true, "exec": true, "nohup": true, "time": true,
+	"timeout": true, "nice": true, "command": true, "builtin": true, "ssh": true, "watch": true, "setsid": true,
+	"python": true, "python2": true, "python3": true, "node": true, "perl": true, "ruby": true, "php": true,
+	"lua": true, "deno": true, "bun": true, "npx": true, "pnpx": true, "git": true, "find": true,
+}
+
+// BroadGrantPrefix returns a reason when a command prefix asked for in a consent request is too broad to grant
+// (empty when it is fine). A bare shell, interpreter or wrapper, or bare `git` (`git -c core.sshCommand=...` runs
+// programs), approves everything; name the exact command instead.
+func BroadGrantPrefix(prefix string) string {
+	words := strings.Fields(prefix)
+	if len(words) == 0 {
+		return ""
+	}
+	if len(words) == 1 && broadGrantProgram[path.Base(words[0])] {
+		return "`" + words[0] + "` on its own would allow any command; name the exact command, for example `" + words[0] + " <subcommand>`"
+	}
+	return ""
 }

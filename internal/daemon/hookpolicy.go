@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -455,12 +456,30 @@ func splitShellQuoted(cmd string) ([]string, bool) {
 	return out, true
 }
 
+// normalizeMatchPath makes a path comparable for the protection globs: the tool resolves `//`, `/./` and `x/../`
+// itself, so a match on the raw text let `.claude//settings.json` slip past `**/.claude/settings.json`. Also drops
+// the Windows spellings of the same file (trailing dots and spaces, an `::$DATA` stream).
+func normalizeMatchPath(p string) string {
+	p = strings.ReplaceAll(p, `\`, "/")
+	if i := strings.Index(p, "::"); i >= 0 {
+		p = p[:i]
+	}
+	p = path.Clean(p)
+	parts := strings.Split(p, "/")
+	for i, seg := range parts {
+		if seg != "." && seg != ".." {
+			parts[i] = strings.TrimRight(seg, ". ")
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
 // globMatch matches a path against a pattern where ** spans directories and *
 // and ? stay inside one path segment.
-func globMatch(pattern, path string) bool {
-	path = strings.ReplaceAll(path, `\`, "/")
+func globMatch(pattern, p string) bool {
+	path := normalizeMatchPath(p)
 	var b strings.Builder
-	b.WriteString("^")
+	b.WriteString("^(?i)")
 	for i := 0; i < len(pattern); i++ {
 		c := pattern[i]
 		switch {

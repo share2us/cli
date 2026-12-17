@@ -104,6 +104,10 @@ func (a app) parseConsentRequest(args []string) (consentRequestArgs, error) {
 			if v, err = get(); err == nil {
 				for _, c := range strings.Split(v, ",") {
 					if c = strings.TrimLeft(c, " \t"); strings.TrimSpace(c) != "" {
+						if why := daemon.BroadGrantPrefix(c); why != "" {
+							err = fmt.Errorf("--commands: %s", why)
+							break
+						}
 						out.commands = append(out.commands, c)
 					}
 				}

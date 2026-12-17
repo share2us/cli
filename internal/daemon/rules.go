@@ -47,6 +47,13 @@ var selfProtection = []string{
 	"Edit(**/.claude/settings.local.json)",
 	"Edit(**/.git)",
 	"Edit(**/.git/**)",
+	// Files that run code or change how the agent is run (a delivered prompt could plant a hook or command that
+	// runs in a later session of the owner, or rewrite the enforced policy): never editable, approved or not.
+	"Edit(**/.claude/hooks/**)",
+	"Edit(**/.claude/commands/**)",
+	"Edit(**/.claude/agents/**)",
+	"Edit(**/.mcp.json)",
+	"Edit(**/.config/share2us/**)",
 	// Codex reads hooks and config from a project's .codex directory, and headless Codex
 	// runs hooks without the trust review (codex_hook.go).
 	"Edit(**/.codex/**)",

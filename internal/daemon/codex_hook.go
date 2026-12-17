@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -69,6 +70,8 @@ func CodexToolCalls(project, tool string, input map[string]any) ([]CodexToolCall
 	return []CodexToolCall{{Tool: tool, Input: input}}, nil
 }
 
+var heredocTag = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 // codexShellPatch accepts only the exact heredoc form, the whole command: anything around it
 // (`; rm ...`, `cd x &&`) would run as shell, so that stays a Bash command for the guard.
 func codexShellPatch(cmd string) (string, bool) {
@@ -80,11 +83,17 @@ func codexShellPatch(cmd string) (string, bool) {
 	if len(head) != 2 || (head[0] != "apply_patch" && head[0] != "applypatch") || !strings.HasPrefix(head[1], "<<") {
 		return "", false
 	}
-	tag := strings.Trim(strings.TrimPrefix(head[1], "<<"), `'"`)
-	if tag == "" || strings.TrimSpace(lines[len(lines)-1]) != tag {
+	raw := strings.TrimPrefix(head[1], "<<")
+	tag := strings.Trim(raw, `'"`)
+	// A bare word only: `<<X;id` is a heredoc tagged X followed by a command, which the shell would run.
+	if !heredocTag.MatchString(tag) || strings.TrimSpace(lines[len(lines)-1]) != tag {
 		return "", false
 	}
 	body := lines[1 : len(lines)-1]
+	// Unquoted, the shell expands $(...) and backticks in the body before apply_patch sees it.
+	if raw == tag && (strings.Contains(strings.Join(body, "\n"), "$") || strings.Contains(strings.Join(body, "\n"), "`")) {
+		return "", false
+	}
 	for _, l := range body {
 		if strings.TrimSpace(l) == tag {
 			return "", false // a second terminator: text after it runs as shell
