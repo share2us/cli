@@ -59,6 +59,9 @@ type channelHub struct {
 	turns      map[string]int               // channel request -> turns that ended since it was picked up without a report
 	told       map[string]bool              // channel request -> the owner was already notified that it holds the guard
 	releaseAsk map[string]string            // consent request id -> the held request the owner was asked to release (guardask.go)
+	asked      map[string]bool              // held request -> the owner was asked in the app to release it
+	askTried   map[string]time.Time         // held request -> when an ask was last tried
+	askErrs    map[string]int               // consent request id -> consecutive failures reading its answer
 }
 
 func newChannelHub() *channelHub {
@@ -68,7 +71,7 @@ func newChannelHub() *channelHub {
 		active: map[string]map[string]bool{}, activePID: map[string]int{}, owner: map[string]string{},
 		guard: map[string]bool{}, guardPID: map[string]int{}, proven: map[string]bool{}, channel: map[string]bool{},
 		reported: map[string]string{}, denied: map[string][]string{}, awaiting: map[string][]string{}, since: map[string]time.Time{}, endReason: map[string]string{},
-		turns: map[string]int{}, told: map[string]bool{}, releaseAsk: map[string]string{},
+		turns: map[string]int{}, told: map[string]bool{}, releaseAsk: map[string]string{}, asked: map[string]bool{}, askTried: map[string]time.Time{}, askErrs: map[string]int{},
 	}
 }
 
@@ -429,6 +432,8 @@ func (h *channelHub) forget(requestID string) {
 	delete(h.since, requestID)
 	delete(h.turns, requestID)
 	delete(h.told, requestID)
+	delete(h.asked, requestID)
+	delete(h.askTried, requestID)
 	if s, ok := h.owner[requestID]; ok {
 		delete(h.active[s], requestID)
 		if len(h.active[s]) == 0 {
