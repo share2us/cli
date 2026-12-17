@@ -37,27 +37,28 @@ type ChannelDelivery struct {
 const channelAlive = 5 * time.Second
 
 type channelHub struct {
-	mu        sync.Mutex
-	seen      map[string]time.Time         // session -> last poll
-	seenPID   map[string]int               // session -> Claude process behind last poll
-	queue     map[string][]ChannelDelivery // session -> not yet picked up
-	picked    map[string]chan struct{}     // request -> closed when picked up
-	result    map[string]chan string       // request -> the result, once
-	aborted   map[string]chan struct{}     // typed request -> closed if owner abandons the turn
-	active    map[string]map[string]bool   // session -> requests in progress
-	activePID map[string]int               // request -> Claude process running this hop
-	owner     map[string]string            // request -> session
-	guard     map[string]bool              // session -> SessionStart hook proved loaded
-	guardPID  map[string]int               // session -> Claude process whose hook registered
-	proven    map[string]bool              // session -> a channel-delivered request was answered via report
-	channel   map[string]bool              // request -> requires an explicit report, never Stop
-	reported  map[string]string            // request -> result, held until the guarded turn ends
-	denied    map[string][]string          // request -> tool uses the guard refused during it
-	awaiting  map[string][]string          // request -> refused uses its owner is still deciding (with the approval page)
-	since     map[string]time.Time         // request -> when it became active (shown by `s2u agent guards`)
-	endReason map[string]string            // typed request -> why the daemon ended it (read once by the hop that waits on it)
-	turns     map[string]int               // channel request -> turns that ended since it was picked up without a report
-	told      map[string]bool              // channel request -> the owner was already notified that it holds the guard
+	mu         sync.Mutex
+	seen       map[string]time.Time         // session -> last poll
+	seenPID    map[string]int               // session -> Claude process behind last poll
+	queue      map[string][]ChannelDelivery // session -> not yet picked up
+	picked     map[string]chan struct{}     // request -> closed when picked up
+	result     map[string]chan string       // request -> the result, once
+	aborted    map[string]chan struct{}     // typed request -> closed if owner abandons the turn
+	active     map[string]map[string]bool   // session -> requests in progress
+	activePID  map[string]int               // request -> Claude process running this hop
+	owner      map[string]string            // request -> session
+	guard      map[string]bool              // session -> SessionStart hook proved loaded
+	guardPID   map[string]int               // session -> Claude process whose hook registered
+	proven     map[string]bool              // session -> a channel-delivered request was answered via report
+	channel    map[string]bool              // request -> requires an explicit report, never Stop
+	reported   map[string]string            // request -> result, held until the guarded turn ends
+	denied     map[string][]string          // request -> tool uses the guard refused during it
+	awaiting   map[string][]string          // request -> refused uses its owner is still deciding (with the approval page)
+	since      map[string]time.Time         // request -> when it became active (shown by `s2u agent guards`)
+	endReason  map[string]string            // typed request -> why the daemon ended it (read once by the hop that waits on it)
+	turns      map[string]int               // channel request -> turns that ended since it was picked up without a report
+	told       map[string]bool              // channel request -> the owner was already notified that it holds the guard
+	releaseAsk map[string]string            // consent request id -> the held request the owner was asked to release (guardask.go)
 }
 
 func newChannelHub() *channelHub {
@@ -67,7 +68,7 @@ func newChannelHub() *channelHub {
 		active: map[string]map[string]bool{}, activePID: map[string]int{}, owner: map[string]string{},
 		guard: map[string]bool{}, guardPID: map[string]int{}, proven: map[string]bool{}, channel: map[string]bool{},
 		reported: map[string]string{}, denied: map[string][]string{}, awaiting: map[string][]string{}, since: map[string]time.Time{}, endReason: map[string]string{},
-		turns: map[string]int{}, told: map[string]bool{},
+		turns: map[string]int{}, told: map[string]bool{}, releaseAsk: map[string]string{},
 	}
 }
 

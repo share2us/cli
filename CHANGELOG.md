@@ -12,6 +12,10 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Changed
+
+- A delivered request that still holds an agent's read-only guard now asks the owner to release it, in the Share2Us app (push), on the portal and by email, instead of only showing a desktop notification (which a headless machine never shows). It asks after 10 minutes (was 30) once a turn has ended without the agent's report. The ask is an ordinary consent request that allows no command; approving it ends the held request (its sender is told the owner released it), denying or ignoring it leaves things as they were. `s2u agent release <id>` still works.
+
 ## [20261214063235] - 2026-12-14
 
 ### Added

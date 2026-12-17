@@ -455,8 +455,13 @@ func (rt *Runtime) scheduler(ctx context.Context, opts Options, deps Deps) {
 			for _, g := range rt.hub().staleChannelGuards(now, staleGuardAfter) {
 				title, body := staleGuardMessage(g, now)
 				deps.logf("agent-bridge: request %s has held the guard of session %s for %s (%d turn(s) ended since)", g.Request, g.Session, now.Sub(g.Since).Round(time.Minute), g.Turns)
+				// Ask in the app, on the portal and by email too: a headless machine shows no desktop notice.
+				if rt.askGuardRelease(c, g, now) {
+					body += " Or approve it in the Share2Us app or on the portal."
+				}
 				rt.notify(title, body)
 			}
+			rt.settleGuardAsks(c, deps.logf)
 			return nil
 		}},
 		{name: "secure-keys-sync", every: secureKeysSyncEvery, run: func(c context.Context) error {

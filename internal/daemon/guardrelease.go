@@ -150,7 +150,7 @@ func (h *channelHub) dropDead(alive func(int) bool) int {
 }
 
 // staleGuardAfter: how long a channel request must have held a guard (with a turn ended since) before the owner is told.
-var staleGuardAfter = 30 * time.Minute
+var staleGuardAfter = 10 * time.Minute
 
 // staleChannelGuards returns the channel requests that have held a guard for at least minAge, with at least one turn
 // ended since they were picked up, and that the owner has not been told about yet (each is returned once). A channel
