@@ -21,7 +21,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 ### Changed
 
 - Guard: hooks, commands and agent definitions under `.claude/`, `.mcp.json` and `~/.config/share2us` can no longer be edited by a delivered prompt, even with approval.
-- `s2u agent consent request --commands` refuses a bare shell, interpreter, wrapper or `git` as a prefix (`bash`, `bash -c`, `python3 -c`, `env`, `git`, `git -c`, `npm`...), since approving it would approve every command. Name the exact command. A prefix that is a directory (`./scripts/`) no longer covers `..` out of it, and `${`, `(` and `=(` after a prefix are not covered.
+- `s2u agent consent request --commands` refuses a bare shell, interpreter, wrapper or `git` as a prefix (`bash`, `bash -c`, `python3 -c`, `env`, `git`, `git -c`, `npm`...), since approving it would approve every command. Name the exact command. A prefix that is a directory (`./scripts/`) no longer covers `..` out of it, and `${`, `(` and `=(` after a prefix are not covered. `npm run`, `go run`, `docker run/exec`, `flock`, `strace`, `tmux`, `java`, `psql` and similar are refused as a bare prefix too, and a `git` grant never covers an option that runs a program (`--upload-pack`, `-c`, `--ext-diff`...). Protection of the config folder follows symlinks.
 
 ## [20261217085301] - 2026-12-17
 

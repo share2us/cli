@@ -3,7 +3,12 @@
 
 package daemon
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 // The tool resolves `//`, `/./` and `x/../` itself, so the protection must judge the same file the tool will write.
 func TestSelfProtectionHoldsForEveryPathSpelling(t *testing.T) {
@@ -121,12 +126,14 @@ func TestBroadGrantPrefixIsRefused(t *testing.T) {
 	for _, p := range []string{"bash -c", "sh -c", "env FOO=1", "FOO=1 bash", "sudo rm", "python3 -c", "node -e", "git -c", "git -ccore.x=y",
 		"find .", "cmd", "powershell -Command", "bash.exe", `C:\Windows\System32\cmd.exe`, "perl -e", "xargs rm",
 		"bash -lc", "sh -ec", "python3 -Sc", "perl -ne", "node -pe", "node --eval=1", "git -C dir -c core.sshCommand=x",
-		"git --config-env=a=B status", "git --exec-path=/tmp status", "npm", "make", "curl", "docker", "go"} {
+		"git --config-env=a=B status", "git --exec-path=/tmp status", "npm", "make", "curl", "docker", "go",
+		"npm run", "npm exec", "pnpm exec", "yarn dlx", "go run", "cargo run", "docker run", "docker exec", "kubectl exec", "pip install",
+		"flock /tmp/x", "strace", "su", "chroot", "nsenter", "tmux", "parallel", "stdbuf", "java", "sqlite3", "psql", "osascript", "tar", "rsync", "script"} {
 		if BroadGrantPrefix(p) == "" {
 			t.Errorf("%q should be refused", p)
 		}
 	}
-	for _, p := range []string{"git status", "npm test", "go test ./...", "ls", "tailscale set", "bash scripts/deploy.sh", "python3 -m pytest", "node build.js", "git push origin", "git -C dir status", "npm test", "make build", "curl https://example.com/x", "go test", ""} {
+	for _, p := range []string{"git status", "npm test", "go test ./...", "ls", "tailscale set", "bash scripts/deploy.sh", "python3 -m pytest", "node build.js", "git push origin", "git -C dir status", "npm test", "make build", "curl https://example.com/x", "go test", "go build", "npm run test", "npm run lint", "cargo test", "docker ps", "pip list", ""} {
 		if why := BroadGrantPrefix(p); why != "" {
 			t.Errorf("%q refused: %s", p, why)
 		}
@@ -136,7 +143,7 @@ func TestBroadGrantPrefixIsRefused(t *testing.T) {
 // The bindings, agent policies and guard files live where the platform keeps config, not only under ~/.config.
 func TestPlatformConfigDirIsSelfProtected(t *testing.T) {
 	cfg := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", cfg)
+	useConfigDir(t, cfg)
 	dir := t.TempDir()
 	for _, p := range []string{cfg + "/share2us/bindings.json", cfg + "/share2us/agents/a/policy.yaml", cfg + "/share2us//x"} {
 		if !SelfProtected(dir, "Edit", map[string]any{"file_path": p}) {
@@ -151,7 +158,7 @@ func TestPlatformConfigDirIsSelfProtected(t *testing.T) {
 // Same normalisation as the globs: relative paths, case and trailing dots do not get out of the config dir.
 func TestConfigDirProtectionNormalizesThePath(t *testing.T) {
 	cfg := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", cfg)
+	useConfigDir(t, cfg)
 	for _, p := range []string{cfg + "/SHARE2US/bindings.json", cfg + "/share2us./policy.yaml", cfg + "/x/../share2us/policy.yaml"} {
 		if !SelfProtected(cfg, "Edit", map[string]any{"file_path": p}) {
 			t.Errorf("not protected: %s", p)
@@ -159,5 +166,54 @@ func TestConfigDirProtectionNormalizesThePath(t *testing.T) {
 	}
 	if !SelfProtected(cfg, "Edit", map[string]any{"file_path": "share2us/bindings.json"}) {
 		t.Error("a relative path into the config dir was not protected")
+	}
+}
+
+// useConfigDir points the daemon's config dir at dir for one test. os.UserConfigDir ignores XDG_CONFIG_HOME on macOS and
+// Windows, so the variable is overridden instead (see config_dir.go).
+func useConfigDir(t *testing.T, dir string) {
+	t.Helper()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return dir, nil }
+	t.Cleanup(func() { userConfigDir = old })
+}
+
+// A symlink that leads into the config dir is the config dir.
+func TestConfigDirProtectionFollowsSymlinks(t *testing.T) {
+	cfg := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cfg, "share2us"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	useConfigDir(t, cfg)
+	proj := t.TempDir()
+	if err := os.Symlink(filepath.Join(cfg, "share2us"), filepath.Join(proj, "cfg")); err != nil {
+		t.Skip("symlinks unavailable: ", err)
+	}
+	if !SelfProtected(proj, "Edit", map[string]any{"file_path": filepath.Join(proj, "cfg", "bindings.json")}) {
+		t.Error("an edit through a symlink into the config dir was not protected")
+	}
+}
+
+// Options that make git run a program stay out of a git grant, whatever the subcommand.
+func TestGitGrantDoesNotCoverProgramOptions(t *testing.T) {
+	for text, want := range map[string]bool{
+		"git fetch origin":                         true,
+		"git fetch --upload-pack='sh -c id' repo":  false,
+		"git fetch --receive-pack=x repo":          false,
+		"git clone -c core.sshCommand=x repo":      false,
+		"git diff --ext-diff":                      false,
+		"git log --exec=x":                         false,
+		"git fetch --config-env=core.pager=X repo": false,
+	} {
+		if got := grantPrefixCovers("Bash", "git "+strings.Fields(text)[1], text); got != want {
+			t.Errorf("%q covered = %v, want %v", text, got, want)
+		}
+	}
+}
+
+func TestNTFSStreamOnADirectoryIsStripped(t *testing.T) {
+	dir := t.TempDir()
+	if !SelfProtected(dir, "Edit", map[string]any{"file_path": dir + "/.claude::$INDEX_ALLOCATION/settings.json"}) {
+		t.Error(".claude::$INDEX_ALLOCATION/settings.json not protected")
 	}
 }

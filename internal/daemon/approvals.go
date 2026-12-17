@@ -102,13 +102,29 @@ func SelfProtected(cwd, tool string, input map[string]any) bool {
 	return false
 }
 
-// inConfigDir: is p (absolute, or relative to cwd) the directory dir or inside it?
+// inConfigDir: is p (absolute, or relative to cwd) the directory dir or inside it? Compared after resolving symlinks
+// (a project link into the config dir, a symlinked $HOME) and with the same normalisation as the globs.
 func inConfigDir(dir, cwd, p string) bool {
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(cwd, p)
 	}
-	d, f := strings.ToLower(normalizeMatchPath(dir)), strings.ToLower(normalizeMatchPath(p))
-	return f == d || strings.HasPrefix(f, strings.TrimRight(d, "/")+"/")
+	for _, d := range []string{dir, resolveForMatch(dir)} {
+		for _, f := range []string{p, resolveForMatch(p)} {
+			nd, nf := strings.ToLower(normalizeMatchPath(d)), strings.ToLower(normalizeMatchPath(f))
+			if nf == nd || strings.HasPrefix(nf, strings.TrimRight(nd, "/")+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolveForMatch resolves the symlinks of the longest existing prefix of p, or returns p when that fails.
+func resolveForMatch(p string) string {
+	if r, err := resolvedOrParent(p); err == nil {
+		return r
+	}
+	return p
 }
 
 type parkedApproval struct {
@@ -464,8 +480,17 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 		return false
 	}
 	// `./scripts/../../tmp/evil.sh` starts with the granted directory and leaves it.
-	return !dotDotSegment.MatchString(rest)
+	if dotDotSegment.MatchString(rest) {
+		return false
+	}
+	// git options whose value is a program to run, on any subcommand (`git fetch --upload-pack=...`).
+	if f := strings.Fields(pattern); len(f) > 0 && programName(f[0]) == "git" && gitProgramOption.MatchString(rest) {
+		return false
+	}
+	return true
 }
+
+var gitProgramOption = regexp.MustCompile(`(^|\s)(-c\S*|--config\S*|--upload-pack\S*|--receive-pack\S*|--exec\S*|--ext-diff|--textconv|--open-files-in-pager\S*|--git-dir\S*|--work-tree\S*|--exec-path\S*)($|[=\s])`)
 
 var dotDotSegment = regexp.MustCompile(`(^|[/\s"'=:])\.\.($|[/\s"':])`)
 
@@ -476,13 +501,17 @@ var (
 		"env": true, "xargs": true, "sudo": true, "doas": true, "eval": true, "exec": true, "nohup": true, "time": true,
 		"timeout": true, "nice": true, "command": true, "builtin": true, "ssh": true, "watch": true, "setsid": true,
 		"find": true, "cmd": true, "powershell": true, "pwsh": true, "wsl": true, "start": true,
+		"flock": true, "strace": true, "ltrace": true, "script": true, "su": true, "runuser": true, "chroot": true, "unshare": true,
+		"nsenter": true, "tmux": true, "screen": true, "parallel": true, "stdbuf": true, "taskset": true, "ionice": true, "rlwrap": true,
+		"tar": true, "rsync": true, "osascript": true, "gdb": true, "lldb": true, "xvfb-run": true, "dbus-launch": true,
 	}
 	// interpreters and shells: refused bare or with a flag that takes the code to run (bash -c, node -e); a script or
 	// module argument (`bash scripts/deploy.sh`, `python3 -m pytest`) is a specific command and fine.
 	broadInterpreter = map[string]bool{
 		"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true, "ksh": true, "csh": true, "tcsh": true,
 		"python": true, "python2": true, "python3": true, "node": true, "perl": true, "ruby": true, "php": true,
-		"lua": true, "deno": true, "bun": true, "npx": true, "pnpx": true,
+		"lua": true, "deno": true, "bun": true, "npx": true, "pnpx": true, "java": true, "rscript": true, "tclsh": true,
+		"sqlite3": true, "psql": true, "mysql": true, "pwsh-preview": true,
 	}
 )
 
@@ -492,12 +521,28 @@ func programName(w string) string {
 	return strings.TrimSuffix(strings.ToLower(path.Base(w)), ".exe")
 }
 
-// broadBareOnly: programs that run arbitrary code through a subcommand or script (`npm run`, `make`, `go run`,
-// `curl` to anywhere): refused on their own, fine with a specific subcommand.
-var broadBareOnly = map[string]bool{
-	"npm": true, "pnpm": true, "yarn": true, "make": true, "docker": true, "podman": true, "curl": true, "wget": true,
-	"awk": true, "gawk": true, "busybox": true, "cargo": true, "go": true, "gradle": true, "mvn": true, "pip": true,
-	"pip3": true, "gem": true, "kubectl": true,
+// broadSubcommands: programs whose listed subcommands run arbitrary code or containers (`npm run <any script>`,
+// `go run ./x`, `docker run`). A bare program is refused too; any other subcommand (`npm test`, `docker ps`) is fine.
+var broadSubcommands = map[string]map[string]bool{
+	"npm":     {"run": true, "run-script": true, "exec": true, "x": true, "install": true, "i": true, "ci": true, "publish": true, "init": true},
+	"pnpm":    {"run": true, "exec": true, "dlx": true, "install": true, "add": true, "i": true},
+	"yarn":    {"run": true, "exec": true, "dlx": true, "install": true, "add": true, "global": true},
+	"go":      {"run": true, "generate": true, "install": true, "get": true},
+	"cargo":   {"run": true, "install": true, "script": true},
+	"docker":  {"run": true, "exec": true, "compose": true, "build": true, "cp": true},
+	"podman":  {"run": true, "exec": true, "build": true},
+	"kubectl": {"exec": true, "run": true, "apply": true, "cp": true, "debug": true, "port-forward": true},
+	"pip":     {"install": true, "download": true},
+	"pip3":    {"install": true, "download": true},
+	"gem":     {"install": true},
+	"make":    {},
+	"gradle":  {},
+	"mvn":     {},
+	"curl":    {},
+	"wget":    {},
+	"awk":     {},
+	"gawk":    {},
+	"busybox": {},
 }
 
 // BroadGrantPrefix returns a reason when a command prefix asked for in a consent request is too broad to grant
@@ -515,12 +560,20 @@ func BroadGrantPrefix(prefix string) string {
 	}
 	prog := programName(words[0])
 	why := func() string {
-		return "`" + strings.Join(words, " ") + "` would allow any command; name the exact command, for example `" + words[0] + " <subcommand>`"
+		return "`" + strings.Join(words, " ") + "` would allow any command; name the whole command or script it should run, for example `bash scripts/deploy.sh` or `npm test`"
 	}
 	switch {
 	case broadWrapper[prog]:
 		return why()
-	case broadBareOnly[prog] && len(words) == 1:
+	case (prog == "npm" || prog == "pnpm" || prog == "yarn") && len(words) >= 3 && (words[1] == "run" || words[1] == "run-script") && !strings.HasPrefix(words[2], "-"):
+		// a named package script (`npm run lint`) is a specific command
+	case broadSubcommands[prog] != nil && (len(words) == 1 || broadSubcommands[prog][words[1]] || strings.HasPrefix(words[1], "-")):
+		if prog == "curl" || prog == "wget" || prog == "make" || prog == "gradle" || prog == "mvn" || prog == "awk" || prog == "gawk" || prog == "busybox" {
+			if len(words) == 1 {
+				return why()
+			}
+			break
+		}
 		return why()
 	case prog == "git":
 		if len(words) == 1 {

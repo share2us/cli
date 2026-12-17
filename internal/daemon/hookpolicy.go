@@ -464,17 +464,14 @@ func normalizeMatchPath(p string) string {
 	p = path.Clean(p)
 	parts := strings.Split(p, "/")
 	for i, seg := range parts {
-		if i == len(parts)-1 {
-			// An NTFS stream on the file itself (`settings.json::$DATA`); not an earlier directory named `x::`.
-			if j := strings.Index(seg, "::"); j > 0 {
-				seg = seg[:j]
-			}
+		// An NTFS stream or attribute on any segment (`settings.json::$DATA`, `.claude::$INDEX_ALLOCATION`).
+		if j := strings.Index(seg, "::"); j > 0 {
+			seg = seg[:j]
 		}
 		if seg != "." && seg != ".." {
-			parts[i] = strings.TrimRight(seg, ". ")
-		} else {
-			parts[i] = seg
+			seg = strings.TrimRight(seg, ". ")
 		}
+		parts[i] = seg
 	}
 	return strings.Join(parts, "/")
 }
