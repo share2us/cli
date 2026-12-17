@@ -150,7 +150,7 @@ func (h *channelHub) dropDead(alive func(int) bool) int {
 }
 
 // staleGuardAfter: how long a channel request must have held a guard (with a turn ended since) before the owner is told.
-var staleGuardAfter = 30 * time.Minute
+var staleGuardAfter = 10 * time.Minute
 
 // staleChannelGuards returns the channel requests that have held a guard for at least minAge, with at least one turn
 // ended since they were picked up, and that the owner has not been told about yet (each is returned once). A channel
@@ -177,14 +177,18 @@ func (h *channelHub) staleChannelGuards(now time.Time, minAge time.Duration) []G
 	return out
 }
 
-// staleGuardMessage is the desktop notification for a stale channel guard.
-func staleGuardMessage(g GuardInfo, now time.Time) (title, body string) {
+// staleGuardMessage is the desktop notification for a stale channel guard. asked: the owner was also asked in the app.
+func staleGuardMessage(g GuardInfo, now time.Time, asked bool) (title, body string) {
 	short := g.Session
 	if len(short) > 8 {
 		short = short[:8]
 	}
 	held := now.Sub(g.Since).Round(time.Minute)
-	return "Share2Us: a request is still holding a guard",
-		"A delivered request has kept session " + short + " read-only for " + held.String() +
-			" (including your own prompts there). If it is finished, run: s2u agent release " + g.Request
+	body = "A delivered request has kept session " + short + " read-only for " + held.String() + " (including your own prompts there). "
+	if asked {
+		body += "Approve its release in the Share2Us app or on the portal. If it is finished you can also run: s2u agent release " + g.Request
+	} else {
+		body += "If it is finished, run: s2u agent release " + g.Request
+	}
+	return "Share2Us: a request is still holding a guard", body
 }

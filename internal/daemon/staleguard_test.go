@@ -65,7 +65,7 @@ func TestTurnsAreCountedPerRequestAndShownInGuards(t *testing.T) {
 
 func TestStaleGuardMessageNamesTheRequestAndTheWayOut(t *testing.T) {
 	now := time.Now()
-	title, body := staleGuardMessage(GuardInfo{Session: "bc844fdc-557e-4865", Request: "req-9", Since: now.Add(-47 * time.Minute)}, now)
+	title, body := staleGuardMessage(GuardInfo{Session: "bc844fdc-557e-4865", Request: "req-9", Since: now.Add(-47 * time.Minute)}, now, false)
 	if title == "" || !strings.Contains(body, "bc844fdc") || !strings.Contains(body, "47m0s") || !strings.Contains(body, "s2u agent release req-9") {
 		t.Fatalf("title %q body %q", title, body)
 	}

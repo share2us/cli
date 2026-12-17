@@ -452,11 +452,16 @@ func (rt *Runtime) scheduler(ctx context.Context, opts Options, deps Deps) {
 				deps.logf("agent-bridge: ended %d request(s) whose Claude session no longer exists", n)
 			}
 			now := time.Now()
+			// Ask in the app, on the portal and by email: a headless machine shows no desktop notice. A failed ask is retried.
+			for _, g := range rt.hub().unaskedStaleGuards(now, staleGuardAfter, guardAskRetry) {
+				rt.askGuardRelease(c, g, now, deps.logf)
+			}
 			for _, g := range rt.hub().staleChannelGuards(now, staleGuardAfter) {
-				title, body := staleGuardMessage(g, now)
+				title, body := staleGuardMessage(g, now, rt.hub().hasAsk(g.Request))
 				deps.logf("agent-bridge: request %s has held the guard of session %s for %s (%d turn(s) ended since)", g.Request, g.Session, now.Sub(g.Since).Round(time.Minute), g.Turns)
 				rt.notify(title, body)
 			}
+			rt.settleGuardAsks(c, deps.logf)
 			return nil
 		}},
 		{name: "secure-keys-sync", every: secureKeysSyncEvery, run: func(c context.Context) error {
