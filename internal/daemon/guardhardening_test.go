@@ -22,6 +22,8 @@ func TestSelfProtectionHoldsForEveryPathSpelling(t *testing.T) {
 		dir + "/sub//.s2u.rules",
 		dir + "/.S2U.RULES",
 		dir + "/.codex//hooks.json",
+		dir + "/x::/../.claude/settings.json", // an earlier `x::` must not cut the path short
+		"/work/a::b/.claude/settings.json",
 	} {
 		if !SelfProtected(dir, "Edit", map[string]any{"file_path": p}) {
 			t.Errorf("not protected: %s", p)
@@ -86,6 +88,14 @@ func TestGrantPrefixCoversOnlyWhatItNames(t *testing.T) {
 		{"Edit", "Edit /proj", "Edit /project2/a.go", false},
 		{"Edit", "Edit /proj", "Edit /proj/../etc/x", false},
 		{"WebFetch", "WebFetch", "WebFetch", true},
+		{"Bash", "./scripts/", "./scripts/deploy.sh", true},
+		{"Edit", `Edit C:\proj`, `Edit C:\proj\a.go`, true},
+		{"Edit", `Edit C:\proj`, `Edit C:\proj\..\x`, false},
+		// a grant already on file for a broad program covers only that exact text
+		{"Bash", "git", "git -c core.sshCommand=evil push", false},
+		{"Bash", "bash -c", "bash -c 'rm -rf ~'", false},
+		{"Bash", "env", "env FOO=1 sh", false},
+		{"Bash", "git", "git", true},
 	}
 	for _, c := range cases {
 		if got := grantPrefixCovers(c.tool, c.pattern, c.text); got != c.want {
@@ -100,9 +110,30 @@ func TestBroadGrantPrefixIsRefused(t *testing.T) {
 			t.Errorf("%q should be refused", p)
 		}
 	}
-	for _, p := range []string{"git status", "npm test", "go test ./...", "ls", "tailscale set", "bash scripts/deploy.sh", "python3 -m pytest", ""} {
+	for _, p := range []string{"bash -c", "sh -c", "env FOO=1", "FOO=1 bash", "sudo rm", "python3 -c", "node -e", "git -c", "git -ccore.x=y",
+		"find .", "cmd", "powershell -Command", "bash.exe", `C:\Windows\System32\cmd.exe`, "perl -e", "xargs rm"} {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("%q should be refused", p)
+		}
+	}
+	for _, p := range []string{"git status", "npm test", "go test ./...", "ls", "tailscale set", "bash scripts/deploy.sh", "python3 -m pytest", "node build.js", "git push origin", ""} {
 		if why := BroadGrantPrefix(p); why != "" {
 			t.Errorf("%q refused: %s", p, why)
 		}
+	}
+}
+
+// The bindings, agent policies and guard files live where the platform keeps config, not only under ~/.config.
+func TestPlatformConfigDirIsSelfProtected(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfg)
+	dir := t.TempDir()
+	for _, p := range []string{cfg + "/share2us/bindings.json", cfg + "/share2us/agents/a/policy.yaml", cfg + "/share2us//x"} {
+		if !SelfProtected(dir, "Edit", map[string]any{"file_path": p}) {
+			t.Errorf("not protected: %s", p)
+		}
+	}
+	if SelfProtected(dir, "Edit", map[string]any{"file_path": cfg + "/other/app.conf"}) {
+		t.Error("another app's config was protected")
 	}
 }

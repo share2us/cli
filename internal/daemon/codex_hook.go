@@ -89,6 +89,10 @@ func codexShellPatch(cmd string) (string, bool) {
 	if !heredocTag.MatchString(tag) || strings.TrimSpace(lines[len(lines)-1]) != tag {
 		return "", false
 	}
+	// Quoted exactly (`'EOF'` or `"EOF"`) or not at all: an unbalanced quote runs across lines in the shell.
+	if raw != tag && raw != "'"+tag+"'" && raw != `"`+tag+`"` {
+		return "", false
+	}
 	body := lines[1 : len(lines)-1]
 	// Unquoted, the shell expands $(...) and backticks in the body before apply_patch sees it.
 	if raw == tag && (strings.Contains(strings.Join(body, "\n"), "$") || strings.Contains(strings.Join(body, "\n"), "`")) {

@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -85,9 +87,17 @@ func SelfProtected(cwd, tool string, input map[string]any) bool {
 		return true
 	}
 	if fileEditTools[tool] {
+		cfg, cfgErr := os.UserConfigDir()
 		for _, p := range editPaths(input) {
 			if insideGitMetadata(cwd, p) {
 				return true
+			}
+			// The bindings, agent policies and guard files, wherever this platform keeps them (the glob rule only
+			// knows the Linux default).
+			if cfgErr == nil {
+				if abs := p; filepath.IsAbs(abs) && pathWithin(filepath.Join(cfg, "share2us"), filepath.Clean(abs)) {
+					return true
+				}
 			}
 		}
 	}
@@ -421,11 +431,16 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 	if pattern == "" || !strings.HasPrefix(text, pattern) {
 		return false
 	}
+	// A grant already on file for a bare shell, interpreter, wrapper or git covers only that exact text.
+	if tool == "Bash" && BroadGrantPrefix(pattern) != "" {
+		return text == pattern
+	}
 	if tool != "Bash" {
 		pp, ok1 := strings.CutPrefix(pattern, tool+" ")
 		tp, ok2 := strings.CutPrefix(text, tool+" ")
 		if ok1 && ok2 {
-			pp, tp = path.Clean(strings.TrimSpace(pp)), path.Clean(strings.TrimSpace(tp))
+			pp = path.Clean(strings.ReplaceAll(strings.TrimSpace(pp), `\`, "/"))
+			tp = path.Clean(strings.ReplaceAll(strings.TrimSpace(tp), `\`, "/"))
 			return tp == pp || strings.HasPrefix(tp, strings.TrimRight(pp, "/")+"/")
 		}
 		return text == pattern
@@ -435,32 +450,63 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 		return true
 	}
 	last := pattern[len(pattern)-1]
-	if last != ' ' && last != '\t' && rest[0] != ' ' && rest[0] != '\t' {
+	if last != ' ' && last != '\t' && last != '/' && rest[0] != ' ' && rest[0] != '\t' {
 		return false
 	}
 	return !strings.ContainsAny(rest, "\n\r;&|`<>") && !strings.Contains(rest, "$(")
 }
 
-// broadGrantProgram: programs a command-prefix grant may not name on their own. They run whatever they are given
-// (a shell, an interpreter, a wrapper), so approving the bare prefix would approve every command.
-var broadGrantProgram = map[string]bool{
-	"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true, "ksh": true, "csh": true, "tcsh": true,
-	"env": true, "xargs": true, "sudo": true, "doas": true, "eval": true, "exec": true, "nohup": true, "time": true,
-	"timeout": true, "nice": true, "command": true, "builtin": true, "ssh": true, "watch": true, "setsid": true,
-	"python": true, "python2": true, "python3": true, "node": true, "perl": true, "ruby": true, "php": true,
-	"lua": true, "deno": true, "bun": true, "npx": true, "pnpx": true, "git": true, "find": true,
+// Programs a command-prefix grant may not name in a way that lets them run anything.
+var (
+	// wrappers run whatever command follows them: refused with any arguments.
+	broadWrapper = map[string]bool{
+		"env": true, "xargs": true, "sudo": true, "doas": true, "eval": true, "exec": true, "nohup": true, "time": true,
+		"timeout": true, "nice": true, "command": true, "builtin": true, "ssh": true, "watch": true, "setsid": true,
+		"find": true, "cmd": true, "powershell": true, "pwsh": true, "wsl": true, "start": true,
+	}
+	// interpreters and shells: refused bare or with a flag that takes the code to run (bash -c, node -e); a script or
+	// module argument (`bash scripts/deploy.sh`, `python3 -m pytest`) is a specific command and fine.
+	broadInterpreter = map[string]bool{
+		"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true, "ksh": true, "csh": true, "tcsh": true,
+		"python": true, "python2": true, "python3": true, "node": true, "perl": true, "ruby": true, "php": true,
+		"lua": true, "deno": true, "bun": true, "npx": true, "pnpx": true,
+	}
+	codeFlags = map[string]bool{"-c": true, "-e": true, "-E": true, "-p": true, "-r": true, "--eval": true, "--print": true, "-command": true, "-exec": true}
+)
+
+// programName: the program a word names, lowercased, without its directory or a .exe.
+func programName(w string) string {
+	w = strings.ReplaceAll(w, `\`, "/")
+	return strings.TrimSuffix(strings.ToLower(path.Base(w)), ".exe")
 }
 
 // BroadGrantPrefix returns a reason when a command prefix asked for in a consent request is too broad to grant
-// (empty when it is fine). A bare shell, interpreter or wrapper, or bare `git` (`git -c core.sshCommand=...` runs
-// programs), approves everything; name the exact command instead.
+// (empty when it is fine). A bare shell, interpreter, wrapper or `git`, a wrapper with any arguments, a shell or
+// interpreter followed by a code flag (`bash -c`), and `git -c` (it runs programs named in its value) approve
+// everything or nearly so; name the exact command instead.
 func BroadGrantPrefix(prefix string) string {
 	words := strings.Fields(prefix)
+	for len(words) > 0 && strings.Contains(words[0], "=") && !strings.HasPrefix(words[0], "-") {
+		words = words[1:] // leading VAR=value assignments
+	}
 	if len(words) == 0 {
 		return ""
 	}
-	if len(words) == 1 && broadGrantProgram[path.Base(words[0])] {
-		return "`" + words[0] + "` on its own would allow any command; name the exact command, for example `" + words[0] + " <subcommand>`"
+	prog := programName(words[0])
+	why := func() string {
+		return "`" + strings.Join(words, " ") + "` would allow any command; name the exact command, for example `" + words[0] + " <subcommand>`"
+	}
+	switch {
+	case broadWrapper[prog]:
+		return why()
+	case prog == "git":
+		if len(words) == 1 || words[1] == "-c" || strings.HasPrefix(words[1], "--exec-path") || strings.HasPrefix(words[1], "-c") && len(words[1]) > 2 {
+			return why()
+		}
+	case broadInterpreter[prog]:
+		if len(words) == 1 || codeFlags[words[1]] {
+			return why()
+		}
 	}
 	return ""
 }
