@@ -89,15 +89,13 @@ func codexShellPatch(cmd string) (string, bool) {
 	if !heredocTag.MatchString(tag) || strings.TrimSpace(lines[len(lines)-1]) != tag {
 		return "", false
 	}
-	// Quoted exactly (`'EOF'` or `"EOF"`) or not at all: an unbalanced quote runs across lines in the shell.
-	if raw != tag && raw != "'"+tag+"'" && raw != `"`+tag+`"` {
+	// A quoted delimiter only ('EOF' or "EOF"): the shell then passes the body through untouched. Unquoted, it expands
+	// $(...), backticks and removes backslash-newline pairs before apply_patch sees the text, so the guard would judge
+	// different paths than the ones written; an unbalanced quote runs across lines.
+	if raw != "'"+tag+"'" && raw != `"`+tag+`"` {
 		return "", false
 	}
 	body := lines[1 : len(lines)-1]
-	// Unquoted, the shell expands $(...) and backticks in the body before apply_patch sees it.
-	if raw == tag && (strings.Contains(strings.Join(body, "\n"), "$") || strings.Contains(strings.Join(body, "\n"), "`")) {
-		return "", false
-	}
 	for _, l := range body {
 		if strings.TrimSpace(l) == tag {
 			return "", false // a second terminator: text after it runs as shell

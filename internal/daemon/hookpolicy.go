@@ -482,7 +482,7 @@ func normalizeMatchPath(p string) string {
 // globMatch matches a path against a pattern where ** spans directories and *
 // and ? stay inside one path segment.
 func globMatch(pattern, p string) bool {
-	path := normalizeMatchPath(p)
+	norm := normalizeMatchPath(p)
 	var b strings.Builder
 	b.WriteString("^(?i)")
 	for i := 0; i < len(pattern); i++ {
@@ -510,7 +510,7 @@ func globMatch(pattern, p string) bool {
 		return false
 	}
 	// A relative pattern such as **/x matches anywhere in an absolute path.
-	return re.MatchString(path) || re.MatchString(strings.TrimPrefix(path, "/"))
+	return re.MatchString(norm) || re.MatchString(strings.TrimPrefix(norm, "/"))
 }
 
 // describeRule turns a pattern into words for the refusal.

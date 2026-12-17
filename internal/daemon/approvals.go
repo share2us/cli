@@ -9,9 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -87,21 +87,28 @@ func SelfProtected(cwd, tool string, input map[string]any) bool {
 		return true
 	}
 	if fileEditTools[tool] {
-		cfg, cfgErr := os.UserConfigDir()
+		cfg, cfgErr := userConfigDir()
 		for _, p := range editPaths(input) {
 			if insideGitMetadata(cwd, p) {
 				return true
 			}
 			// The bindings, agent policies and guard files, wherever this platform keeps them (the glob rule only
-			// knows the Linux default).
-			if cfgErr == nil {
-				if abs := p; filepath.IsAbs(abs) && pathWithin(filepath.Join(cfg, "share2us"), filepath.Clean(abs)) {
-					return true
-				}
+			// knows the Linux default). Same normalisation as the globs: cleaned, case-insensitive, relative to cwd.
+			if cfgErr == nil && inConfigDir(filepath.Join(cfg, "share2us"), cwd, p) {
+				return true
 			}
 		}
 	}
 	return false
+}
+
+// inConfigDir: is p (absolute, or relative to cwd) the directory dir or inside it?
+func inConfigDir(dir, cwd, p string) bool {
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(cwd, p)
+	}
+	d, f := strings.ToLower(normalizeMatchPath(dir)), strings.ToLower(normalizeMatchPath(p))
+	return f == d || strings.HasPrefix(f, strings.TrimRight(d, "/")+"/")
 }
 
 type parkedApproval struct {
@@ -453,8 +460,14 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 	if last != ' ' && last != '\t' && last != '/' && rest[0] != ' ' && rest[0] != '\t' {
 		return false
 	}
-	return !strings.ContainsAny(rest, "\n\r;&|`<>") && !strings.Contains(rest, "$(")
+	if strings.ContainsAny(rest, "\n\r;&|`<>(") || strings.Contains(rest, "${") || strings.Contains(rest, "$[") {
+		return false
+	}
+	// `./scripts/../../tmp/evil.sh` starts with the granted directory and leaves it.
+	return !dotDotSegment.MatchString(rest)
 }
+
+var dotDotSegment = regexp.MustCompile(`(^|[/\s"'=:])\.\.($|[/\s"':])`)
 
 // Programs a command-prefix grant may not name in a way that lets them run anything.
 var (
@@ -471,7 +484,6 @@ var (
 		"python": true, "python2": true, "python3": true, "node": true, "perl": true, "ruby": true, "php": true,
 		"lua": true, "deno": true, "bun": true, "npx": true, "pnpx": true,
 	}
-	codeFlags = map[string]bool{"-c": true, "-e": true, "-E": true, "-p": true, "-r": true, "--eval": true, "--print": true, "-command": true, "-exec": true}
 )
 
 // programName: the program a word names, lowercased, without its directory or a .exe.
@@ -480,10 +492,19 @@ func programName(w string) string {
 	return strings.TrimSuffix(strings.ToLower(path.Base(w)), ".exe")
 }
 
+// broadBareOnly: programs that run arbitrary code through a subcommand or script (`npm run`, `make`, `go run`,
+// `curl` to anywhere): refused on their own, fine with a specific subcommand.
+var broadBareOnly = map[string]bool{
+	"npm": true, "pnpm": true, "yarn": true, "make": true, "docker": true, "podman": true, "curl": true, "wget": true,
+	"awk": true, "gawk": true, "busybox": true, "cargo": true, "go": true, "gradle": true, "mvn": true, "pip": true,
+	"pip3": true, "gem": true, "kubectl": true,
+}
+
 // BroadGrantPrefix returns a reason when a command prefix asked for in a consent request is too broad to grant
-// (empty when it is fine). A bare shell, interpreter, wrapper or `git`, a wrapper with any arguments, a shell or
-// interpreter followed by a code flag (`bash -c`), and `git -c` (it runs programs named in its value) approve
-// everything or nearly so; name the exact command instead.
+// (empty when it is fine). It is a denylist, so it errs towards refusing: a bare shell, interpreter, wrapper, build
+// tool or `git`; a wrapper with any arguments; a shell or interpreter followed by any option (`bash -lc`, `node -pe`,
+// `node --eval=...`; only `python -m module` is let through); `git` with `-c`, `--config-env` or `--exec-path` before
+// its subcommand (they run programs named in their value). Name the exact command instead.
 func BroadGrantPrefix(prefix string) string {
 	words := strings.Fields(prefix)
 	for len(words) > 0 && strings.Contains(words[0], "=") && !strings.HasPrefix(words[0], "-") {
@@ -499,12 +520,30 @@ func BroadGrantPrefix(prefix string) string {
 	switch {
 	case broadWrapper[prog]:
 		return why()
+	case broadBareOnly[prog] && len(words) == 1:
+		return why()
 	case prog == "git":
-		if len(words) == 1 || words[1] == "-c" || strings.HasPrefix(words[1], "--exec-path") || strings.HasPrefix(words[1], "-c") && len(words[1]) > 2 {
+		if len(words) == 1 {
 			return why()
 		}
+		for i := 1; i < len(words); i++ {
+			w := words[i]
+			if w == "-C" {
+				i++
+				continue
+			}
+			if !strings.HasPrefix(w, "-") {
+				break
+			}
+			if strings.HasPrefix(w, "-c") || strings.HasPrefix(w, "--config") || strings.HasPrefix(w, "--exec-path") {
+				return why()
+			}
+		}
 	case broadInterpreter[prog]:
-		if len(words) == 1 || codeFlags[words[1]] {
+		if len(words) == 1 {
+			return why()
+		}
+		if strings.HasPrefix(words[1], "-") && !(strings.HasPrefix(prog, "python") && words[1] == "-m" && len(words) > 2) {
 			return why()
 		}
 	}

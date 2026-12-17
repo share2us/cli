@@ -52,8 +52,10 @@ func TestFilesThatRunCodeAreSelfProtected(t *testing.T) {
 func TestCodexHeredocTagMustBeABareWord(t *testing.T) {
 	body := "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch"
 	for cmd, want := range map[string]bool{
-		"apply_patch <<'EOF'\n" + body + "\nEOF":                           true,
-		"apply_patch <<EOF\n" + body + "\nEOF":                             true,
+		"apply_patch <<'EOF'\n" + body + "\nEOF":   true,
+		"apply_patch <<EOF\n" + body + "\nEOF":     false, // unquoted: the shell rewrites the body before apply_patch sees it
+		"apply_patch <<\"EOF\"\n" + body + "\nEOF": true,
+		"apply_patch <<EOF\n*** Begin Patch\n*** Add File: .claude/set\\\ntings.json\n+x\n*** End Patch\nEOF": false, // backslash-newline joins the lines
 		"apply_patch <<X;id\n" + body + "\nX;id":                           false,
 		"apply_patch <<X&&curl\n" + body + "\nX&&curl":                     false,
 		"apply_patch <<'E OF'\n" + body + "\nE OF":                         false,
@@ -96,6 +98,12 @@ func TestGrantPrefixCoversOnlyWhatItNames(t *testing.T) {
 		{"Bash", "bash -c", "bash -c 'rm -rf ~'", false},
 		{"Bash", "env", "env FOO=1 sh", false},
 		{"Bash", "git", "git", true},
+		{"Bash", "./scripts/", "./scripts/../../tmp/evil.sh", false},
+		{"Bash", "bash scripts/", "bash scripts/a/../../x.sh", false},
+		{"Bash", "git log", "git log main..HEAD", true},
+		{"Bash", "cat", "cat =(id)", false},
+		{"Bash", "ls", "ls ${HOME}", false},
+		{"Bash", "ls", "ls (id)", false},
 	}
 	for _, c := range cases {
 		if got := grantPrefixCovers(c.tool, c.pattern, c.text); got != c.want {
@@ -111,12 +119,14 @@ func TestBroadGrantPrefixIsRefused(t *testing.T) {
 		}
 	}
 	for _, p := range []string{"bash -c", "sh -c", "env FOO=1", "FOO=1 bash", "sudo rm", "python3 -c", "node -e", "git -c", "git -ccore.x=y",
-		"find .", "cmd", "powershell -Command", "bash.exe", `C:\Windows\System32\cmd.exe`, "perl -e", "xargs rm"} {
+		"find .", "cmd", "powershell -Command", "bash.exe", `C:\Windows\System32\cmd.exe`, "perl -e", "xargs rm",
+		"bash -lc", "sh -ec", "python3 -Sc", "perl -ne", "node -pe", "node --eval=1", "git -C dir -c core.sshCommand=x",
+		"git --config-env=a=B status", "git --exec-path=/tmp status", "npm", "make", "curl", "docker", "go"} {
 		if BroadGrantPrefix(p) == "" {
 			t.Errorf("%q should be refused", p)
 		}
 	}
-	for _, p := range []string{"git status", "npm test", "go test ./...", "ls", "tailscale set", "bash scripts/deploy.sh", "python3 -m pytest", "node build.js", "git push origin", ""} {
+	for _, p := range []string{"git status", "npm test", "go test ./...", "ls", "tailscale set", "bash scripts/deploy.sh", "python3 -m pytest", "node build.js", "git push origin", "git -C dir status", "npm test", "make build", "curl https://example.com/x", "go test", ""} {
 		if why := BroadGrantPrefix(p); why != "" {
 			t.Errorf("%q refused: %s", p, why)
 		}
@@ -135,5 +145,19 @@ func TestPlatformConfigDirIsSelfProtected(t *testing.T) {
 	}
 	if SelfProtected(dir, "Edit", map[string]any{"file_path": cfg + "/other/app.conf"}) {
 		t.Error("another app's config was protected")
+	}
+}
+
+// Same normalisation as the globs: relative paths, case and trailing dots do not get out of the config dir.
+func TestConfigDirProtectionNormalizesThePath(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfg)
+	for _, p := range []string{cfg + "/SHARE2US/bindings.json", cfg + "/share2us./policy.yaml", cfg + "/x/../share2us/policy.yaml"} {
+		if !SelfProtected(cfg, "Edit", map[string]any{"file_path": p}) {
+			t.Errorf("not protected: %s", p)
+		}
+	}
+	if !SelfProtected(cfg, "Edit", map[string]any{"file_path": "share2us/bindings.json"}) {
+		t.Error("a relative path into the config dir was not protected")
 	}
 }
