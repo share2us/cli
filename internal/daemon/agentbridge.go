@@ -448,7 +448,7 @@ func (rt *Runtime) agentReceiveLoop(ctx context.Context, client AgentClient, run
 	rt.setIdleCheck(func(session string) bool {
 		for _, r := range runners {
 			c, cancel := context.WithTimeout(ctx, 10*time.Second)
-			ok := sessionAvailable(c, r, session)
+			ok := sessionIdle(c, r, session)
 			cancel()
 			if ok {
 				return true
@@ -1043,7 +1043,7 @@ func (rt *Runtime) finishReportedWhenIdle(ctx context.Context, runner AgentRunne
 		if !rt.hub().requestActive(req.ID) {
 			return
 		}
-		if sessionAvailable(ctx, runner, req.TargetSessionID) {
+		if sessionIdle(ctx, runner, req.TargetSessionID) {
 			rt.hub().completeReported(req.ID)
 			return
 		}
@@ -1085,11 +1085,26 @@ func (rt *Runtime) requeueWaitingOnce(ctx context.Context, client AgentClient, d
 	if bridgeRefused(err) || (errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 405 || apiErr.Status == 501)) {
 		// The server answered and never will (an older server without the call, or the bridge is refused): nothing
 		// comes back, so restored holds are not waited for. Anything else (401 while a token refreshes, 5xx, no
-		// network) is retried.
-		rt.hub().noteRequeued()
+		// network) is retried. Nothing will be handed back, so the hand-over grace starts now.
+		rt.hub().noteNoHandBack(time.Now())
 		return true
 	}
 	return ctx.Err() != nil
+}
+
+// sessionIdle: the session is at rest in its window (no turn running, not even one blocked on a prompt). False when
+// it cannot be told.
+func sessionIdle(ctx context.Context, runner AgentRunner, sessionID string) bool {
+	sessions, err := runner.Discover(ctx)
+	if err != nil {
+		return false
+	}
+	for _, session := range sessions {
+		if session.SessionID == sessionID {
+			return session.Idle
+		}
+	}
+	return false
 }
 
 func sessionAvailable(ctx context.Context, runner AgentRunner, sessionID string) bool {

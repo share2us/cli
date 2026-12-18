@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"os"
 	"runtime"
 	"strings"
@@ -120,6 +121,16 @@ func TestRestoreSkipsExitedAndReusedProcesses(t *testing.T) {
 	for _, s := range []string{"s1", "s2", "s3", "s4"} {
 		if active, _ := h.guarded(s); active {
 			t.Fatalf("%s is guarded by a request nothing can report", s)
+		}
+	}
+	// The server will hand "dead" and "reused" back: that must report how they ended, not run them again.
+	for _, id := range []string{"dead", "reused"} {
+		result, ok := h.adopt(id, map[string]string{"dead": "s1", "reused": "s2"}[id])
+		if !ok {
+			t.Fatalf("%s: the hand-over was not recognised, the task would run again", id)
+		}
+		if v := recv(t, result); !strings.Contains(v, "session ended") {
+			t.Fatalf("%s: %q", id, v)
 		}
 	}
 	// A platform without start markers trusts liveness alone.
@@ -401,7 +412,13 @@ func TestRestoredReportedRequestFinishesWhenIdle(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	req := clicore.AgentRequest{ID: "r1", Tool: "claude", TargetSessionID: "s1", Kind: "channel", CreatedAt: time.Now().UTC().Format(time.RFC3339)}
-	r.handleInject(ctx, c, &fakeRunner{}, keyedDeps(), req)
+	runner := &idleRunner{idle: false}
+	r.handleInject(ctx, c, runner, keyedDeps(), req)
+	time.Sleep(30 * time.Millisecond)
+	if active, _ := r.hub().guarded("s1"); !active {
+		t.Fatal("finished while the session was not at rest (its turn may still run)")
+	}
+	runner.setIdle(true)
 	deadline := time.After(5 * time.Second)
 	for {
 		c.mu.Lock()
@@ -490,5 +507,71 @@ func TestChannelHoldsFileRoundTrip(t *testing.T) {
 	}
 	if loadChannelHolds() != nil {
 		t.Fatal("a corrupt file restored holds")
+	}
+}
+
+type idleRunner struct {
+	mu   sync.Mutex
+	idle bool
+}
+
+func (r *idleRunner) setIdle(v bool) { r.mu.Lock(); r.idle = v; r.mu.Unlock() }
+func (r *idleRunner) Tool() string   { return "claude" }
+func (r *idleRunner) Discover(context.Context) ([]DiscoveredSession, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return []DiscoveredSession{{SessionID: "s1", Tool: "claude", Status: "available", Idle: r.idle, Live: true}}, nil
+}
+func (r *idleRunner) Run(context.Context, string, string, string) (string, error) { return "", nil }
+
+// A turn blocked on a prompt reads "available" but is not at rest: it must not end a restored guard.
+func TestOnlyAWindowAtRestCountsAsIdle(t *testing.T) {
+	got, err := parseClaudeAgents([]byte(`[
+		{"pid": 10, "sessionId": "a", "kind": "interactive", "status": "idle"},
+		{"pid": 11, "sessionId": "b", "kind": "background", "state": "waiting"},
+		{"pid": 12, "sessionId": "c", "kind": "interactive", "status": "idle"},
+		{"pid": 13, "sessionId": "c", "kind": "background", "state": "blocked"},
+		{"pid": 14, "sessionId": "d", "kind": "interactive", "status": "busy"}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idle := map[string]bool{}
+	for _, s := range got {
+		idle[s.SessionID] = s.Idle
+	}
+	if !idle["a"] || idle["b"] || idle["c"] || idle["d"] {
+		t.Fatalf("idle = %v, want only a", idle)
+	}
+}
+
+// The final texts kept for hand-overs survive the bridgeless bound: a requeue may still come once the network is back.
+func TestTombstoneSurvivesUntilTheServerHadItsChance(t *testing.T) {
+	h := newChannelHub()
+	h.restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now()}}, func(int) bool { return false }, noStart)
+	h.dropUnadopted(time.Now().Add(bridgelessGrace + time.Minute))
+	h.noteRequeued()
+	now := time.Now()
+	h.notePolled(now)
+	h.dropUnadopted(now.Add(adoptGrace / 2))
+	if _, ok := h.adopt("r1", "s1"); !ok {
+		t.Fatal("the kept text was wiped before the server could hand the task back")
+	}
+	h.restore([]savedHold{{Request: "r2", Session: "s2", PID: 112, Since: time.Now()}}, func(int) bool { return false }, noStart)
+	h.dropUnadopted(now.Add(adoptGrace + time.Second))
+	if _, ok := h.adopt("r2", "s2"); ok {
+		t.Fatal("kept texts are never dropped")
+	}
+}
+
+// A server that will never hand tasks back (bridge refused) still lets restored holds expire.
+func TestRefusedBridgeStillExpiresRestoredHolds(t *testing.T) {
+	r := rt()
+	r.hub().restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now()}}, allAlive, noStart)
+	if !r.requeueWaitingOnce(context.Background(), &requeueErrClient{err: errors.New("agent_bridge_not_allowed")}, keyedDeps()) {
+		t.Fatal("a refused bridge was retried")
+	}
+	if n := r.hub().dropUnadopted(time.Now().Add(adoptGrace + time.Second)); n != 1 {
+		t.Fatalf("orphaned %d, want 1", n)
 	}
 }

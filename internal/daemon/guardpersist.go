@@ -160,13 +160,26 @@ func (h *channelHub) restore(holds []savedHold, alive func(int) bool, start func
 	defer h.mu.Unlock()
 	n := 0
 	for _, s := range holds {
-		if s.Request == "" || s.Session == "" || s.PID <= 1 || !alive(s.PID) {
+		if s.Request == "" || s.Session == "" {
 			continue
 		}
-		if s.PIDStart != 0 {
+		gone := s.PID <= 1 || !alive(s.PID)
+		if !gone && s.PIDStart != 0 {
 			if st, ok := start(s.PID); ok && st != s.PIDStart {
-				continue // the pid now belongs to another process
+				gone = true // the pid now belongs to another process
 			}
+		}
+		if gone {
+			// Its session ended while the daemon was down. The server still has the task waiting and will hand it
+			// back: answer that with how it ended, never by running it again.
+			text := "The Claude session ended before the agent reported a result for the request."
+			if s.HasReported {
+				text = annotateDenied(s.Reported, s.Denied, s.Awaiting)
+			}
+			r := make(chan string, 1)
+			r <- text
+			h.tombstone[s.Request] = restoredEnd{session: s.Session, result: r}
+			continue
 		}
 		if _, exists := h.owner[s.Request]; exists {
 			continue
@@ -200,7 +213,7 @@ func (h *channelHub) restore(holds []savedHold, alive func(int) bool, start func
 		h.restored[s.Request] = true
 		n++
 	}
-	if n > 0 {
+	if n > 0 || len(h.tombstone) > 0 {
 		h.restoredAt = time.Now()
 	}
 	return n
@@ -232,6 +245,17 @@ func (h *channelHub) noteRequeued() {
 	h.requeued = true
 }
 
+// noteNoHandBack: the server answered that it will never hand tasks back (refused bridge, an older server). Restored
+// holds start their grace now; there is no long-poll to wait for.
+func (h *channelHub) noteNoHandBack(now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.requeued = true
+	if h.adoptBy.IsZero() {
+		h.adoptBy = now.Add(adoptGrace)
+	}
+}
+
 // notePolled is a successful long-poll: after a requeue, the requeued tasks arrive from now on.
 func (h *channelHub) notePolled(now time.Time) {
 	h.mu.Lock()
@@ -255,7 +279,11 @@ func (h *channelHub) dropUnadopted(now time.Time) int {
 	if !expired {
 		return 0
 	}
-	h.tombstone = map[string]restoredEnd{}
+	// The final texts kept for hand-overs are only dropped once the server really had its chance to hand them back
+	// (a requeue and a long-poll, plus the grace), never on the bridgeless bound: a requeue may still come.
+	if !h.adoptBy.IsZero() && !now.Before(h.adoptBy) {
+		h.tombstone = map[string]restoredEnd{}
+	}
 	n := 0
 	for id := range h.restored {
 		if !h.orphaned[id] {
