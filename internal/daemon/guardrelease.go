@@ -53,43 +53,51 @@ func (h *channelHub) dropOtherProcess(session string, claudePID int) {
 	if session == "" || claudePID <= 1 {
 		return
 	}
-	h.mu.Lock()
-	var liveOthers bool
-	for id := range h.active[session] {
-		if pid := h.activePID[id]; pid > 1 && pid != claudePID && !h.processGoneLocked(id, processAlive) {
-			liveOthers = true
-		}
-	}
-	lookup := h.procSessions
-	h.mu.Unlock()
-	// A process that is still alive may have switched to another session in place (/resume in the same window): it
-	// can no longer report a request of this one. Ask Claude which session each process holds, only when needed.
-	var bySession map[int]DiscoveredSession
-	if liveOthers {
-		if lookup == nil {
-			lookup = func() (map[int]DiscoveredSession, error) { return discoverClaudeProcesses(context.Background()) }
-		}
-		if m, err := lookup(); err == nil {
-			bySession = m
-		}
-	}
+	// This runs on every guarded tool call, so it only checks liveness (cheap). A process that is alive but switched
+	// to another session in place is found by the guard sweep (dropMoved), off the hook's path.
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for id := range h.active[session] {
-		pid := h.activePID[id]
-		if pid <= 1 || pid == claudePID {
-			continue
-		}
-		gone := h.processGoneLocked(id, processAlive)
-		if !gone && bySession != nil {
-			if s, listed := bySession[pid]; listed && s.SessionID != "" && s.SessionID != session {
-				gone = true // moved to another session
-			}
-		}
-		if gone {
+		if pid := h.activePID[id]; pid > 1 && pid != claudePID && h.processGoneLocked(id, processAlive) {
 			h.endLocked(id, "This session was resumed or restarted before the agent reported a result for the request.")
 		}
 	}
+}
+
+// dropMoved ends channel requests whose Claude process is alive but now holds another session (/resume inside the
+// same window): it can no longer report them. Run from the guard sweep; it asks Claude only when something is held.
+// Returns how many ended.
+func (h *channelHub) dropMoved() int {
+	h.mu.Lock()
+	held := len(h.active) > 0
+	lookup := h.procSessions
+	h.mu.Unlock()
+	if !held {
+		return 0
+	}
+	if lookup == nil {
+		lookup = func() (map[int]DiscoveredSession, error) { return discoverClaudeProcesses(context.Background()) }
+	}
+	bySession, err := lookup()
+	if err != nil {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for session, ids := range h.active {
+		for id := range ids {
+			pid := h.activePID[id]
+			if !h.channel[id] || pid <= 1 {
+				continue
+			}
+			if s, listed := bySession[pid]; listed && s.SessionID != "" && s.SessionID != session {
+				h.endLocked(id, "This session was resumed or restarted before the agent reported a result for the request.")
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // Guards lists every request currently holding a session's guard, oldest first.

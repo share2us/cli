@@ -78,7 +78,10 @@ func parseClaudeAgents(out []byte) ([]DiscoveredSession, error) {
 		if strings.TrimSpace(e.SessionID) == "" {
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(e.Status), "idle") {
+		// A window reports status; a background entry reports only state.
+		rest := strings.EqualFold(strings.TrimSpace(e.Status), "idle") ||
+			(strings.TrimSpace(e.Status) == "" && strings.EqualFold(strings.TrimSpace(e.State), "idle"))
+		if !rest {
 			busy[e.SessionID] = true
 		}
 		s := DiscoveredSession{

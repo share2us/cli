@@ -69,8 +69,11 @@ type channelHub struct {
 	restoredAt   time.Time                                 // when holds were restored (bounds them when the bridge never runs)
 	orphaned     map[string]bool                           // restored request the server did not hand back: guarded until its turn ends or the session idles
 	tombstone    map[string]restoredEnd                    // restored request that ended before it was handed back: its final text, for adopt
+	requeuedAt   time.Time                                 // when the server took the requeue
+	stopping     bool                                      // the daemon is stopping: saved holds are no longer removed
+	lastSaved    map[string]savedHold                      // what was last written (kept while stopping)
 	procSessions func() (map[int]DiscoveredSession, error) // pid -> session of running Claude processes (nil: claude agents)
-	persist      func([]savedHold)                         // writes the held channel requests (nil: memory only, as in tests)
+	persist      func(holdsFile)                           // writes the held channel requests (nil: memory only, as in tests)
 }
 
 func newChannelHub() *channelHub {
@@ -457,15 +460,17 @@ func (h *channelHub) forget(requestID string) {
 	delete(h.pidStart, requestID)
 	if h.restored[requestID] {
 		// Ended before the server handed it back: keep its final text, so the hand-over reports that instead of
-		// delivering the task again.
-		r := h.result[requestID]
-		if r != nil {
+		// delivering the task again. Nobody reads a restored request's result before it is adopted, so whatever
+		// was sent to it (the real result) is taken back out here.
+		text := "The request ended while Share2Us on the target device restarted."
+		if r := h.result[requestID]; r != nil {
 			select {
-			case r <- "The request ended while Share2Us on the target device restarted.":
-			default: // it already holds the real result
+			case v := <-r:
+				text = v
+			default:
 			}
 		}
-		h.tombstone[requestID] = restoredEnd{session: h.owner[requestID], result: r}
+		h.tombstone[requestID] = restoredEnd{Request: requestID, Session: h.owner[requestID], Text: text}
 	}
 	delete(h.restored, requestID)
 	delete(h.orphaned, requestID)

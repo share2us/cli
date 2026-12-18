@@ -441,9 +441,10 @@ func (rt *Runtime) agentReceiveLoop(ctx context.Context, client AgentClient, run
 	// restored from disk and attached to again, see guardpersist.go). An older
 	// server does not know the call; that is fine. A failure is retried, so a
 	// daemon that started while offline still gets its restored requests back.
-	if !rt.requeueWaitingOnce(ctx, client, deps) {
-		go rt.requeueWaiting(ctx, client, deps)
-	}
+	// It finishes before the first long-poll: the server re-queues every task of
+	// this device that is waiting, so a requeue after tasks were taken would hand
+	// them over twice.
+	rt.requeueWaiting(ctx, client, deps)
 	// Restored holds whose task the server did not hand back end once their session is idle (guardpersist.go).
 	rt.setIdleCheck(func(session string) bool {
 		for _, r := range runners {
@@ -1053,8 +1054,18 @@ func (rt *Runtime) finishReportedWhenIdle(ctx context.Context, runner AgentRunne
 // requeueWaiting asks the server, once it answers, for the tasks this device was holding when it last stopped, then
 // gives restored holds adoptGrace to be handed over again.
 func (rt *Runtime) requeueWaiting(ctx context.Context, client AgentClient, deps Deps) {
+	if rt.requeueWaitingOnce(ctx, client, deps) {
+		return
+	}
 	wait := 5 * time.Second
+	giveUp := time.Now().Add(requeueMaxWait)
 	for {
+		if time.Now().After(giveUp) {
+			// Receiving must not wait forever: carry on without the hand-over (restored holds then expire).
+			deps.logf("agent-bridge: gave up asking for waiting hops back after %s", requeueMaxWait)
+			rt.hub().noteNoHandBack(time.Now())
+			return
+		}
 		deps.logf("agent-bridge: asking for waiting hops back again in %s", wait)
 		select {
 		case <-ctx.Done():
@@ -1069,6 +1080,9 @@ func (rt *Runtime) requeueWaiting(ctx context.Context, client AgentClient, deps 
 		}
 	}
 }
+
+// requeueMaxWait bounds how long receiving waits for the requeue to succeed.
+var requeueMaxWait = 10 * time.Minute
 
 // requeueWaitingOnce makes one attempt; false means it failed in a way worth retrying (the server was not reached).
 func (rt *Runtime) requeueWaitingOnce(ctx context.Context, client AgentClient, deps Deps) bool {

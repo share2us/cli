@@ -38,10 +38,18 @@ type savedHold struct {
 	Awaiting []string `json:"awaiting,omitempty"`
 }
 
-// restoredEnd is a restored request that ended before the server handed it back.
+// restoredEnd is a restored request that ended before the server handed it back: the text its hand-over reports.
+// It is saved too, so a second restart before the hand-over still does not run the task again.
 type restoredEnd struct {
-	session string
-	result  chan string
+	Request string `json:"request"`
+	Session string `json:"session"`
+	Text    string `json:"text"`
+}
+
+// holdsFile is channel-holds.json: the held requests, and the ended ones still waiting to be handed back.
+type holdsFile struct {
+	Holds []savedHold   `json:"holds,omitempty"`
+	Ended []restoredEnd `json:"ended,omitempty"`
 }
 
 // bridgelessGrace bounds restored holds when the agent bridge never asks the server for its tasks back (it is off,
@@ -61,13 +69,13 @@ func channelHoldsPath() (string, error) {
 	return filepath.Join(base, "share2us", "agents", "channel-holds.json"), nil
 }
 
-// saveChannelHolds writes holds atomically (0600: a reported result is the agent's text for its sender).
-func saveChannelHolds(holds []savedHold) error {
+// saveChannelHolds writes the file atomically (0600: a reported result is the agent's text for its sender).
+func saveChannelHolds(f holdsFile) error {
 	path, err := channelHoldsPath()
 	if err != nil {
 		return err
 	}
-	if len(holds) == 0 {
+	if len(f.Holds) == 0 && len(f.Ended) == 0 {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -76,7 +84,7 @@ func saveChannelHolds(holds []savedHold) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	data, err := json.Marshal(holds)
+	data, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
@@ -99,28 +107,36 @@ func saveChannelHolds(holds []savedHold) error {
 	return renameReplace(tmp.Name(), path)
 }
 
-func loadChannelHolds() []savedHold {
+func loadChannelHolds() holdsFile {
 	path, err := channelHoldsPath()
 	if err != nil {
-		return nil
+		return holdsFile{}
 	}
 	data, err := readFileRetry(path)
 	if err != nil {
-		return nil
+		return holdsFile{}
 	}
-	var holds []savedHold
-	if json.Unmarshal(data, &holds) != nil {
-		return nil
+	var f holdsFile
+	if json.Unmarshal(data, &f) != nil {
+		return holdsFile{}
 	}
-	return holds
+	return f
 }
 
 // enablePersist makes the hub write its held channel requests through save from now on.
-func (h *channelHub) enablePersist(save func([]savedHold)) {
+func (h *channelHub) enablePersist(save func(holdsFile)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.persist = save
 	h.saveLocked()
+}
+
+// stopPersistingRemovals is for a stopping daemon: from now on a hold that ends stays on disk (its result may have
+// nobody left to send it) while new reports are still saved, so the next daemon restores and finishes it.
+func (h *channelHub) stopPersistingRemovals() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.stopping = true
 }
 
 // saveLocked hands the current held channel requests to persist. h.mu is held.
@@ -132,7 +148,7 @@ func (h *channelHub) saveLocked() {
 	for consent, req := range h.releaseAsk {
 		asks[req] = consent
 	}
-	var out []savedHold
+	cur := map[string]savedHold{}
 	for session, ids := range h.active {
 		for id, strict := range ids {
 			if !h.channel[id] {
@@ -145,12 +161,41 @@ func (h *channelHub) saveLocked() {
 				}
 			}
 			rep, has := h.reported[id]
-			out = append(out, savedHold{Request: id, Session: session, PID: pid, PIDStart: h.pidStart[id], Since: h.since[id],
+			cur[id] = savedHold{Request: id, Session: session, PID: pid, PIDStart: h.pidStart[id], Since: h.since[id],
 				Strict: strict, Turns: h.turns[id], Reported: rep, HasReported: has, Ask: asks[id],
-				Denied: h.denied[id], Awaiting: h.awaiting[id]})
+				Denied: h.denied[id], Awaiting: h.awaiting[id]}
 		}
 	}
-	h.persist(out)
+	if h.stopping {
+		for id, old := range h.lastSaved {
+			if _, ok := cur[id]; !ok {
+				cur[id] = old // ended while stopping: keep it for the next daemon
+			}
+		}
+	}
+	h.lastSaved = cur
+	var f holdsFile
+	for _, s := range cur {
+		f.Holds = append(f.Holds, s)
+	}
+	for _, e := range h.tombstone {
+		f.Ended = append(f.Ended, e)
+	}
+	h.persist(f)
+}
+
+// restoreEnded puts back the ended requests still waiting to be handed back (saved by an earlier daemon).
+func (h *channelHub) restoreEnded(ended []restoredEnd) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, e := range ended {
+		if e.Request != "" && e.Session != "" {
+			h.tombstone[e.Request] = e
+		}
+	}
+	if len(h.tombstone) > 0 && h.restoredAt.IsZero() {
+		h.restoredAt = time.Now()
+	}
 }
 
 // restore puts back the held requests whose Claude process is still the one that took them. Each waits to be
@@ -176,9 +221,7 @@ func (h *channelHub) restore(holds []savedHold, alive func(int) bool, start func
 			if s.HasReported {
 				text = annotateDenied(s.Reported, s.Denied, s.Awaiting)
 			}
-			r := make(chan string, 1)
-			r <- text
-			h.tombstone[s.Request] = restoredEnd{session: s.Session, result: r}
+			h.tombstone[s.Request] = restoredEnd{Request: s.Request, Session: s.Session, Text: text}
 			continue
 		}
 		if _, exists := h.owner[s.Request]; exists {
@@ -224,9 +267,12 @@ func (h *channelHub) restore(holds []savedHold, alive func(int) bool, start func
 func (h *channelHub) adopt(requestID, session string) (<-chan string, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if t, ok := h.tombstone[requestID]; ok && t.session == session {
+	if t, ok := h.tombstone[requestID]; ok && t.Session == session {
 		delete(h.tombstone, requestID)
-		return t.result, true // ended already: the waiter reports its final text at once
+		h.saveLocked()
+		r := make(chan string, 1)
+		r <- t.Text
+		return r, true // ended already: the waiter reports its final text at once
 	}
 	if !h.restored[requestID] || h.owner[requestID] != session {
 		return nil, false
@@ -243,6 +289,7 @@ func (h *channelHub) noteRequeued() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.requeued = true
+	h.requeuedAt = time.Now()
 }
 
 // noteNoHandBack: the server answered that it will never hand tasks back (refused bridge, an older server). Restored
@@ -276,13 +323,17 @@ func (h *channelHub) dropUnadopted(now time.Time) int {
 	if !h.requeued && !h.restoredAt.IsZero() && !now.Before(h.restoredAt.Add(bridgelessGrace)) {
 		expired = true // the bridge never asked: nothing will hand these back
 	}
+	if h.requeued && h.adoptBy.IsZero() && !h.requeuedAt.IsZero() && !now.Before(h.requeuedAt.Add(bridgelessGrace)) {
+		expired = true // requeued, but no long-poll has succeeded since: do not hold the guard forever
+	}
 	if !expired {
 		return 0
 	}
 	// The final texts kept for hand-overs are only dropped once the server really had its chance to hand them back
 	// (a requeue and a long-poll, plus the grace), never on the bridgeless bound: a requeue may still come.
-	if !h.adoptBy.IsZero() && !now.Before(h.adoptBy) {
+	if !h.adoptBy.IsZero() && !now.Before(h.adoptBy) && len(h.tombstone) > 0 {
 		h.tombstone = map[string]restoredEnd{}
+		h.saveLocked()
 	}
 	n := 0
 	for id := range h.restored {
@@ -313,7 +364,11 @@ func (h *channelHub) releaseOrphans(idle func(session string) bool) int {
 		}
 		h.mu.Lock()
 		if h.orphaned[id] {
-			h.forget(id)
+			if out, ok := h.reported[id]; ok {
+				h.finishLocked(id, out) // the agent's own report (with its refusals), not a restart notice
+			} else {
+				h.forget(id)
+			}
 			n++
 		}
 		h.mu.Unlock()

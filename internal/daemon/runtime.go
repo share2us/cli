@@ -246,18 +246,18 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 
 	// Held channel requests from before a restart are back before the first tool call is checked (guardpersist.go).
 	// Only memory changes here; nothing is written until this process holds the lock below.
-	restoredHolds := rt.hub().restore(loadChannelHolds(), processAlive, processStartTime)
+	saved := loadChannelHolds()
+	rt.hub().restoreEnded(saved.Ended)
+	restoredHolds := rt.hub().restore(saved.Holds, processAlive, processStartTime)
 
 	// Single-instance lock + control endpoint. Binding it is the lock.
 	closer, err := daemonctl.Listen(rt.control())
 	if err != nil {
 		return err
 	}
-	var closeOnce sync.Once
-	closeControl := func() { closeOnce.Do(func() { _ = closer.Close() }) }
-	defer closeControl()
-	rt.hub().enablePersist(func(holds []savedHold) {
-		if err := saveChannelHolds(holds); err != nil {
+	defer closer.Close()
+	rt.hub().enablePersist(func(f holdsFile) {
+		if err := saveChannelHolds(f); err != nil {
 			deps.logf("agent-bridge: could not save the held requests (a restart would lift their guard): %v", err)
 		}
 	})
@@ -306,10 +306,10 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 
 	<-ctx.Done()
 	deps.logf("share2us daemon stopping")
-	// From here on nothing that ends a held request is written down, and the control endpoint closes, so a report or
-	// turn end that arrives while stopping cannot wipe a hold the next daemon must restore (it is retried there).
-	rt.hub().enablePersist(nil)
-	closeControl()
+	// From here on a held request that ends is not removed from disk (its result may have no one left to send it), while
+	// a report is still saved: the next daemon restores the hold, report included, and finishes it. The control
+	// endpoint stays up until the process exits, so the guard keeps answering.
+	rt.hub().stopPersistingRemovals()
 	wg.Wait()
 	// Open terminal sessions close themselves when ctx ends (ADR-059 step 4); give them a moment to
 	// tell the relay, so an owner's browser does not sit on a dead terminal.
@@ -470,6 +470,9 @@ func (rt *Runtime) scheduler(ctx context.Context, opts Options, deps Deps) {
 			// A channel request whose Claude process died can never be reported; end it instead of guarding for 24h.
 			if n := rt.hub().dropDead(processAlive); n > 0 {
 				deps.logf("agent-bridge: ended %d request(s) whose Claude session no longer exists", n)
+			}
+			if n := rt.hub().dropMoved(); n > 0 {
+				deps.logf("agent-bridge: ended %d request(s) whose Claude process moved to another session", n)
 			}
 			if n := rt.hub().dropUnadopted(time.Now()); n > 0 {
 				deps.logf("agent-bridge: %d restored request(s) are no longer waiting on the server; their guard ends with the running turn", n)

@@ -18,14 +18,22 @@ import (
 
 // holdsRecorder captures what the hub persists.
 type holdsRecorder struct {
-	mu   sync.Mutex
-	last []savedHold
+	mu    sync.Mutex
+	last  []savedHold
+	ended []restoredEnd
 }
 
-func (r *holdsRecorder) save(h []savedHold) {
+func (r *holdsRecorder) save(f holdsFile) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.last = append([]savedHold(nil), h...)
+	r.last = append([]savedHold(nil), f.Holds...)
+	r.ended = append([]restoredEnd(nil), f.Ended...)
+}
+
+func (r *holdsRecorder) getEnded() []restoredEnd {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]restoredEnd(nil), r.ended...)
 }
 
 func (r *holdsRecorder) get() []savedHold {
@@ -159,7 +167,7 @@ func TestUnadoptedRestoredHoldBecomesAnOrphanThenEnds(t *testing.T) {
 	}
 	h.notePolled(now.Add(-time.Hour)) // a poll before the requeue says nothing about the hand-over
 	h.noteRequeued()
-	if n := h.dropUnadopted(now.Add(time.Hour)); n != 0 {
+	if n := h.dropUnadopted(now.Add(bridgelessGrace / 2)); n != 0 {
 		t.Fatalf("orphaned %d before any long-poll succeeded (the server may still hand them back)", n)
 	}
 	h.notePolled(now)
@@ -267,11 +275,11 @@ func TestStoppingDaemonDoesNotWipeHolds(t *testing.T) {
 	h.enablePersist(rec.save)
 	h.deliver("s1", ChannelDelivery{RequestID: "r1"})
 	h.poll("s1", 111)
-	h.enablePersist(nil)
+	h.stopPersistingRemovals()
 	h.reportFromCaller("r1", "x", 111)
 	h.turnEndedForCaller("s1", "", true, 111, "")
-	if got := rec.get(); len(got) != 1 || got[0].Request != "r1" {
-		t.Fatalf("saved = %+v", got)
+	if got := rec.get(); len(got) != 1 || got[0].Request != "r1" || !got[0].HasReported || got[0].Reported != "x" {
+		t.Fatalf("saved = %+v (the hold, with its report, must outlive the stopping daemon)", got)
 	}
 }
 
@@ -290,11 +298,16 @@ func TestRequestOfAProcessThatMovedSessionIsDropped(t *testing.T) {
 	_, result, _ := h.deliver("s1", ChannelDelivery{RequestID: "r1"})
 	h.poll("s1", 111)
 	h.dropOtherProcess("s1", 222)
+	h.dropMoved()
 	if active, _ := h.guarded("s1"); !active {
 		t.Fatal("dropped while its process still holds the session")
 	}
 	moved = true
-	h.dropOtherProcess("s1", 222)
+	h.dropOtherProcess("s1", 222) // the hook's cheap check: liveness only
+	if active, _ := h.guarded("s1"); !active {
+		t.Fatal("the per-tool-call check ran discovery")
+	}
+	h.dropMoved()
 	if active, _ := h.guarded("s1"); active {
 		t.Fatal("kept after its process moved to another session")
 	}
@@ -362,7 +375,7 @@ func TestReleaseAfterReportKeepsTheResult(t *testing.T) {
 func TestDropDeadNoticesAReusedPID(t *testing.T) {
 	restore := setProcHooks(allAlive, startOf(42))
 	h := newChannelHub()
-	h.enablePersist(func([]savedHold) {}) // records the start marker at pickup
+	h.enablePersist(func(holdsFile) {}) // records the start marker at pickup
 	_, result, _ := h.deliver("s1", ChannelDelivery{RequestID: "r1"})
 	h.poll("s1", 111)
 	restore()
@@ -479,11 +492,11 @@ func TestAdoptedTaskIsNotDeliveredAgain(t *testing.T) {
 
 func TestChannelHoldsFileRoundTrip(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	if loadChannelHolds() != nil {
+	if f := loadChannelHolds(); len(f.Holds)+len(f.Ended) != 0 {
 		t.Fatal("holds from nowhere")
 	}
 	in := []savedHold{{Request: "r1", Session: "s1", PID: 111, PIDStart: 9, Since: time.Now().UTC().Truncate(time.Second), Reported: "x", HasReported: true, Ask: "c1"}}
-	if err := saveChannelHolds(in); err != nil {
+	if err := saveChannelHolds(holdsFile{Holds: in, Ended: []restoredEnd{{Request: "r0", Session: "s0", Text: "t"}}}); err != nil {
 		t.Fatal(err)
 	}
 	path, _ := channelHoldsPath()
@@ -492,11 +505,15 @@ func TestChannelHoldsFileRoundTrip(t *testing.T) {
 			t.Fatalf("mode %v err %v", st.Mode().Perm(), err)
 		}
 	}
-	out := loadChannelHolds()
+	f := loadChannelHolds()
+	out := f.Holds
+	if len(f.Ended) != 1 || f.Ended[0].Text != "t" {
+		t.Fatalf("ended = %+v", f.Ended)
+	}
 	if len(out) != 1 || out[0].Request != "r1" || out[0].PIDStart != 9 || !out[0].Since.Equal(in[0].Since) || out[0].Ask != "c1" || !out[0].HasReported {
 		t.Fatalf("round trip = %+v", out)
 	}
-	if err := saveChannelHolds(nil); err != nil {
+	if err := saveChannelHolds(holdsFile{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -505,7 +522,7 @@ func TestChannelHoldsFileRoundTrip(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if loadChannelHolds() != nil {
+	if f := loadChannelHolds(); len(f.Holds)+len(f.Ended) != 0 {
 		t.Fatal("a corrupt file restored holds")
 	}
 }
@@ -574,4 +591,126 @@ func TestRefusedBridgeStillExpiresRestoredHolds(t *testing.T) {
 	if n := r.hub().dropUnadopted(time.Now().Add(adoptGrace + time.Second)); n != 1 {
 		t.Fatalf("orphaned %d, want 1", n)
 	}
+}
+
+// The texts kept for hand-overs survive a second restart: the task must still not run again.
+func TestEndedRequestSurvivesASecondRestart(t *testing.T) {
+	rec := &holdsRecorder{}
+	h := newChannelHub()
+	h.restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now(), Reported: "real", HasReported: true}}, allAlive, noStart)
+	h.enablePersist(rec.save)
+	h.turnEndedForCaller("s1", "", true, 111, "")
+	ended := rec.getEnded()
+	if len(ended) != 1 || ended[0].Request != "r1" || ended[0].Text != "real" {
+		t.Fatalf("ended = %+v", ended)
+	}
+	h2 := newChannelHub()
+	h2.restoreEnded(ended)
+	result, ok := h2.adopt("r1", "s1")
+	if !ok {
+		t.Fatal("after a second restart the task would run again")
+	}
+	if v := recv(t, result); v != "real" {
+		t.Fatalf("result %q", v)
+	}
+}
+
+// An orphan that had reported is ended with the agent's report, not a restart notice.
+func TestReportedOrphanKeepsItsReport(t *testing.T) {
+	h := newChannelHub()
+	h.restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now(), Reported: "real", HasReported: true, Denied: []string{"`rm x`"}}}, allAlive, noStart)
+	h.dropUnadopted(time.Now().Add(bridgelessGrace + time.Second))
+	if n := h.releaseOrphans(func(string) bool { return true }); n != 1 {
+		t.Fatalf("released %d", n)
+	}
+	result, ok := h.adopt("r1", "s1")
+	if !ok {
+		t.Fatal("not recognised")
+	}
+	if v := recv(t, result); !strings.Contains(v, "real") || !strings.Contains(v, "rm x") {
+		t.Fatalf("result %q", v)
+	}
+}
+
+// Requeued, but no long-poll has succeeded since: restored holds still expire.
+func TestRequeuedButNeverPolledStillExpires(t *testing.T) {
+	h := newChannelHub()
+	h.restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now()}}, allAlive, noStart)
+	h.noteRequeued()
+	if n := h.dropUnadopted(time.Now().Add(bridgelessGrace / 2)); n != 0 {
+		t.Fatalf("orphaned %d early", n)
+	}
+	if n := h.dropUnadopted(time.Now().Add(bridgelessGrace + time.Second)); n != 1 {
+		t.Fatalf("orphaned %d, want 1", n)
+	}
+}
+
+// A background entry reports only state: at rest when it says idle.
+func TestBackgroundEntryAtRestCountsAsIdle(t *testing.T) {
+	got, err := parseClaudeAgents([]byte(`[
+		{"pid": 10, "sessionId": "a", "kind": "interactive", "status": "idle"},
+		{"pid": 11, "sessionId": "a", "kind": "background", "state": "idle"}
+	]`))
+	if err != nil || len(got) != 1 || !got[0].Idle {
+		t.Fatalf("got %+v err %v", got, err)
+	}
+}
+
+type countingRequeue struct {
+	fakeAgentClient
+	mu    sync.Mutex
+	calls int
+	fail  int
+	polls int
+}
+
+func (c *countingRequeue) AgentRequeueWaiting(context.Context) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	if c.calls <= c.fail {
+		return 0, &clicore.APIError{Status: 503}
+	}
+	return 0, nil
+}
+
+func (c *countingRequeue) AgentLongPoll(ctx context.Context, _ int) ([]clicore.AgentRequest, error) {
+	c.mu.Lock()
+	c.polls++
+	calls := c.calls
+	c.mu.Unlock()
+	if calls <= c.fail {
+		panic("long-poll before the requeue succeeded: tasks taken now could be re-queued and run twice")
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// The requeue finishes before the first long-poll, even when it has to be retried.
+func TestRequeueFinishesBeforeReceiving(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	c := &countingRequeue{fail: 1}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { rt().agentReceiveLoop(ctx, c, []AgentRunner{&sessionFake{}}, keyedDeps()); close(done) }()
+	deadline := time.After(8 * time.Second)
+	for {
+		c.mu.Lock()
+		polls, calls := c.polls, c.calls
+		c.mu.Unlock()
+		if polls > 0 {
+			if calls != 2 {
+				t.Fatalf("requeue calls %d, want 2", calls)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("never received")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	cancel()
+	<-done
 }
