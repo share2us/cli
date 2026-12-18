@@ -1231,7 +1231,11 @@ func (rt *Runtime) startOrFail(ctx context.Context, client AgentClient, deps Dep
 func (rt *Runtime) runHeadless(ctx context.Context, client AgentClient, runner AgentRunner, deps Deps, req clicore.AgentRequest, shown, prompt, senderName, cwd string, waited time.Duration) {
 	rt.hopMu.Lock()
 	defer rt.hopMu.Unlock()
-	// Started only now, with the run lock held: while it queued behind another run it was still waiting.
+	// Started only now, with the run lock held: while it queued behind another run it was still waiting. If the
+	// daemon is stopping, it leaves still parked, and the next daemon takes its hand-back.
+	if ctx.Err() != nil {
+		return
+	}
 	ok, newly := rt.startOrFail(ctx, client, deps, req)
 	if !ok {
 		return

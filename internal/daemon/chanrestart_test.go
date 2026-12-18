@@ -623,12 +623,12 @@ func TestQueuedHeadlessRunStaysHeld(t *testing.T) {
 		runtime.runInject(ctx, &lockedClient{}, &safeSessions{f: &sessionFake{}}, deps, req, "", "go", "", t.TempDir(), 0)
 	}()
 	time.Sleep(50 * time.Millisecond)
-	err := deps.SenderPins.VerifyDelivered(req, self, time.Now())
+	// The daemon stops: the running hop ends and releases the lock, and the queued one must leave without starting.
 	cancel()
 	runtime.hopMu.Unlock()
 	<-done
-	if err != nil {
-		t.Fatalf("a hop still queued for the run lock was taken off the held list: %v", err)
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != nil {
+		t.Fatalf("a hop queued for the run lock was not left held: %v", err)
 	}
 }
 
