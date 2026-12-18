@@ -68,6 +68,10 @@ type senderStore struct {
 	Pinned  map[string]pinnedSender `json:"pinned"`
 	// Seen maps "sender|nonce" to when it was run.
 	Seen map[string]time.Time `json:"seen"`
+	// Held lists seen hops that were accepted but have not started yet: they wait on this machine (for a busy or
+	// open window, or for a channel to take them). A restart loses that wait and the server hands them back; one
+	// listed here is accepted once more instead of being refused as a replay. Started hops are never listed.
+	Held map[string]time.Time `json:"held,omitempty"`
 }
 
 // SenderPins is the on-disk store of pinned sender keys and seen nonces. It is
@@ -97,7 +101,7 @@ func NewSenderPins() (*SenderPins, error) {
 }
 
 func (s *SenderPins) load() (senderStore, error) {
-	st := senderStore{Version: 1, Pinned: map[string]pinnedSender{}, Seen: map[string]time.Time{}}
+	st := senderStore{Version: 1, Pinned: map[string]pinnedSender{}, Seen: map[string]time.Time{}, Held: map[string]time.Time{}}
 	raw, err := os.ReadFile(s.path)
 	if os.IsNotExist(err) {
 		return st, nil
@@ -116,6 +120,9 @@ func (s *SenderPins) load() (senderStore, error) {
 	if st.Seen == nil {
 		st.Seen = map[string]time.Time{}
 	}
+	if st.Held == nil {
+		st.Held = map[string]time.Time{}
+	}
 	return st, nil
 }
 
@@ -123,6 +130,11 @@ func (s *SenderPins) save(st senderStore, now time.Time) error {
 	for k, at := range st.Seen {
 		if now.Sub(at) > seenNonceTTL {
 			delete(st.Seen, k)
+		}
+	}
+	for k := range st.Held {
+		if _, ok := st.Seen[k]; !ok {
+			delete(st.Held, k) // its nonce aged out: nothing to hand back any more
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
@@ -200,12 +212,54 @@ func (s *SenderPins) VerifyDelivered(req clicore.AgentRequest, selfDeviceID stri
 	}
 	seenKey := req.SenderDeviceID + "|" + req.Nonce
 	if _, dup := st.Seen[seenKey]; dup {
-		return ErrHopReplayed
+		if _, held := st.Held[seenKey]; !held {
+			return ErrHopReplayed
+		}
+		// It waited here without starting when the daemon stopped, and the server handed it back: accept it this
+		// once. It is no longer held until the new daemon parks it again (MarkHeld), so a second copy is refused.
+		delete(st.Held, seenKey)
 	}
 
 	st.Seen[seenKey] = now
 	if !pinned {
 		st.Pinned[req.SenderDeviceID] = pinnedSender{SigningPublicKey: key, PinnedAt: now}
+	}
+	return s.save(st, now)
+}
+
+// MarkHeld records that an accepted hop waits on this machine without having started, so the server may hand it back
+// after a restart (VerifyDelivered then accepts it once more). Unsigned hops have no nonce and need nothing.
+func (s *SenderPins) MarkHeld(req clicore.AgentRequest, now time.Time) error {
+	return s.setHeld(req, now, true)
+}
+
+// MarkStarted records that a hop is about to start (be typed, delivered or run): from now on a copy is a replay. It
+// must succeed before the hop starts; a hop still listed as held could otherwise run twice after a restart.
+func (s *SenderPins) MarkStarted(req clicore.AgentRequest, now time.Time) error {
+	return s.setHeld(req, now, false)
+}
+
+func (s *SenderPins) setHeld(req clicore.AgentRequest, now time.Time, held bool) error {
+	if req.Nonce == "" {
+		return nil
+	}
+	key := req.SenderDeviceID + "|" + req.Nonce
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.load()
+	if err != nil {
+		return err
+	}
+	if _, seen := st.Seen[key]; !seen {
+		return nil // never accepted here (or aged out): nothing to mark
+	}
+	if _, was := st.Held[key]; was == held {
+		return nil
+	}
+	if held {
+		st.Held[key] = now
+	} else {
+		delete(st.Held, key)
 	}
 	return s.save(st, now)
 }

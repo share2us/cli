@@ -144,6 +144,14 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
 		return false // the hold path sees the cancel and drops it
 	}
+	if err := rt.hopStarting(deps, req); err != nil {
+		// Still listed as waiting: typing it now could run it twice after a restart.
+		rt.hub().withdraw(req.TargetSessionID, req.ID)
+		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		rt.parkHop(deps, req)
+		deps.logf("agent-bridge: not typing %s: could not record that it started: %v", req.ID, err)
+		return false
+	}
 	if stash != "" {
 		// Only now, with every other check passed, is the owner's draft taken out of the input.
 		if !clearClaudeInput(ctx, z, pane) {
@@ -151,6 +159,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 			rt.hub().withdraw(req.TargetSessionID, req.ID)
 			_ = EndTypedGuard(req.TargetSessionID, req.ID)
 			rt.noteTypedBlock(req.ID, "its input holds unsent text that could not be set aside")
+			rt.parkHop(deps, req) // nothing was typed: it waits again
 			return false
 		}
 	}
@@ -160,6 +169,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		}
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		rt.parkHop(deps, req) // the paste failed and is retried from the wait, as before
 		return false
 	}
 	rt.notify("Share2Us", fmt.Sprintf("A prompt reached your open %s input (%d/%d typed deliveries this hour)", req.Tool, count, typedDeliveryCap))

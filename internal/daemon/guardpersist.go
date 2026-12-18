@@ -46,10 +46,23 @@ type restoredEnd struct {
 	Text    string `json:"text"`
 }
 
-// holdsFile is channel-holds.json: the held requests, and the ended ones still waiting to be handed back.
+// savedReady is a window's channel readiness: its guard hook registered (SessionStart), and whether its process takes
+// channel deliveries. Without it a restart left an open window unable to get live delivery until its next prompt.
+// It is restored only for the same process (pid and start marker), which is what the registration proved.
+type savedReady struct {
+	Session   string `json:"session"`
+	PID       int    `json:"pid"`
+	PIDStart  uint64 `json:"pid_start"`
+	Proven    bool   `json:"proven,omitempty"`
+	NoChannel bool   `json:"no_channel,omitempty"`
+}
+
+// holdsFile is channel-holds.json: the held requests, the ended ones still waiting to be handed back, and the
+// windows whose guard hook registered.
 type holdsFile struct {
 	Holds []savedHold   `json:"holds,omitempty"`
 	Ended []restoredEnd `json:"ended,omitempty"`
+	Ready []savedReady  `json:"ready,omitempty"`
 }
 
 // bridgelessGrace bounds restored holds when the agent bridge never asks the server for its tasks back (it is off,
@@ -75,7 +88,7 @@ func saveChannelHolds(f holdsFile) error {
 	if err != nil {
 		return err
 	}
-	if len(f.Holds) == 0 && len(f.Ended) == 0 {
+	if len(f.Holds) == 0 && len(f.Ended) == 0 && len(f.Ready) == 0 {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -181,6 +194,21 @@ func (h *channelHub) saveLocked() {
 	for _, e := range h.tombstone {
 		f.Ended = append(f.Ended, e)
 	}
+	for session, ok := range h.guard {
+		pid := h.guardPID[session]
+		if !ok || pid <= 1 || !processAlive(pid) {
+			continue
+		}
+		if _, known := h.guardStart[session]; !known {
+			st, ok := processStartTime(pid)
+			if !ok {
+				continue // without a start marker a reused pid could inherit it: not saved
+			}
+			h.guardStart[session] = st
+		}
+		f.Ready = append(f.Ready, savedReady{Session: session, PID: pid, PIDStart: h.guardStart[session],
+			Proven: h.proven[session], NoChannel: h.noChannel[session] == pid})
+	}
 	h.persist(f)
 }
 
@@ -196,6 +224,36 @@ func (h *channelHub) restoreEnded(ended []restoredEnd) {
 	if len(h.tombstone) > 0 && h.restoredAt.IsZero() {
 		h.restoredAt = time.Now()
 	}
+}
+
+// restoreReady puts back the guard registrations (and channel proof) of windows whose Claude process is still the
+// same one, so an open window keeps live delivery across a restart. It returns how many were restored.
+func (h *channelHub) restoreReady(ready []savedReady, alive func(int) bool, start func(int) (uint64, bool)) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, r := range ready {
+		if r.Session == "" || r.PID <= 1 || r.PIDStart == 0 || !alive(r.PID) {
+			continue
+		}
+		if st, ok := start(r.PID); !ok || st != r.PIDStart {
+			continue // the pid now belongs to another process, or cannot be told apart
+		}
+		if h.guard[r.Session] {
+			continue // registered again since the start
+		}
+		h.guard[r.Session] = true
+		h.guardPID[r.Session] = r.PID
+		h.guardStart[r.Session] = r.PIDStart
+		if r.Proven {
+			h.proven[r.Session] = true
+		}
+		if r.NoChannel {
+			h.noChannel[r.Session] = r.PID
+		}
+		n++
+	}
+	return n
 }
 
 // restore puts back the held requests whose Claude process is still the one that took them. Each waits to be

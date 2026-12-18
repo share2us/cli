@@ -49,7 +49,10 @@ type channelHub struct {
 	owner        map[string]string                       // request -> session
 	guard        map[string]bool                         // session -> SessionStart hook proved loaded
 	guardPID     map[string]int                          // session -> Claude process whose hook registered
-	proven       map[string]bool                         // session -> a channel-delivered request was answered via report
+	proven       map[string]bool                         // session -> its Claude process took a channel delivery (it started a turn, or reported)
+	noChannel    map[string]int                          // session -> Claude process whose trial channel delivery never started (channel.go: no retry)
+	guardStart   map[string]uint64                       // session -> start marker of guardPID (saved readiness survives only for that process)
+	activity     map[string]time.Time                    // session -> last hook or tool call from its guarded Claude process
 	channel      map[string]bool                         // request -> requires an explicit report, never Stop
 	reported     map[string]string                       // request -> result, held until the guarded turn ends
 	denied       map[string][]string                     // request -> tool uses the guard refused during it
@@ -83,6 +86,7 @@ func newChannelHub() *channelHub {
 		picked: map[string]chan struct{}{}, result: map[string]chan string{}, aborted: map[string]chan struct{}{},
 		active: map[string]map[string]bool{}, activePID: map[string]int{}, owner: map[string]string{},
 		guard: map[string]bool{}, guardPID: map[string]int{}, proven: map[string]bool{}, channel: map[string]bool{},
+		noChannel: map[string]int{}, guardStart: map[string]uint64{}, activity: map[string]time.Time{},
 		reported: map[string]string{}, denied: map[string][]string{}, awaiting: map[string][]string{}, since: map[string]time.Time{}, endReason: map[string]string{},
 		turns: map[string]int{}, told: map[string]bool{}, releaseAsk: map[string]string{}, asked: map[string]bool{}, askTried: map[string]time.Time{}, askErrs: map[string]int{},
 		pidStart: map[string]uint64{}, restored: map[string]bool{}, orphaned: map[string]bool{}, tombstone: map[string]restoredEnd{},
@@ -93,9 +97,15 @@ func (h *channelHub) markGuardReady(session string, claudePID int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if session != "" && claudePID > 1 {
+		if h.guardPID[session] != claudePID {
+			// Channel proof belongs to one Claude process: a new one (resumed, restarted) proves itself again.
+			delete(h.proven, session)
+			delete(h.noChannel, session)
+			delete(h.guardStart, session)
+		}
 		h.guard[session] = true
 		h.guardPID[session] = claudePID
-		delete(h.proven, session)
+		h.saveLocked()
 	}
 }
 
@@ -105,15 +115,70 @@ func (h *channelHub) guardRegistered(session string, claudePID int) bool {
 	return session != "" && claudePID > 1 && h.guard[session] && h.guardPID[session] == claudePID
 }
 
-// channelReady is separate from guardedAlive: polling and hooks do not prove
-// Claude can receive notifications. A typed request's report proves only the
-// report tool, not channel delivery; only a channel-delivered request can
-// establish readiness. Each channel request still needs its own report.
-func (h *channelHub) channelReady(session string) bool {
+// channelUsable says whether a hop may go to session's channel now. A window started with `s2u claude` (its
+// channel polls and its guard hook registered, from the same process) that has not yet shown the channel works gets
+// one trial: trial is true, and the delivery must start a turn within channelStartWait or the process is marked as
+// not taking channel deliveries (noChannel). Before 2026-12-18 an unproven window never got a channel delivery, and
+// only a channel delivery could prove it, so live channel delivery never started.
+func (h *channelHub) channelUsable(session string) (ok, trial bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	seen, ok := h.seen[session]
-	return ok && time.Since(seen) < channelAlive && h.guard[session] && h.guardPID[session] > 1 && h.seenPID[session] == h.guardPID[session] && h.proven[session]
+	seen, polled := h.seen[session]
+	pid := h.guardPID[session]
+	if !polled || time.Since(seen) >= channelAlive || !h.guard[session] || pid <= 1 || h.seenPID[session] != pid {
+		return false, false
+	}
+	if h.proven[session] {
+		return true, false
+	}
+	if h.noChannel[session] == pid {
+		return false, false
+	}
+	return true, true
+}
+
+// noteActivity records a hook or tool call from session's guarded Claude process: evidence that a turn is running.
+func (h *channelHub) noteActivity(session string, claudePID int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if session != "" && claudePID > 1 && h.guardPID[session] == claudePID {
+		h.activity[session] = time.Now()
+	}
+}
+
+// activeSince reports whether session's guarded process showed activity after t.
+func (h *channelHub) activeSince(session string, t time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.activity[session].After(t)
+}
+
+// markProven records that session's current process takes channel deliveries.
+func (h *channelHub) markProven(session string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.guardPID[session] > 1 && !h.proven[session] {
+		h.proven[session] = true
+		h.saveLocked()
+	}
+}
+
+// markNoChannel records that session's current process did not start a trial channel delivery: its hops wait for
+// the window (typed delivery, or a run once it is closed) instead, with no further channel attempts.
+func (h *channelHub) markNoChannel(session string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if pid := h.guardPID[session]; pid > 1 {
+		h.noChannel[session] = pid
+		h.saveLocked()
+	}
+}
+
+// channelReady says whether a hop may go to session's channel now: a proven window, or one that gets its trial
+// (channelUsable).
+func (h *channelHub) channelReady(session string) bool {
+	ok, _ := h.channelUsable(session)
+	return ok
 }
 
 // guardedAlive proves both halves started by `s2u claude` are present: the
@@ -528,6 +593,7 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 		if pid <= 1 {
 			return daemonctl.Response{Err: "caller does not own this request"}, true
 		}
+		h.noteActivity(h.requestSession(req.Args["request_id"]), pid)
 		return daemonctl.Response{OK: h.reportFromCaller(req.Args["request_id"], req.Args["result"], pid)}, true
 	case "channel-turn-ended":
 		session := req.Args["session"]
@@ -539,6 +605,7 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 			(h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, pid)) {
 			return daemonctl.Response{Err: "caller does not own this request"}, true
 		}
+		h.noteActivity(session, pid)
 		h.turnEndedForCaller(session, req.Args["request_id"], true, pid, req.Args["reply"])
 		return daemonctl.Response{OK: true}, true
 	case "channel-abandon-typed":
@@ -568,8 +635,10 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 		session := req.Args["session"]
 		// A guard entry owned by an earlier Claude process (the session was resumed or restarted) can never be
 		// completed by this one, so it must not keep guarding the owner's own input.
-		h.dropOtherProcess(session, callerPID(session))
+		pid := callerPID(session)
+		h.dropOtherProcess(session, pid)
 		h.dropDead(processAlive)
+		h.noteActivity(session, pid) // a tool call: evidence that a turn runs (a trial channel delivery started)
 		active, strict := h.guarded(session)
 		holder := h.holder(session)
 		b, _ := json.Marshal(map[string]any{"strict": strict, "request": holder.ID, "channel": holder.Channel, "since": holder.Since})
