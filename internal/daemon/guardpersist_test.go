@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hassan Khurram
+
+package daemon
+
+import (
+	"context"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	clicore "github.com/share2us/cli-core"
+)
+
+// holdsRecorder captures what the hub persists.
+type holdsRecorder struct {
+	mu   sync.Mutex
+	last []savedHold
+}
+
+func (r *holdsRecorder) save(h []savedHold) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.last = append([]savedHold(nil), h...)
+}
+
+func (r *holdsRecorder) get() []savedHold {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]savedHold(nil), r.last...)
+}
+
+func allAlive(int) bool          { return true }
+func noStart(int) (uint64, bool) { return 0, false }
+func startOf(v uint64) func(int) (uint64, bool) {
+	return func(int) (uint64, bool) { return v, true }
+}
+
+// A picked-up channel request is on disk until it ends, with its report once the agent sent one.
+func TestHeldChannelRequestIsSavedUntilItEnds(t *testing.T) {
+	t.Cleanup(setProcHooks(allAlive, startOf(42)))
+	rec := &holdsRecorder{}
+	h := newChannelHub()
+	h.enablePersist(rec.save)
+	_, result, _ := h.deliver("s1", ChannelDelivery{RequestID: "r1", Strict: true})
+	if got := rec.get(); len(got) != 0 {
+		t.Fatalf("a queued (not picked up) request was saved: %+v", got)
+	}
+	h.poll("s1", 111)
+	got := rec.get()
+	if len(got) != 1 || got[0].Request != "r1" || got[0].Session != "s1" || got[0].PID != 111 || got[0].PIDStart != 42 || !got[0].Strict || got[0].Since.IsZero() {
+		t.Fatalf("saved = %+v", got)
+	}
+	if !h.reportFromCaller("r1", "done it", 111) {
+		t.Fatal("report refused")
+	}
+	if got := rec.get(); len(got) != 1 || !got[0].HasReported || got[0].Reported != "done it" {
+		t.Fatalf("the report was not saved: %+v", got)
+	}
+	h.turnEndedForCaller("s1", "", true, 111, "")
+	if v := recv(t, result); v != "done it" {
+		t.Fatalf("result %q", v)
+	}
+	if got := rec.get(); len(got) != 0 {
+		t.Fatalf("an ended request is still saved: %+v", got)
+	}
+}
+
+// After a restart the guard is back for a request whose Claude process still runs, the task the server hands back
+// is attached to (not delivered again), and the agent's report reaches the sender.
+func TestRestoredHoldGuardsAndIsAdopted(t *testing.T) {
+	saved := []savedHold{{Request: "r1", Session: "s1", PID: 111, PIDStart: 42, Since: time.Now().Add(-time.Minute), Strict: true, Turns: 2}}
+	h := newChannelHub()
+	if n := h.restore(saved, allAlive, startOf(42)); n != 1 {
+		t.Fatalf("restored %d", n)
+	}
+	if active, strict := h.guarded("s1"); !active || !strict {
+		t.Fatalf("restored request does not guard: active=%v strict=%v", active, strict)
+	}
+	if _, _, ok := h.deliver("s1", ChannelDelivery{RequestID: "r2"}); ok {
+		t.Fatal("a second task was delivered into a session still working on one")
+	}
+	if _, ok := h.adopt("r1", "other-session"); ok {
+		t.Fatal("adopted for the wrong session")
+	}
+	result, ok := h.adopt("r1", "s1")
+	if !ok {
+		t.Fatal("not adopted")
+	}
+	if _, ok := h.adopt("r1", "s1"); ok {
+		t.Fatal("adopted twice")
+	}
+	if h.reportFromCaller("r1", "x", 222) {
+		t.Fatal("another process reported it")
+	}
+	if !h.reportFromCaller("r1", "finished", 111) {
+		t.Fatal("the running process could not report it")
+	}
+	h.turnEndedForCaller("s1", "", true, 111, "")
+	if v := recv(t, result); v != "finished" {
+		t.Fatalf("result %q", v)
+	}
+}
+
+func TestRestoreSkipsExitedAndReusedProcesses(t *testing.T) {
+	saved := []savedHold{
+		{Request: "dead", Session: "s1", PID: 111, Since: time.Now()},
+		{Request: "reused", Session: "s2", PID: 222, PIDStart: 7, Since: time.Now()},
+		{Request: "", Session: "s3", PID: 333},
+		{Request: "nopid", Session: "s4", PID: 1},
+	}
+	h := newChannelHub()
+	n := h.restore(saved, func(pid int) bool { return pid != 111 }, startOf(8))
+	if n != 0 {
+		t.Fatalf("restored %d, want 0", n)
+	}
+	for _, s := range []string{"s1", "s2", "s3", "s4"} {
+		if active, _ := h.guarded(s); active {
+			t.Fatalf("%s is guarded by a request nothing can report", s)
+		}
+	}
+	// A platform without start markers trusts liveness alone.
+	h = newChannelHub()
+	if n := h.restore(saved[1:2], allAlive, noStart); n != 1 {
+		t.Fatalf("restored %d, want 1", n)
+	}
+}
+
+// A restored request the server never hands back (it was cancelled or finished while the daemon was down) ends by
+// itself once the server was asked and the grace passed; not before the server was reached.
+func TestUnadoptedRestoredHoldEndsAfterGrace(t *testing.T) {
+	h := newChannelHub()
+	h.restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now()}, {Request: "r2", Session: "s2", PID: 112, Since: time.Now()}}, allAlive, noStart)
+	now := time.Now()
+	if n := h.dropUnadopted(now.Add(time.Hour)); n != 0 {
+		t.Fatalf("dropped %d before the server was asked", n)
+	}
+	if _, ok := h.adopt("r2", "s2"); !ok {
+		t.Fatal("r2 not adopted")
+	}
+	h.noteRequeued(now)
+	if n := h.dropUnadopted(now.Add(adoptGrace / 2)); n != 0 {
+		t.Fatalf("dropped %d inside the grace", n)
+	}
+	if n := h.dropUnadopted(now.Add(adoptGrace + time.Second)); n != 1 {
+		t.Fatalf("dropped %d, want 1", n)
+	}
+	if active, _ := h.guarded("s1"); active {
+		t.Fatal("the unadopted request still guards")
+	}
+	if active, _ := h.guarded("s2"); !active {
+		t.Fatal("the adopted request was dropped")
+	}
+}
+
+// B1: ending a request (owner release, dead process) after the agent reported must hand the sender that report,
+// not "released" or "ended": the work was done.
+func TestReleaseAfterReportKeepsTheResult(t *testing.T) {
+	h := newChannelHub()
+	_, result, _ := h.deliver("s1", ChannelDelivery{RequestID: "r1"})
+	h.poll("s1", 111)
+	if !h.reportFromCaller("r1", "the real result", 111) {
+		t.Fatal("report refused")
+	}
+	if !h.Release("r1") {
+		t.Fatal("release refused")
+	}
+	if v := recv(t, result); v != "the real result" {
+		t.Fatalf("sender got %q", v)
+	}
+
+	_, result, _ = h.deliver("s2", ChannelDelivery{RequestID: "r2"})
+	h.poll("s2", 222)
+	h.reportFromCaller("r2", "result two", 222)
+	h.dropDead(func(int) bool { return false })
+	if v := recv(t, result); v != "result two" {
+		t.Fatalf("sender got %q", v)
+	}
+}
+
+// A pid reused by another process is not the request's Claude any more.
+func TestDropDeadNoticesAReusedPID(t *testing.T) {
+	restore := setProcHooks(allAlive, startOf(42))
+	h := newChannelHub()
+	h.enablePersist(func([]savedHold) {}) // records the start marker at pickup
+	_, result, _ := h.deliver("s1", ChannelDelivery{RequestID: "r1"})
+	h.poll("s1", 111)
+	restore()
+	t.Cleanup(setProcHooks(allAlive, startOf(43)))
+	if n := h.dropDead(allAlive); n != 1 {
+		t.Fatalf("dropped %d, want 1", n)
+	}
+	if v := recv(t, result); !strings.Contains(v, "session ended") {
+		t.Fatalf("sender got %q", v)
+	}
+}
+
+// B3: an ask about a request that ended is forgotten with it, and it is saved and restored with its request, so a
+// restart neither asks the owner twice nor loses the answer.
+func TestReleaseAskFollowsItsRequest(t *testing.T) {
+	rec := &holdsRecorder{}
+	h := newChannelHub()
+	h.enablePersist(rec.save)
+	h.deliver("s1", ChannelDelivery{RequestID: "r1"})
+	h.poll("s1", 111)
+	h.addReleaseAsk("consent-1", "r1")
+	got := rec.get()
+	if len(got) != 1 || got[0].Ask != "consent-1" {
+		t.Fatalf("ask not saved: %+v", got)
+	}
+	h2 := newChannelHub()
+	h2.restore(got, allAlive, noStart)
+	if !h2.hasAsk("r1") || h2.releaseAsks()["consent-1"] != "r1" {
+		t.Fatal("ask not restored")
+	}
+	h.Release("r1")
+	if len(h.releaseAsks()) != 0 {
+		t.Fatalf("asks left after the request ended: %v", h.releaseAsks())
+	}
+}
+
+// A restored request that had already reported finishes once its session is idle: its turn ended while the daemon
+// was down, so no Stop is coming for it.
+func TestRestoredReportedRequestFinishesWhenIdle(t *testing.T) {
+	old := restoredIdlePoll
+	restoredIdlePoll = 5 * time.Millisecond
+	t.Cleanup(func() { restoredIdlePoll = old })
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	r := rt()
+	r.hub().restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now(), Reported: "all done", HasReported: true}}, allAlive, noStart)
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 8)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := clicore.AgentRequest{ID: "r1", Tool: "claude", TargetSessionID: "s1", Kind: "channel", CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+	r.handleInject(ctx, c, &fakeRunner{}, keyedDeps(), req)
+	deadline := time.After(5 * time.Second)
+	for {
+		c.mu.Lock()
+		var done string
+		for _, rep := range c.reports {
+			if rep[0] == "done" {
+				done = rep[1]
+			}
+		}
+		c.mu.Unlock()
+		if done != "" {
+			if done != "all done" {
+				t.Fatalf("done result %q", done)
+			}
+			break
+		}
+		select {
+		case <-c.reportNotify:
+		case <-deadline:
+			t.Fatalf("no done report; reports = %v", c.reports)
+		}
+	}
+	if active, _ := r.hub().guarded("s1"); active {
+		t.Fatal("still guarded after finishing")
+	}
+}
+
+// The adopted task is never delivered again: nothing is queued for the session's channel.
+func TestAdoptedTaskIsNotDeliveredAgain(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	r := rt()
+	r.hub().restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now()}}, allAlive, noStart)
+	c := &fakeAgentClient{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := clicore.AgentRequest{ID: "r1", Tool: "claude", TargetSessionID: "s1", Kind: "channel", CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+	runner := &fakeRunner{}
+	r.handleInject(ctx, c, runner, keyedDeps(), req)
+	time.Sleep(50 * time.Millisecond)
+	c.mu.Lock()
+	reports := append([][2]string(nil), c.reports...)
+	c.mu.Unlock()
+	for _, rep := range reports {
+		if rep[0] != "waiting" {
+			t.Fatalf("the adopted task was handled again: reports = %v", reports)
+		}
+	}
+	if runner.ranSID != "" {
+		t.Fatal("the adopted task was run again")
+	}
+	if got := r.hub().poll("s1", 111); len(got) != 0 {
+		t.Fatalf("the task was delivered again: %+v", got)
+	}
+	if active, _ := r.hub().guarded("s1"); !active {
+		t.Fatal("the adopted request lost its guard")
+	}
+}
+
+func TestChannelHoldsFileRoundTrip(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if loadChannelHolds() != nil {
+		t.Fatal("holds from nowhere")
+	}
+	in := []savedHold{{Request: "r1", Session: "s1", PID: 111, PIDStart: 9, Since: time.Now().UTC().Truncate(time.Second), Reported: "x", HasReported: true, Ask: "c1"}}
+	if err := saveChannelHolds(in); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := channelHoldsPath()
+	if runtime.GOOS != "windows" {
+		if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
+			t.Fatalf("mode %v err %v", st.Mode().Perm(), err)
+		}
+	}
+	out := loadChannelHolds()
+	if len(out) != 1 || out[0].Request != "r1" || out[0].PIDStart != 9 || !out[0].Since.Equal(in[0].Since) || out[0].Ask != "c1" || !out[0].HasReported {
+		t.Fatalf("round trip = %+v", out)
+	}
+	if err := saveChannelHolds(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("empty holds left a file")
+	}
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if loadChannelHolds() != nil {
+		t.Fatal("a corrupt file restored holds")
+	}
+}

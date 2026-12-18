@@ -45,7 +45,9 @@ func (h *channelHub) holder(session string) holderInfo {
 }
 
 // dropOtherProcess ends the requests of session that were running in a different Claude process than the
-// caller: that process is gone, so nothing can report them. Their senders are told what happened.
+// caller once that process is gone (exited, or its pid reused): nothing can report them. Their senders are told
+// what happened. A request whose process still runs (the session is open in two windows) keeps its guard: that
+// process can still report it.
 func (h *channelHub) dropOtherProcess(session string, claudePID int) {
 	if session == "" || claudePID <= 1 {
 		return
@@ -53,7 +55,7 @@ func (h *channelHub) dropOtherProcess(session string, claudePID int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for id := range h.active[session] {
-		if pid := h.activePID[id]; pid > 1 && pid != claudePID {
+		if pid := h.activePID[id]; pid > 1 && pid != claudePID && h.processGoneLocked(id, processAlive) {
 			h.endLocked(id, "This session was resumed or restarted before the agent reported a result for the request.")
 		}
 	}
@@ -100,11 +102,15 @@ func (h *channelHub) finishLocked(requestID, text string) {
 	h.forget(requestID)
 }
 
-// endLocked ends an active request for a reason the sender is told. A channel request is answered through its result
+// endLocked ends an active request for a reason the sender is told. A channel request the agent already reported
+// (its turn had not ended yet) is answered with that report instead: the work was done, and the sender gets it. A channel request is answered through its result
 // channel; a typed hop is told to stop waiting (its own goroutine reports it as failed with this reason, and clears the
 // on-disk typed marker). h.mu is held.
 func (h *channelHub) endLocked(requestID, reason string) {
 	if h.channel[requestID] {
+		if out, ok := h.reported[requestID]; ok {
+			reason = out
+		}
 		h.finishLocked(requestID, reason)
 		return
 	}
@@ -140,7 +146,7 @@ func (h *channelHub) dropDead(alive func(int) bool) int {
 	n := 0
 	for _, ids := range h.active {
 		for id := range ids {
-			if pid := h.activePID[id]; h.channel[id] && pid > 1 && !alive(pid) {
+			if h.channel[id] && h.processGoneLocked(id, alive) {
 				h.endLocked(id, "The Claude session ended before the agent reported a result for the request.")
 				n++
 			}

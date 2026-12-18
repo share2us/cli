@@ -242,12 +242,24 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		life:      ctx,
 	}
 
+	// Held channel requests from before a restart are back before the first tool call is checked (guardpersist.go).
+	// Only memory changes here; nothing is written until this process holds the lock below.
+	restoredHolds := rt.hub().restore(loadChannelHolds(), processAlive, processStartTime)
+
 	// Single-instance lock + control endpoint. Binding it is the lock.
 	closer, err := daemonctl.Listen(rt.control())
 	if err != nil {
 		return err
 	}
 	defer closer.Close()
+	rt.hub().enablePersist(func(holds []savedHold) {
+		if err := saveChannelHolds(holds); err != nil {
+			deps.logf("agent-bridge: could not save the held requests (a restart would lift their guard): %v", err)
+		}
+	})
+	if restoredHolds > 0 {
+		deps.logf("agent-bridge: %d request(s) still held by a running Claude session were restored after a restart", restoredHolds)
+	}
 
 	deps.logf("share2us daemon started (inbox=%v lan=%v notify=%v)", opts.RunInbox, opts.LANDiscoverable, opts.Notify)
 	if opts.AgentBridge && opts.LANDiscoverable && deps.Unseal != nil && deps.AgentClient != nil && len(deps.AgentRunners) > 0 && deps.AgentFiles == nil {
@@ -450,6 +462,9 @@ func (rt *Runtime) scheduler(ctx context.Context, opts Options, deps Deps) {
 			// A channel request whose Claude process died can never be reported; end it instead of guarding for 24h.
 			if n := rt.hub().dropDead(processAlive); n > 0 {
 				deps.logf("agent-bridge: ended %d request(s) whose Claude session no longer exists", n)
+			}
+			if n := rt.hub().dropUnadopted(time.Now()); n > 0 {
+				deps.logf("agent-bridge: ended %d restored request(s) the server no longer has waiting", n)
 			}
 			now := time.Now()
 			// Ask in the app, on the portal and by email: a headless machine shows no desktop notice. A failed ask is retried.

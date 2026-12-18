@@ -123,6 +123,7 @@ func TestDropDeadEndsOnlyChannelRequestsOfDeadProcesses(t *testing.T) {
 }
 
 func TestTypedHopEndedByTheDaemonCarriesItsReason(t *testing.T) {
+	t.Cleanup(setProcHooks(func(pid int) bool { return pid != 111 }, func(int) (uint64, bool) { return 0, false }))
 	h := newChannelHub()
 	_, abort, ok := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "t1"}, 111)
 	if !ok {

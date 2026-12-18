@@ -62,6 +62,10 @@ type channelHub struct {
 	asked      map[string]bool              // held request -> the owner was asked in the app to release it
 	askTried   map[string]time.Time         // held request -> when an ask was last tried
 	askErrs    map[string]int               // consent request id -> consecutive failures reading its answer
+	pidStart   map[string]uint64            // channel request -> start marker of its Claude process (tells a reused pid apart)
+	restored   map[string]bool              // channel request restored after a restart, not yet handed over again (guardpersist.go)
+	adoptBy    time.Time                    // restored requests not handed over by then are ended
+	persist    func([]savedHold)            // writes the held channel requests (nil: memory only, as in tests)
 }
 
 func newChannelHub() *channelHub {
@@ -72,6 +76,7 @@ func newChannelHub() *channelHub {
 		guard: map[string]bool{}, guardPID: map[string]int{}, proven: map[string]bool{}, channel: map[string]bool{},
 		reported: map[string]string{}, denied: map[string][]string{}, awaiting: map[string][]string{}, since: map[string]time.Time{}, endReason: map[string]string{},
 		turns: map[string]int{}, told: map[string]bool{}, releaseAsk: map[string]string{}, asked: map[string]bool{}, askTried: map[string]time.Time{}, askErrs: map[string]int{},
+		pidStart: map[string]uint64{}, restored: map[string]bool{},
 	}
 }
 
@@ -251,6 +256,9 @@ func (h *channelHub) poll(session string, claudePID int) []ChannelDelivery {
 		h.activePID[d.RequestID] = claudePID
 		h.since[d.RequestID] = time.Now()
 	}
+	if len(out) > 0 {
+		h.saveLocked()
+	}
 	return out
 }
 
@@ -346,6 +354,7 @@ func (h *channelHub) report(requestID, text string) bool {
 		h.proven[session] = true
 	}
 	h.reported[requestID] = text
+	h.saveLocked()
 	return true
 }
 
@@ -395,6 +404,7 @@ func (h *channelHub) turnEndedForCaller(session, requestID string, verifyTyped b
 		}
 		h.forget(id)
 	}
+	h.saveLocked() // turns counted above
 }
 
 // guarded reports whether a delivered hop is in progress in session, so the
@@ -434,6 +444,15 @@ func (h *channelHub) forget(requestID string) {
 	delete(h.told, requestID)
 	delete(h.asked, requestID)
 	delete(h.askTried, requestID)
+	delete(h.pidStart, requestID)
+	delete(h.restored, requestID)
+	// An ask about a request that ended is moot: forget it (it is not settled into a release of a later request).
+	for consent, req := range h.releaseAsk {
+		if req == requestID {
+			delete(h.releaseAsk, consent)
+			delete(h.askErrs, consent)
+		}
+	}
 	if s, ok := h.owner[requestID]; ok {
 		delete(h.active[s], requestID)
 		if len(h.active[s]) == 0 {
@@ -443,6 +462,7 @@ func (h *channelHub) forget(requestID string) {
 	delete(h.picked, requestID)
 	delete(h.result, requestID)
 	delete(h.owner, requestID)
+	h.saveLocked()
 }
 
 // channelControl accepts a state-changing channel op only from a process inside

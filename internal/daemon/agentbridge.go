@@ -437,11 +437,12 @@ func (rt *Runtime) agentReceiveLoop(ctx context.Context, client AgentClient, run
 	rt.setApprovalBridge(client, byTool, deps)
 	go rt.watchParkedApprovals(ctx)
 	// Hops held for an open window live only in memory: a restart asks the
-	// server for them back. An older server does not know the call; that is fine.
-	if n, err := client.AgentRequeueWaiting(ctx); err != nil {
-		deps.logf("agent-bridge: could not ask for waiting hops back: %v", err)
-	} else if n > 0 {
-		deps.logf("agent-bridge: %d waiting hop(s) came back after a restart", n)
+	// server for them back (a channel request still running in its session is
+	// restored from disk and attached to again, see guardpersist.go). An older
+	// server does not know the call; that is fine. A failure is retried, so a
+	// daemon that started while offline still gets its restored requests back.
+	if !rt.requeueWaitingOnce(ctx, client, deps) {
+		go rt.requeueWaiting(ctx, client, deps)
 	}
 	for {
 		if ctx.Err() != nil {
@@ -488,6 +489,22 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 	if req.Tool != runner.Tool() {
 		deps.logf("agent-bridge: unsupported tool %q for request %s", req.Tool, req.ID)
 		_ = client.AgentReportResult(ctx, req.ID, "failed", "this daemon does not run "+req.Tool+" sessions")
+		return
+	}
+	// The server handed back a task its session was already running when the daemon restarted: wait for that run's
+	// report instead of delivering it a second time. Nothing is opened or run for it here.
+	if result, ok := rt.hub().adopt(req.ID, req.TargetSessionID); ok {
+		deps.logf("agent-bridge: request %s was still running in session %s after a restart; waiting for its report", req.ID, req.TargetSessionID)
+		rt.holding.Add(1)
+		go func() {
+			defer rt.holding.Add(-1)
+			rt.awaitChannelResult(ctx, client, deps, req, "", result, 0, false)
+		}()
+		if rt.hub().hasReport(req.ID) {
+			// It reported before the restart; its turn may have ended while the daemon was down (that Stop went
+			// unheard). Finish it once the session is idle, instead of holding the guard until another turn ends.
+			go rt.finishReportedWhenIdle(ctx, runner, req)
+		}
 		return
 	}
 	var env InjectEnvelope
@@ -934,9 +951,16 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 		case <-ctx.Done():
 			return
 		}
-		// A report is tied to this request. Busy/Stop may belong to the owner.
-		// Once picked up, it might be executing: retain the guard and never
-		// redeliver on a short timeout, which could execute the task twice.
+		rt.awaitChannelResult(ctx, client, deps, req, shown, result, waited, waitingReported)
+	}()
+}
+
+// awaitChannelResult waits for the report of a channel request its session took (or, after a restart, was still
+// running), then sends it to the sender. A report is tied to this request; Busy/Stop may belong to the owner. Once
+// picked up, it might be executing: retain the guard and never redeliver on a short timeout, which could execute
+// the task twice.
+func (rt *Runtime) awaitChannelResult(ctx context.Context, client AgentClient, deps Deps, req clicore.AgentRequest, shown string, result <-chan string, waited time.Duration, waitingReported bool) {
+	{
 		if !waitingReported {
 			_ = client.AgentReportResult(ctx, req.ID, "waiting", "Waiting for the open session to report this channel request.")
 		}
@@ -985,7 +1009,73 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 			out = out[:maxReportedResult]
 		}
 		_ = client.AgentReportResult(ctx, req.ID, "done", out)
-	}()
+	}
+}
+
+// restoredIdlePoll: how often a restored, already reported request checks whether its session went idle.
+var restoredIdlePoll = 5 * time.Second
+
+// finishReportedWhenIdle completes a restored request that had reported, as soon as its session is idle (its turn is
+// over). It stops when the request ends another way or at its deadline.
+func (rt *Runtime) finishReportedWhenIdle(ctx context.Context, runner AgentRunner, req clicore.AgentRequest) {
+	deadline := requestDeadline(req)
+	t := time.NewTicker(restoredIdlePoll)
+	defer t.Stop()
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if !rt.hub().requestActive(req.ID) {
+			return
+		}
+		if sessionAvailable(ctx, runner, req.TargetSessionID) {
+			rt.hub().completeReported(req.ID)
+			return
+		}
+	}
+}
+
+// requeueWaiting asks the server, once it answers, for the tasks this device was holding when it last stopped, then
+// gives restored holds adoptGrace to be handed over again.
+func (rt *Runtime) requeueWaiting(ctx context.Context, client AgentClient, deps Deps) {
+	wait := 5 * time.Second
+	for {
+		deps.logf("agent-bridge: asking for waiting hops back again in %s", wait)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		if wait < 2*time.Minute {
+			wait *= 2
+		}
+		if rt.requeueWaitingOnce(ctx, client, deps) {
+			return
+		}
+	}
+}
+
+// requeueWaitingOnce makes one attempt; false means it failed in a way worth retrying (the server was not reached).
+func (rt *Runtime) requeueWaitingOnce(ctx context.Context, client AgentClient, deps Deps) bool {
+	n, err := client.AgentRequeueWaiting(ctx)
+	if err == nil {
+		rt.hub().noteRequeued(time.Now())
+		if n > 0 {
+			deps.logf("agent-bridge: %d waiting hop(s) came back after a restart", n)
+		}
+		return true
+	}
+	deps.logf("agent-bridge: could not ask for waiting hops back: %v", err)
+	var apiErr *clicore.APIError
+	if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 && apiErr.Status != 429 {
+		// The server answered and will not (an older server without the call, or the bridge is refused): nothing
+		// comes back, so restored holds are not waited for.
+		rt.hub().noteRequeued(time.Now())
+		return true
+	}
+	return ctx.Err() != nil
 }
 
 func sessionAvailable(ctx context.Context, runner AgentRunner, sessionID string) bool {
