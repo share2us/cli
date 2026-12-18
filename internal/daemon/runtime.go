@@ -164,6 +164,8 @@ type Runtime struct {
 	channels      *channelHub
 	channelsOnce  sync.Once
 	channelCaller channelCallerVerifier
+	idleMu        sync.Mutex
+	idleCheck     func(session string) bool // set by the agent bridge: is a session idle (its turn over)
 	// zellij is the terminal driver for guarded live delivery. Tests install a
 	// fake before first use; production constructs the system driver lazily.
 	zellij      zellijDriver
@@ -251,7 +253,9 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	if err != nil {
 		return err
 	}
-	defer closer.Close()
+	var closeOnce sync.Once
+	closeControl := func() { closeOnce.Do(func() { _ = closer.Close() }) }
+	defer closeControl()
 	rt.hub().enablePersist(func(holds []savedHold) {
 		if err := saveChannelHolds(holds); err != nil {
 			deps.logf("agent-bridge: could not save the held requests (a restart would lift their guard): %v", err)
@@ -302,6 +306,10 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 
 	<-ctx.Done()
 	deps.logf("share2us daemon stopping")
+	// From here on nothing that ends a held request is written down, and the control endpoint closes, so a report or
+	// turn end that arrives while stopping cannot wipe a hold the next daemon must restore (it is retried there).
+	rt.hub().enablePersist(nil)
+	closeControl()
 	wg.Wait()
 	// Open terminal sessions close themselves when ctx ends (ADR-059 step 4); give them a moment to
 	// tell the relay, so an owner's browser does not sit on a dead terminal.
@@ -464,7 +472,10 @@ func (rt *Runtime) scheduler(ctx context.Context, opts Options, deps Deps) {
 				deps.logf("agent-bridge: ended %d request(s) whose Claude session no longer exists", n)
 			}
 			if n := rt.hub().dropUnadopted(time.Now()); n > 0 {
-				deps.logf("agent-bridge: ended %d restored request(s) the server no longer has waiting", n)
+				deps.logf("agent-bridge: %d restored request(s) are no longer waiting on the server; their guard ends with the running turn", n)
+			}
+			if n := rt.hub().releaseOrphans(rt.sessionIdleFunc()); n > 0 {
+				deps.logf("agent-bridge: released %d restored request(s) whose session is idle", n)
 			}
 			now := time.Now()
 			// Ask in the app, on the portal and by email: a headless machine shows no desktop notice. A failed ask is retried.
@@ -553,4 +564,16 @@ func (rt *Runtime) notify(title, message string) {
 	if rt.notifier != nil {
 		rt.notifier.Info(title, message)
 	}
+}
+
+func (rt *Runtime) setIdleCheck(f func(string) bool) {
+	rt.idleMu.Lock()
+	defer rt.idleMu.Unlock()
+	rt.idleCheck = f
+}
+
+func (rt *Runtime) sessionIdleFunc() func(string) bool {
+	rt.idleMu.Lock()
+	defer rt.idleMu.Unlock()
+	return rt.idleCheck
 }

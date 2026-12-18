@@ -444,6 +444,18 @@ func (rt *Runtime) agentReceiveLoop(ctx context.Context, client AgentClient, run
 	if !rt.requeueWaitingOnce(ctx, client, deps) {
 		go rt.requeueWaiting(ctx, client, deps)
 	}
+	// Restored holds whose task the server did not hand back end once their session is idle (guardpersist.go).
+	rt.setIdleCheck(func(session string) bool {
+		for _, r := range runners {
+			c, cancel := context.WithTimeout(ctx, 10*time.Second)
+			ok := sessionAvailable(c, r, session)
+			cancel()
+			if ok {
+				return true
+			}
+		}
+		return false
+	})
 	for {
 		if ctx.Err() != nil {
 			return
@@ -478,6 +490,7 @@ func (rt *Runtime) agentReceiveLoop(ctx context.Context, client AgentClient, run
 			}
 			rt.handleInject(ctx, client, runner, deps, req)
 		}
+		rt.hub().notePolled(time.Now())
 	}
 }
 
@@ -1061,7 +1074,7 @@ func (rt *Runtime) requeueWaiting(ctx context.Context, client AgentClient, deps 
 func (rt *Runtime) requeueWaitingOnce(ctx context.Context, client AgentClient, deps Deps) bool {
 	n, err := client.AgentRequeueWaiting(ctx)
 	if err == nil {
-		rt.hub().noteRequeued(time.Now())
+		rt.hub().noteRequeued()
 		if n > 0 {
 			deps.logf("agent-bridge: %d waiting hop(s) came back after a restart", n)
 		}
@@ -1069,10 +1082,11 @@ func (rt *Runtime) requeueWaitingOnce(ctx context.Context, client AgentClient, d
 	}
 	deps.logf("agent-bridge: could not ask for waiting hops back: %v", err)
 	var apiErr *clicore.APIError
-	if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 && apiErr.Status != 429 {
-		// The server answered and will not (an older server without the call, or the bridge is refused): nothing
-		// comes back, so restored holds are not waited for.
-		rt.hub().noteRequeued(time.Now())
+	if bridgeRefused(err) || (errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 405 || apiErr.Status == 501)) {
+		// The server answered and never will (an older server without the call, or the bridge is refused): nothing
+		// comes back, so restored holds are not waited for. Anything else (401 while a token refreshes, 5xx, no
+		// network) is retried.
+		rt.hub().noteRequeued()
 		return true
 	}
 	return ctx.Err() != nil

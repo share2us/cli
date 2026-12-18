@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"context"
 	"sort"
 	"time"
 )
@@ -53,9 +54,39 @@ func (h *channelHub) dropOtherProcess(session string, claudePID int) {
 		return
 	}
 	h.mu.Lock()
+	var liveOthers bool
+	for id := range h.active[session] {
+		if pid := h.activePID[id]; pid > 1 && pid != claudePID && !h.processGoneLocked(id, processAlive) {
+			liveOthers = true
+		}
+	}
+	lookup := h.procSessions
+	h.mu.Unlock()
+	// A process that is still alive may have switched to another session in place (/resume in the same window): it
+	// can no longer report a request of this one. Ask Claude which session each process holds, only when needed.
+	var bySession map[int]DiscoveredSession
+	if liveOthers {
+		if lookup == nil {
+			lookup = func() (map[int]DiscoveredSession, error) { return discoverClaudeProcesses(context.Background()) }
+		}
+		if m, err := lookup(); err == nil {
+			bySession = m
+		}
+	}
+	h.mu.Lock()
 	defer h.mu.Unlock()
 	for id := range h.active[session] {
-		if pid := h.activePID[id]; pid > 1 && pid != claudePID && h.processGoneLocked(id, processAlive) {
+		pid := h.activePID[id]
+		if pid <= 1 || pid == claudePID {
+			continue
+		}
+		gone := h.processGoneLocked(id, processAlive)
+		if !gone && bySession != nil {
+			if s, listed := bySession[pid]; listed && s.SessionID != "" && s.SessionID != session {
+				gone = true // moved to another session
+			}
+		}
+		if gone {
 			h.endLocked(id, "This session was resumed or restarted before the agent reported a result for the request.")
 		}
 	}

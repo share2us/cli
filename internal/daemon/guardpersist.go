@@ -33,10 +33,24 @@ type savedHold struct {
 	HasReported bool   `json:"has_reported,omitempty"`
 	// Ask: the consent request asking the owner to release it (guardask.go), so a restart does not ask twice.
 	Ask string `json:"ask,omitempty"`
+	// Denied / Awaiting: tool uses the guard refused, or that wait for the owner, during it (annotateDenied).
+	Denied   []string `json:"denied,omitempty"`
+	Awaiting []string `json:"awaiting,omitempty"`
 }
 
-// adoptGrace: how long after the server was asked for its waiting tasks back a restored hold may wait to be handed
-// over again. One that is not (the task was cancelled, finished or expired meanwhile) is ended.
+// restoredEnd is a restored request that ended before the server handed it back.
+type restoredEnd struct {
+	session string
+	result  chan string
+}
+
+// bridgelessGrace bounds restored holds when the agent bridge never asks the server for its tasks back (it is off,
+// or nothing is bound): they become orphans this long after the restore.
+var bridgelessGrace = 10 * time.Minute
+
+// adoptGrace: how long after the first successful long-poll that follows the requeue a restored hold may wait to be
+// handed over again. One that is not (the task was cancelled, finished or failed meanwhile) becomes an orphan: it
+// keeps its guard until the turn running it ends or its session is idle, then ends (orphan handling below).
 var adoptGrace = 3 * time.Minute
 
 func channelHoldsPath() (string, error) {
@@ -132,7 +146,8 @@ func (h *channelHub) saveLocked() {
 			}
 			rep, has := h.reported[id]
 			out = append(out, savedHold{Request: id, Session: session, PID: pid, PIDStart: h.pidStart[id], Since: h.since[id],
-				Strict: strict, Turns: h.turns[id], Reported: rep, HasReported: has, Ask: asks[id]})
+				Strict: strict, Turns: h.turns[id], Reported: rep, HasReported: has, Ask: asks[id],
+				Denied: h.denied[id], Awaiting: h.awaiting[id]})
 		}
 	}
 	h.persist(out)
@@ -176,8 +191,17 @@ func (h *channelHub) restore(holds []savedHold, alive func(int) bool, start func
 			h.releaseAsk[s.Ask] = s.Request
 			h.asked[s.Request] = true
 		}
+		if len(s.Denied) > 0 {
+			h.denied[s.Request] = s.Denied
+		}
+		if len(s.Awaiting) > 0 {
+			h.awaiting[s.Request] = s.Awaiting
+		}
 		h.restored[s.Request] = true
 		n++
+	}
+	if n > 0 {
+		h.restoredAt = time.Now()
 	}
 	return n
 }
@@ -187,33 +211,84 @@ func (h *channelHub) restore(holds []savedHold, alive func(int) bool, start func
 func (h *channelHub) adopt(requestID, session string) (<-chan string, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if t, ok := h.tombstone[requestID]; ok && t.session == session {
+		delete(h.tombstone, requestID)
+		return t.result, true // ended already: the waiter reports its final text at once
+	}
 	if !h.restored[requestID] || h.owner[requestID] != session {
 		return nil, false
 	}
 	delete(h.restored, requestID)
+	delete(h.orphaned, requestID)
 	return h.result[requestID], true
 }
 
-// noteRequeued records that the server was just asked for this device's waiting tasks back: restored holds it does
-// not hand over within adoptGrace are ended by dropUnadopted.
-func (h *channelHub) noteRequeued(now time.Time) {
+// noteRequeued records that the server was asked for this device's waiting tasks back. The grace for handing them
+// over starts at the next successful long-poll (notePolled), so a server that flaps after the requeue does not
+// expire holds it is about to return.
+func (h *channelHub) noteRequeued() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.adoptBy = now.Add(adoptGrace)
+	h.requeued = true
 }
 
-// dropUnadopted ends the restored holds the server did not hand back in time: their task ended while the daemon was
-// down (or is no longer this device's), so nothing will report them. Returns how many.
+// notePolled is a successful long-poll: after a requeue, the requeued tasks arrive from now on.
+func (h *channelHub) notePolled(now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.requeued && h.adoptBy.IsZero() {
+		h.adoptBy = now.Add(adoptGrace)
+	}
+}
+
+// dropUnadopted turns the restored holds the server did not hand back in time into orphans: their task ended while
+// the daemon was down (or is no longer this device's). An orphan keeps the guard until the turn running it ends or
+// its session is idle (releaseOrphans), since the agent may still be working on the remote prompt. It also forgets
+// the final texts kept for hand-overs that never came. Returns how many became orphans.
 func (h *channelHub) dropUnadopted(now time.Time) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.adoptBy.IsZero() || now.Before(h.adoptBy) {
+	expired := !h.adoptBy.IsZero() && !now.Before(h.adoptBy)
+	if !h.requeued && !h.restoredAt.IsZero() && !now.Before(h.restoredAt.Add(bridgelessGrace)) {
+		expired = true // the bridge never asked: nothing will hand these back
+	}
+	if !expired {
 		return 0
 	}
+	h.tombstone = map[string]restoredEnd{}
 	n := 0
 	for id := range h.restored {
-		h.forget(id)
-		n++
+		if !h.orphaned[id] {
+			h.orphaned[id] = true
+			n++
+		}
+	}
+	return n
+}
+
+// releaseOrphans ends the orphans whose session is idle (the turn that ran them is over). idle may be nil (no way to
+// tell): orphans then end at their turn's end or when their process exits. Returns how many ended.
+func (h *channelHub) releaseOrphans(idle func(session string) bool) int {
+	if idle == nil {
+		return 0
+	}
+	h.mu.Lock()
+	sessions := map[string]string{}
+	for id := range h.orphaned {
+		sessions[id] = h.owner[id]
+	}
+	h.mu.Unlock()
+	n := 0
+	for id, session := range sessions {
+		if session == "" || !idle(session) {
+			continue
+		}
+		h.mu.Lock()
+		if h.orphaned[id] {
+			h.forget(id)
+			n++
+		}
+		h.mu.Unlock()
 	}
 	return n
 }

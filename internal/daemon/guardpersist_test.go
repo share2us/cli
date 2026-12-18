@@ -129,30 +129,196 @@ func TestRestoreSkipsExitedAndReusedProcesses(t *testing.T) {
 	}
 }
 
-// A restored request the server never hands back (it was cancelled or finished while the daemon was down) ends by
-// itself once the server was asked and the grace passed; not before the server was reached.
-func TestUnadoptedRestoredHoldEndsAfterGrace(t *testing.T) {
+// A restored request the server never hands back (it was cancelled, finished or failed while the daemon was down)
+// keeps its guard while the turn running it may still go on, and ends once that turn ends or the session is idle.
+// The grace starts at the first successful long-poll after the requeue, not at the requeue itself.
+func TestUnadoptedRestoredHoldBecomesAnOrphanThenEnds(t *testing.T) {
 	h := newChannelHub()
-	h.restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now()}, {Request: "r2", Session: "s2", PID: 112, Since: time.Now()}}, allAlive, noStart)
+	h.restore([]savedHold{
+		{Request: "r1", Session: "s1", PID: 111, Since: time.Now()},
+		{Request: "r2", Session: "s2", PID: 112, Since: time.Now()},
+		{Request: "r3", Session: "s3", PID: 113, Since: time.Now()},
+	}, allAlive, noStart)
 	now := time.Now()
-	if n := h.dropUnadopted(now.Add(time.Hour)); n != 0 {
-		t.Fatalf("dropped %d before the server was asked", n)
+	if n := h.dropUnadopted(now.Add(time.Minute)); n != 0 {
+		t.Fatalf("orphaned %d before the server was asked", n)
 	}
 	if _, ok := h.adopt("r2", "s2"); !ok {
 		t.Fatal("r2 not adopted")
 	}
-	h.noteRequeued(now)
+	h.notePolled(now.Add(-time.Hour)) // a poll before the requeue says nothing about the hand-over
+	h.noteRequeued()
+	if n := h.dropUnadopted(now.Add(time.Hour)); n != 0 {
+		t.Fatalf("orphaned %d before any long-poll succeeded (the server may still hand them back)", n)
+	}
+	h.notePolled(now)
 	if n := h.dropUnadopted(now.Add(adoptGrace / 2)); n != 0 {
-		t.Fatalf("dropped %d inside the grace", n)
+		t.Fatalf("orphaned %d inside the grace", n)
 	}
-	if n := h.dropUnadopted(now.Add(adoptGrace + time.Second)); n != 1 {
-		t.Fatalf("dropped %d, want 1", n)
+	if n := h.dropUnadopted(now.Add(adoptGrace + time.Second)); n != 2 {
+		t.Fatalf("orphaned %d, want 2", n)
 	}
+	for _, s := range []string{"s1", "s2", "s3"} {
+		if active, _ := h.guarded(s); !active {
+			t.Fatalf("%s lost its guard while its turn may still run", s)
+		}
+	}
+	// r1: its turn ends. r3: its session is idle. r2 (adopted) is untouched by both.
+	h.turnEndedForCaller("s1", "", true, 111, "")
 	if active, _ := h.guarded("s1"); active {
-		t.Fatal("the unadopted request still guards")
+		t.Fatal("the orphan outlived its turn")
+	}
+	if n := h.releaseOrphans(func(s string) bool { return s == "s3" || s == "s2" }); n != 1 {
+		t.Fatalf("released %d, want 1", n)
+	}
+	if active, _ := h.guarded("s3"); active {
+		t.Fatal("the orphan of an idle session still guards")
 	}
 	if active, _ := h.guarded("s2"); !active {
-		t.Fatal("the adopted request was dropped")
+		t.Fatal("the adopted request was released as an orphan")
+	}
+	if h.releaseOrphans(nil) != 0 {
+		t.Fatal("no idle check must release nothing")
+	}
+}
+
+// With no agent bridge (nothing asks the server), restored holds still become orphans after bridgelessGrace.
+func TestRestoredHoldWithoutABridgeIsBounded(t *testing.T) {
+	h := newChannelHub()
+	h.restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now()}}, allAlive, noStart)
+	if n := h.dropUnadopted(time.Now().Add(bridgelessGrace / 2)); n != 0 {
+		t.Fatalf("orphaned %d early", n)
+	}
+	if n := h.dropUnadopted(time.Now().Add(bridgelessGrace + time.Second)); n != 1 {
+		t.Fatalf("orphaned %d, want 1", n)
+	}
+	h.releaseOrphans(func(string) bool { return true })
+	if active, _ := h.guarded("s1"); active {
+		t.Fatal("still guarded")
+	}
+}
+
+// A restored request that ended before the server handed it back (its turn ended after its report while the daemon
+// was offline) is not delivered again when the hand-over comes: adopt returns its final result at once.
+func TestRestoredRequestEndedBeforeHandOverIsNotRunAgain(t *testing.T) {
+	h := newChannelHub()
+	h.restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now(), Reported: "the result", HasReported: true}}, allAlive, noStart)
+	h.turnEndedForCaller("s1", "", true, 111, "")
+	if active, _ := h.guarded("s1"); active {
+		t.Fatal("still guarded after its turn ended")
+	}
+	if _, ok := h.adopt("r1", "other"); ok {
+		t.Fatal("adopted for another session")
+	}
+	result, ok := h.adopt("r1", "s1")
+	if !ok {
+		t.Fatal("the hand-over was not recognised: the task would run again")
+	}
+	if v := recv(t, result); v != "the result" {
+		t.Fatalf("result %q", v)
+	}
+	// Ended with no report (released): the hand-over still never runs it again.
+	h.restore([]savedHold{{Request: "r2", Session: "s2", PID: 112, Since: time.Now()}}, allAlive, noStart)
+	h.Release("r2")
+	result, ok = h.adopt("r2", "s2")
+	if !ok {
+		t.Fatal("released request not recognised")
+	}
+	if v := recv(t, result); !strings.Contains(v, "released") {
+		t.Fatalf("result %q", v)
+	}
+}
+
+// What the guard refused survives a restart, so the sender is not told a blocked turn was a plain success.
+func TestRefusalsSurviveARestart(t *testing.T) {
+	rec := &holdsRecorder{}
+	h := newChannelHub()
+	h.enablePersist(rec.save)
+	h.deliver("s1", ChannelDelivery{RequestID: "r1"})
+	h.poll("s1", 111)
+	h.recordDenied("s1", "`rm -rf build`", "")
+	h.recordDenied("s1", "`git push`", "https://example.invalid/a")
+	h2 := newChannelHub()
+	h2.restore(rec.get(), allAlive, noStart)
+	result, _ := h2.adopt("r1", "s1")
+	h2.reportFromCaller("r1", "done", 111)
+	h2.turnEndedForCaller("s1", "", true, 111, "")
+	v := recv(t, result)
+	if !strings.Contains(v, "Blocked on the target") || !strings.Contains(v, "rm -rf build") || !strings.Contains(v, "Waiting for the target owner") {
+		t.Fatalf("sender got %q", v)
+	}
+}
+
+// While the daemon stops, ending a request is not written down: the next daemon restores it.
+func TestStoppingDaemonDoesNotWipeHolds(t *testing.T) {
+	rec := &holdsRecorder{}
+	h := newChannelHub()
+	h.enablePersist(rec.save)
+	h.deliver("s1", ChannelDelivery{RequestID: "r1"})
+	h.poll("s1", 111)
+	h.enablePersist(nil)
+	h.reportFromCaller("r1", "x", 111)
+	h.turnEndedForCaller("s1", "", true, 111, "")
+	if got := rec.get(); len(got) != 1 || got[0].Request != "r1" {
+		t.Fatalf("saved = %+v", got)
+	}
+}
+
+// A live process that switched to another session in place can no longer report this one's request.
+func TestRequestOfAProcessThatMovedSessionIsDropped(t *testing.T) {
+	t.Cleanup(setProcHooks(allAlive, noStart))
+	h := newChannelHub()
+	moved := false
+	h.procSessions = func() (map[int]DiscoveredSession, error) {
+		sid := "s1"
+		if moved {
+			sid = "s2"
+		}
+		return map[int]DiscoveredSession{111: {SessionID: sid, PID: 111}, 222: {SessionID: "s1", PID: 222}}, nil
+	}
+	_, result, _ := h.deliver("s1", ChannelDelivery{RequestID: "r1"})
+	h.poll("s1", 111)
+	h.dropOtherProcess("s1", 222)
+	if active, _ := h.guarded("s1"); !active {
+		t.Fatal("dropped while its process still holds the session")
+	}
+	moved = true
+	h.dropOtherProcess("s1", 222)
+	if active, _ := h.guarded("s1"); active {
+		t.Fatal("kept after its process moved to another session")
+	}
+	if v := recv(t, result); !strings.Contains(v, "resumed or restarted") {
+		t.Fatalf("sender got %q", v)
+	}
+}
+
+type requeueErrClient struct {
+	fakeAgentClient
+	err error
+}
+
+func (c *requeueErrClient) AgentRequeueWaiting(context.Context) (int, error) { return 0, c.err }
+
+// Only a server that can never answer ends the wait for hand-overs; a 401 while a token refreshes is retried.
+func TestRequeueRetriesTransientErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		final bool
+	}{
+		{&clicore.APIError{Status: 401}, false},
+		{&clicore.APIError{Status: 409}, false},
+		{&clicore.APIError{Status: 503}, false},
+		{&clicore.APIError{Status: 404}, true},
+		{&clicore.APIError{Status: 501}, true},
+	} {
+		r := rt()
+		got := r.requeueWaitingOnce(context.Background(), &requeueErrClient{err: tc.err}, keyedDeps())
+		r.hub().mu.Lock()
+		requeued := r.hub().requeued
+		r.hub().mu.Unlock()
+		if got != tc.final || requeued != tc.final {
+			t.Fatalf("%v: done=%v requeued=%v, want %v", tc.err, got, requeued, tc.final)
+		}
 	}
 }
 
