@@ -23,7 +23,16 @@ import (
 
 // parkHop marks req as waiting here without having started.
 func (rt *Runtime) parkHop(deps Deps, req clicore.AgentRequest) {
+	rt.parkUndo(deps, req, false)
+}
+
+// parkUndo parks req, first undoing a start this attempt made (undo). Both happen under one lock, so a second
+// hand-over never finds it neither started nor parked (and refuses it) while it is still waiting.
+func (rt *Runtime) parkUndo(deps Deps, req clicore.AgentRequest, undo bool) {
 	rt.parkMu.Lock()
+	if undo {
+		delete(rt.started, req.ID)
+	}
 	if rt.started[req.ID] {
 		// It may already have reached the session (an Enter that errored, a paste left unverified): it waits again in
 		// this daemon, but stays a replay for the next one.
@@ -43,7 +52,8 @@ func (rt *Runtime) parkHop(deps Deps, req clicore.AgentRequest) {
 	file := rt.hopFile[req.ID]
 	rt.parkMu.Unlock()
 	if deps.SenderPins != nil {
-		if err := deps.SenderPins.MarkHeld(req, time.Now(), file.Path, file.SHA); err != nil {
+		// Paused in the same write: an entry past the 24h bound would otherwise be pruned before it is marked.
+		if err := deps.SenderPins.MarkHeld(req, time.Now(), file.Path, file.SHA, SessionPaused(req.TargetSessionID)); err != nil {
 			deps.logf("agent-bridge: could not record that %s waits here (a restart would fail it): %v", req.ID, err)
 		}
 	}
@@ -73,8 +83,7 @@ func (rt *Runtime) hopStarting(deps Deps, req clicore.AgentRequest) (newly bool,
 // (nothing was typed, the channel never picked it up): it waits again as held, and the next daemon may take its
 // hand-back. A hop an earlier attempt left uncertain stays started; it waits, but its hand-back is refused.
 func (rt *Runtime) hopNotStarted(deps Deps, req clicore.AgentRequest, newly bool) {
-	rt.unstart(req, newly)
-	rt.parkHop(deps, req)
+	rt.parkUndo(deps, req, newly)
 }
 
 // unstart forgets a start this attempt made (newly), so the wait it goes back to parks it again.
@@ -162,6 +171,14 @@ func (rt *Runtime) hopParked(id string) bool {
 	rt.parkMu.Lock()
 	defer rt.parkMu.Unlock()
 	return rt.parked[id]
+}
+
+// hopHere reports whether req is already this daemon's: waiting, or in (or past) a delivery attempt. A second
+// hand-over of it is not a new task, and is ignored rather than refused.
+func (rt *Runtime) hopHere(id string) bool {
+	rt.parkMu.Lock()
+	defer rt.parkMu.Unlock()
+	return rt.parked[id] || rt.started[id]
 }
 
 // heldFileUsable reports whether a held hop's placed file is still there, unchanged, to hand to the session again: a

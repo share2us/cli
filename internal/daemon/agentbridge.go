@@ -527,7 +527,7 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 	}
 	// The server handed over a hop this daemon is still holding for its window (only a restart should make it do
 	// that, and then nothing is held yet): it is the same task, not a new one.
-	if rt.hopParked(req.ID) {
+	if rt.hopHere(req.ID) {
 		deps.logf("agent-bridge: request %s is already waiting here; ignoring a second hand-over", req.ID)
 		return
 	}
@@ -1275,7 +1275,7 @@ func (rt *Runtime) runHeadless(ctx context.Context, client AgentClient, runner A
 		if errors.Is(err, ErrSessionHeld) {
 			// A window opened the session since the check: nothing ran, so it waits again as not started.
 			rt.hopRunning.Store(false)
-			rt.unstart(req, newly)
+			rt.hopNotStarted(deps, req, newly) // parked again in one step: a hand-over meanwhile is still ignored
 			rt.holdInject(ctx, client, runner, deps, req, shown, prompt, senderName, cwd)
 			return
 		}
