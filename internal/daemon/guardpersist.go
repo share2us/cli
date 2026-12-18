@@ -36,6 +36,8 @@ type savedHold struct {
 	// Denied / Awaiting: tool uses the guard refused, or that wait for the owner, during it (annotateDenied).
 	Denied   []string `json:"denied,omitempty"`
 	Awaiting []string `json:"awaiting,omitempty"`
+	// Trial: when an unconfirmed trial delivery was picked up, so the next daemon resumes the trial (channelTrial).
+	Trial time.Time `json:"trial,omitzero"`
 }
 
 // restoredEnd is a restored request that ended before the server handed it back: the text its hand-over reports.
@@ -178,7 +180,7 @@ func (h *channelHub) saveLocked() {
 			rep, has := h.reported[id]
 			cur[id] = savedHold{Request: id, Session: session, PID: pid, PIDStart: h.pidStart[id], Since: h.since[id],
 				Strict: strict, Turns: h.turns[id], Reported: rep, HasReported: has, Ask: asks[id],
-				Denied: h.denied[id], Awaiting: h.awaiting[id]}
+				Denied: h.denied[id], Awaiting: h.awaiting[id], Trial: h.trial[id]}
 		}
 	}
 	if h.stopping {
@@ -328,6 +330,9 @@ func (h *channelHub) restore(holds []savedHold, alive func(int) bool, start func
 		}
 		if len(s.Awaiting) > 0 {
 			h.awaiting[s.Request] = s.Awaiting
+		}
+		if !s.Trial.IsZero() {
+			h.trial[s.Request] = s.Trial
 		}
 		h.restored[s.Request] = true
 		n++

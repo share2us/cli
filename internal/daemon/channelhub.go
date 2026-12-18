@@ -28,6 +28,8 @@ type ChannelDelivery struct {
 	// Strict: the daemon runs agents read-only (--agent-strict); the hook
 	// enforces that too while this hop is in progress.
 	Strict bool `json:"-"`
+	// Trial: the window has not shown its channel works yet (channelUsable); tracked from pickup (trialSince).
+	Trial bool `json:"-"`
 	// Kind "result": a notice that a request this session SENT finished. Not a task:
 	// nothing is tracked, guarded or reported for it.
 	Kind string `json:"kind,omitempty"`
@@ -53,6 +55,7 @@ type channelHub struct {
 	noChannel        map[string]int                          // session -> Claude process whose trial channel delivery never started (channel.go: no retry)
 	guardStart       map[string]uint64                       // session -> start marker of guardPID (saved readiness survives only for that process)
 	activity         map[string]time.Time                    // session -> last hook or tool call from its guarded Claude process
+	trial            map[string]time.Time                    // channel request -> pickup time, while it is an unconfirmed trial
 	channelsOffUntil time.Time                               // a window here dropped a trial channel delivery: no trials until then
 	channel          map[string]bool                         // request -> requires an explicit report, never Stop
 	reported         map[string]string                       // request -> result, held until the guarded turn ends
@@ -87,7 +90,7 @@ func newChannelHub() *channelHub {
 		picked: map[string]chan struct{}{}, result: map[string]chan string{}, aborted: map[string]chan struct{}{},
 		active: map[string]map[string]bool{}, activePID: map[string]int{}, owner: map[string]string{},
 		guard: map[string]bool{}, guardPID: map[string]int{}, proven: map[string]bool{}, channel: map[string]bool{},
-		noChannel: map[string]int{}, guardStart: map[string]uint64{}, activity: map[string]time.Time{},
+		noChannel: map[string]int{}, guardStart: map[string]uint64{}, activity: map[string]time.Time{}, trial: map[string]time.Time{},
 		reported: map[string]string{}, denied: map[string][]string{}, awaiting: map[string][]string{}, since: map[string]time.Time{}, endReason: map[string]string{},
 		turns: map[string]int{}, told: map[string]bool{}, releaseAsk: map[string]string{}, asked: map[string]bool{}, askTried: map[string]time.Time{}, askErrs: map[string]int{},
 		pidStart: map[string]uint64{}, restored: map[string]bool{}, orphaned: map[string]bool{}, tombstone: map[string]restoredEnd{},
@@ -215,6 +218,41 @@ func (h *channelHub) deliver(session string, d ChannelDelivery) (picked <-chan s
 	return p, r, true
 }
 
+// withdrawQueued takes back a delivery its channel has not picked up yet: true when it was still queued (it never
+// reached Claude). False when it was picked meanwhile: it then stays, held and saved, as a running request.
+func (h *channelHub) withdrawQueued(session, requestID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, waiting := h.picked[requestID]; !waiting {
+		return false
+	}
+	q := h.queue[session][:0]
+	for _, d := range h.queue[session] {
+		if d.RequestID != requestID {
+			q = append(q, d)
+		}
+	}
+	h.queue[session] = q
+	delete(h.picked, requestID)
+	h.forget(requestID)
+	return true
+}
+
+// trialSince is when an unconfirmed trial request was picked up (false when it is not one).
+func (h *channelHub) trialSince(requestID string) (time.Time, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	t, ok := h.trial[requestID]
+	return t, ok
+}
+
+// turnsWithoutReport counts the turns that ended in the request's session since pickup without its report.
+func (h *channelHub) turnsWithoutReport(requestID string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.turns[requestID]
+}
+
 // beginTyped marks a hop active before any bytes are pasted. That makes the
 // PreToolUse hook enforce its guardrails even if the owner submits the text in
 // the small interval before the daemon's post-paste check. One session accepts
@@ -331,6 +369,9 @@ func (h *channelHub) poll(session string, claudePID int) []ChannelDelivery {
 		h.active[session][d.RequestID] = d.Strict
 		h.activePID[d.RequestID] = claudePID
 		h.since[d.RequestID] = time.Now()
+		if d.Trial {
+			h.trial[d.RequestID] = h.since[d.RequestID]
+		}
 	}
 	if len(out) > 0 {
 		h.saveLocked()
@@ -428,6 +469,7 @@ func (h *channelHub) report(requestID, text string) bool {
 		return false
 	}
 	if h.channel[requestID] {
+		delete(h.trial, requestID)
 		h.proven[session] = true
 		h.channelsOffUntil = time.Time{} // a channel works here after all
 	}
@@ -516,6 +558,7 @@ func (h *channelHub) requestOwnedByProcess(requestID string, claudePID int) bool
 // forget drops every record of a request. Callers hold h.mu.
 func (h *channelHub) forget(requestID string) {
 	wasChannel := h.channel[requestID]
+	delete(h.trial, requestID)
 	delete(h.channel, requestID)
 	delete(h.aborted, requestID)
 	delete(h.reported, requestID)

@@ -81,6 +81,18 @@ type heldHop struct {
 	File string    `json:"file,omitempty"`
 }
 
+// UnmarshalJSON never fails: an entry it cannot read (an earlier format) is just not held, which is the safe
+// direction (the hop is then refused as a replay), while a parse error would make the whole store unreadable and
+// refuse every hop.
+func (h *heldHop) UnmarshalJSON(b []byte) error {
+	type plain heldHop
+	var v plain
+	if json.Unmarshal(b, &v) == nil && !v.At.IsZero() {
+		*h = heldHop(v)
+	}
+	return nil
+}
+
 // SenderPins is the on-disk store of pinned sender keys and seen nonces. It is
 // shared by concurrent inject handlers, so every read-modify-write holds mu.
 type SenderPins struct {
@@ -129,6 +141,11 @@ func (s *SenderPins) load() (senderStore, error) {
 	}
 	if st.Held == nil {
 		st.Held = map[string]heldHop{}
+	}
+	for k, h := range st.Held {
+		if h.At.IsZero() {
+			delete(st.Held, k) // unreadable entry (see heldHop.UnmarshalJSON)
+		}
 	}
 	return st, nil
 }

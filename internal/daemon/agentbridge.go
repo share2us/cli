@@ -512,7 +512,7 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 		rt.holding.Add(1)
 		go func() {
 			defer rt.holding.Add(-1)
-			rt.awaitChannelResult(ctx, client, deps, req, "", result, 0, false)
+			rt.followChannelRequest(ctx, client, runner, deps, req, "", "", "", "", result, 0, false, false)
 		}()
 		if rt.hub().hasReport(req.ID) {
 			// It reported before the restart; its turn may have ended while the daemon was down (that Stop went
@@ -968,61 +968,94 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 		rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, true, waitingReported)
 		return
 	}
+	// Started before it is queued: once the channel picks it up it may run, and from then on a copy is a replay. If
+	// it is taken back unpicked (below), it never reached Claude and is parked again.
+	if err := rt.hopStarting(deps, req); err != nil {
+		deps.logf("agent-bridge: not delivering %s through the channel: could not record that it started: %v", req.ID, err)
+		rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, false, waitingReported)
+		return
+	}
 	rt.holding.Add(1) // busy until the agent reports: a restart would lose the result
 	strict := false
 	if cr, ok := runner.(ClaudeRunner); ok {
 		strict = cr.Strict
 	}
-	picked, result, accepted := rt.hub().deliver(req.TargetSessionID, ChannelDelivery{RequestID: req.ID, Prompt: prompt, From: req.SenderDeviceID, Strict: strict})
+	picked, result, accepted := rt.hub().deliver(req.TargetSessionID, ChannelDelivery{RequestID: req.ID, Prompt: prompt, From: req.SenderDeviceID, Strict: strict, Trial: trial})
 	if !accepted {
 		rt.holding.Add(-1)
 		rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, true, waitingReported)
 		return
 	}
-	rt.parkHop(deps, req) // queued, not yet taken: a restart loses the queue, and the hand-back must be accepted
 	go func() {
 		defer rt.holding.Add(-1)
 		select {
 		case <-picked:
 		case <-time.After(channelPickup):
-			// The channel went away between the check and the pickup.
-			rt.hub().withdraw(req.TargetSessionID, req.ID)
-			deps.logf("agent-bridge: the channel of session %s did not take inject %s; waiting for the window instead", req.TargetSessionID, req.ID)
-			rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, false, waitingReported)
-			return
-		case <-ctx.Done():
-			return
-		}
-		pickedAt := time.Now()
-		// Taken: the prompt went to Claude, so a copy is a replay from now on. (The hold itself is saved, and a
-		// restart attaches to it, see guardpersist.go.)
-		if err := rt.hopStarting(deps, req); err != nil {
-			deps.logf("agent-bridge: could not record that %s started: %v", req.ID, err)
-		}
-		if trial {
-			switch rt.channelTrial(ctx, runner, req.TargetSessionID, req.ID, pickedAt) {
-			case trialStopped:
-				// The daemon is stopping: the hold stays saved and the next daemon attaches to it (guardpersist.go).
-				return
-			case trialDropped:
-				// Nothing at all happened: the window stayed idle, its Claude called no hook or tool, and the agent
-				// did not report. That is how Claude treats a channel its organisation blocks: "inbound messages will
-				// be silently dropped" (verified 2026-12-18, Claude Code 2.1.352). The prompt never reached the
-				// session, so it is not started: it waits for the window instead (typed delivery, or a run once the
-				// window is closed), and the channel is not tried again here for channelsOffFor.
-				rt.hub().markNoChannel(req.TargetSessionID)
-				rt.hub().noteChannelsOff(time.Now().Add(channelsOffFor))
-				rt.hub().withdraw(req.TargetSessionID, req.ID)
-				deps.logf("agent-bridge: session %s showed no sign of channel request %s within %s (Claude channels look off here); waiting for the window instead", req.TargetSessionID, req.ID, channelStartWait)
+			if rt.hub().withdrawQueued(req.TargetSessionID, req.ID) {
+				// The channel went away between the check and the pickup.
+				deps.logf("agent-bridge: the channel of session %s did not take inject %s; waiting for the window instead", req.TargetSessionID, req.ID)
 				rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, false, waitingReported)
 				return
 			}
-			// trialMaybe: something happened. It may be the owner's own turn, so it proves nothing, but the prompt
-			// may be running: it stays a guarded channel request until its report (which proves the window) or its
-			// deadline, and is never delivered another way.
+			// Picked at the last moment: it is running.
+		case <-ctx.Done():
+			if rt.hub().withdrawQueued(req.TargetSessionID, req.ID) {
+				rt.parkHop(deps, req) // never reached Claude: the hand-back after the restart is accepted
+			}
+			return // picked: its hold is saved, and the next daemon attaches to it
 		}
-		rt.awaitChannelResult(ctx, client, deps, req, shown, result, waited, waitingReported)
+		rt.followChannelRequest(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, result, waited, waitingReported, true)
 	}()
+}
+
+// followChannelRequest waits for a picked-up channel request to finish and reports it. An unconfirmed trial is watched
+// first (channelTrial). canFallBack is false for a request adopted after a restart: its prompt was not unsealed again,
+// so a dropped trial ends instead of waiting for the window.
+func (rt *Runtime) followChannelRequest(ctx context.Context, client AgentClient, runner AgentRunner, deps Deps, req clicore.AgentRequest, shown, prompt, senderName, cwd string, result <-chan string, waited time.Duration, waitingReported, canFallBack bool) {
+	if since, trial := rt.hub().trialSince(req.ID); trial {
+		reportedBefore := waitingReported
+		if !waitingReported {
+			// The sender sees it is with the window while the trial runs.
+			_ = client.AgentReportResult(ctx, req.ID, "waiting", "Waiting for the open session to report this channel request.")
+			waitingReported = true
+		}
+		switch rt.channelTrial(ctx, runner, req.TargetSessionID, req.ID, since) {
+		case trialStopped:
+			// The daemon is stopping: the hold stays saved, trial included, and the next daemon resumes it.
+			return
+		case trialDropped:
+			// Nothing at all happened: the window stayed idle, its Claude called no hook or tool, and no turn ended.
+			// That is how Claude treats a channel its organisation blocks: "inbound messages will be silently
+			// dropped" (verified 2026-12-18, Claude Code 2.1.352). The prompt never reached the session.
+			rt.hub().markNoChannel(req.TargetSessionID)
+			rt.hub().noteChannelsOff(time.Now().Add(channelsOffFor))
+			rt.hub().withdraw(req.TargetSessionID, req.ID)
+			if canFallBack {
+				deps.logf("agent-bridge: session %s showed no sign of channel request %s within %s (Claude channels look off here); waiting for the window instead", req.TargetSessionID, req.ID, channelStartWait)
+				rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, false, reportedBefore)
+				return
+			}
+			rt.failTrial(ctx, client, deps, req, shown, "The open Claude window showed no sign of this task (Claude channels look turned off there), so it did not run. Send it again: it will wait for the window instead.")
+			return
+		case trialAbandoned:
+			// Something ran, but a turn ended without this request's report and the window is idle: that turn was
+			// probably the owner's own, with the channel message dropped. It may also have been this task, so it is
+			// not delivered another way; the sender is told, and the guard lifts.
+			rt.hub().markNoChannel(req.TargetSessionID)
+			rt.hub().withdraw(req.TargetSessionID, req.ID)
+			rt.failTrial(ctx, client, deps, req, shown, "The open Claude window did not confirm this task before its turn ended (no report), so Share2Us stopped waiting. It may not have run; it was not sent again, to avoid running it twice. Send it again if needed.")
+			return
+		}
+	}
+	rt.awaitChannelResult(ctx, client, deps, req, shown, result, waited, waitingReported)
+}
+
+// failTrial ends a trial request that did not confirm, telling the sender why.
+func (rt *Runtime) failTrial(ctx context.Context, client AgentClient, deps Deps, req clicore.AgentRequest, shown, why string) {
+	deps.logf("agent-bridge: channel request %s ended unconfirmed: %s", req.ID, why)
+	_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
+		Target: req.TargetSessionID, Mode: "delivered", Prompt: shown, Status: "failed"})
+	_ = client.AgentReportResult(ctx, req.ID, "failed", why)
 }
 
 // channelStartWait is how long a window's first channel delivery has to start a turn.
@@ -1038,25 +1071,32 @@ var channelsOffFor = 24 * time.Hour
 type trialOutcome int
 
 const (
-	trialMaybe   trialOutcome = iota // some activity, or the request ended: treat the prompt as possibly running
-	trialDropped                     // no sign of it at all within channelStartWait
-	trialStopped                     // the daemon is stopping
+	trialConfirmed trialOutcome = iota // its report came, or it ended another way: the normal wait takes over
+	trialDropped                       // no sign of it at all within channelStartWait
+	trialAbandoned                     // a turn ended without its report and the window is idle
+	trialStopped                       // the daemon is stopping
 )
 
-// channelTrial watches a trial channel delivery (the window has not shown its channel works) for channelStartWait.
-// Only this request's report proves the window (report marks it); any other activity (the session turning busy, a hook
-// or tool call from its Claude process) may be the owner's own turn, so it only rules out "dropped".
-func (rt *Runtime) channelTrial(ctx context.Context, runner AgentRunner, session, requestID string, pickedAt time.Time) trialOutcome {
-	deadline := time.Now().Add(channelStartWait)
+// channelTrial watches an unconfirmed trial delivery (the window has not shown its channel works). Only this request's
+// report confirms it (report then proves the window). Activity (the session turning busy, a hook or tool call, a turn
+// ending) may be the owner's own turn, so it proves nothing, but it rules out "dropped". The guard holds while that
+// runs; once a turn has ended without the report and the window is idle, the trial is abandoned, so the owner's own
+// work is guarded for at most that turn.
+func (rt *Runtime) channelTrial(ctx context.Context, runner AgentRunner, session, requestID string, since time.Time) trialOutcome {
+	quietUntil := since.Add(channelStartWait)
 	for {
 		if ctx.Err() != nil {
 			return trialStopped
 		}
-		if rt.hub().hasReport(requestID) || !rt.hub().requestActive(requestID) ||
-			rt.hub().activeSince(session, pickedAt) || sessionBusy(ctx, runner, session) {
-			return trialMaybe
+		if rt.hub().hasReport(requestID) || !rt.hub().requestActive(requestID) {
+			return trialConfirmed
 		}
-		if !time.Now().Before(deadline) {
+		turns := rt.hub().turnsWithoutReport(requestID)
+		busy := sessionBusy(ctx, runner, session)
+		if turns > 0 && !busy && sessionIdle(ctx, runner, session) {
+			return trialAbandoned
+		}
+		if turns == 0 && !busy && !rt.hub().activeSince(session, since) && !time.Now().Before(quietUntil) {
 			return trialDropped
 		}
 		select {
