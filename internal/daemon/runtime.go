@@ -167,6 +167,8 @@ type Runtime struct {
 	idleMu        sync.Mutex
 	parkMu        sync.Mutex                // guards parked
 	parked        map[string]bool           // hops waiting here that have not started (hopheld.go)
+	parkedNonce   map[string]string         // sender|nonce -> the waiting hop's request id
+	hopFile       map[string]string         // request id -> where its file was placed
 	idleCheck     func(session string) bool // set by the agent bridge: is a session idle (its turn over)
 	// zellij is the terminal driver for guarded live delivery. Tests install a
 	// fake before first use; production constructs the system driver lazily.
@@ -253,6 +255,7 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	restoredHolds := rt.hub().restore(saved.Holds, processAlive, processStartTime)
 	// Open windows keep their guard registration and channel proof, so live delivery works right after a restart.
 	restoredReady := rt.hub().restoreReady(saved.Ready, processAlive, processStartTime)
+	rt.hub().restoreChannelsOff(saved.ChannelsOffUntil)
 
 	// Single-instance lock + control endpoint. Binding it is the lock.
 	closer, err := daemonctl.Listen(rt.control())

@@ -528,6 +528,7 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 		return
 	}
 	var env InjectEnvelope
+	heldFile := "" // a handed-back hop's file, placed when it first arrived
 	if req.Kind == "channel" {
 		// An @mention in a sharenet project (ADR-053): no sending device to verify; the server
 		// vouches for the author, and the prompt is the message the project's members see.
@@ -554,6 +555,14 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 			_ = client.AgentReportResult(ctx, req.ID, "failed", "the receiving device cannot verify who sent this, so it will not run it")
 			return
 		}
+		if other := rt.nonceParkedBy(req); other != "" && other != req.ID {
+			// The same signed hop still waits here under another request: a held nonce is accepted again only
+			// for the hand-back after a restart, never beside its first copy.
+			deps.logf("agent-bridge: refusing inject %s: its hop already waits here as %s", req.ID, other)
+			_ = client.AgentReportResult(ctx, req.ID, "failed", "refused by the receiving device: "+ErrHopReplayed.Error())
+			return
+		}
+		heldFile = deps.SenderPins.HeldFile(req) // read before VerifyDelivered takes the hop off the held list
 		if verr := deps.SenderPins.VerifyDelivered(req, deps.DeviceSessionID, time.Now()); verr != nil {
 			deps.logf("agent-bridge: refusing inject %s from %s: %v", req.ID, req.SenderDeviceID, verr)
 			rt.notify("Share2Us", "Refused a prompt that could not be verified as coming from its sender")
@@ -650,7 +659,10 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 			return
 		}
 		var ciphertext io.Reader
-		if deps.AgentFiles != nil && env.SenderLANFingerprint != "" {
+		reuse := heldFileUsable(heldFile) // handed back after a restart: its file is already in the inbox
+		if reuse {
+			// nothing to fetch
+		} else if deps.AgentFiles != nil && env.SenderLANFingerprint != "" {
 			staged, found, serr := deps.AgentFiles.open(req.Nonce, env.SenderLANFingerprint)
 			if serr != nil {
 				deps.logf("agent-bridge: read staged file for %s: %v", req.ID, serr)
@@ -663,7 +675,7 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 				ciphertext = staged
 			}
 		}
-		if ciphertext == nil {
+		if ciphertext == nil && !reuse {
 			if deps.DownloadContent == nil {
 				_ = client.AgentReportResult(ctx, req.ID, "failed", "the receiving device cannot download the attached file")
 				return
@@ -676,16 +688,21 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 			}
 			ciphertext = bytes.NewReader(remote)
 		}
-		ck, kerr := deps.OpenContentKey(req.SealedFileKey)
-		if kerr != nil {
-			_ = client.AgentReportResult(ctx, req.ID, "failed", "could not decrypt the attached file key")
-			return
+		path := heldFile
+		if !reuse {
+			ck, kerr := deps.OpenContentKey(req.SealedFileKey)
+			if kerr != nil {
+				_ = client.AgentReportResult(ctx, req.ID, "failed", "could not decrypt the attached file key")
+				return
+			}
+			placed, perr := placeInjectedFileFromReader(cwd, env.FileName, ciphertext, ck)
+			if perr != nil {
+				_ = client.AgentReportResult(ctx, req.ID, "failed", "could not write the attached file")
+				return
+			}
+			path = placed
 		}
-		path, perr := placeInjectedFileFromReader(cwd, env.FileName, ciphertext, ck)
-		if perr != nil {
-			_ = client.AgentReportResult(ctx, req.ID, "failed", "could not write the attached file")
-			return
-		}
+		rt.noteHopFile(req.ID, path)
 		filePath = path
 		prompt = prompt + "\n\n(A file for this task was placed at " + path + ".)"
 	}
@@ -982,15 +999,27 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 		if err := rt.hopStarting(deps, req); err != nil {
 			deps.logf("agent-bridge: could not record that %s started: %v", req.ID, err)
 		}
-		if trial && !rt.channelStarted(ctx, runner, req.TargetSessionID, req.ID, pickedAt) {
-			// This window's Claude took the prompt off the channel but started no turn: its channels are off (an
-			// organisation policy, an older Claude). Do not use the channel for this process again; the hop waits
-			// for the window instead (typed delivery, or a run once it is closed).
-			rt.hub().markNoChannel(req.TargetSessionID)
-			rt.hub().withdraw(req.TargetSessionID, req.ID)
-			deps.logf("agent-bridge: session %s did not start channel request %s within %s; its channel is not used again, waiting for the window instead", req.TargetSessionID, req.ID, channelStartWait)
-			rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, false, waitingReported)
-			return
+		if trial {
+			switch rt.channelTrial(ctx, runner, req.TargetSessionID, req.ID, pickedAt) {
+			case trialStopped:
+				// The daemon is stopping: the hold stays saved and the next daemon attaches to it (guardpersist.go).
+				return
+			case trialDropped:
+				// Nothing at all happened: the window stayed idle, its Claude called no hook or tool, and the agent
+				// did not report. That is how Claude treats a channel its organisation blocks: "inbound messages will
+				// be silently dropped" (verified 2026-12-18, Claude Code 2.1.352). The prompt never reached the
+				// session, so it is not started: it waits for the window instead (typed delivery, or a run once the
+				// window is closed), and the channel is not tried again here for channelsOffFor.
+				rt.hub().markNoChannel(req.TargetSessionID)
+				rt.hub().noteChannelsOff(time.Now().Add(channelsOffFor))
+				rt.hub().withdraw(req.TargetSessionID, req.ID)
+				deps.logf("agent-bridge: session %s showed no sign of channel request %s within %s (Claude channels look off here); waiting for the window instead", req.TargetSessionID, req.ID, channelStartWait)
+				rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, false, waitingReported)
+				return
+			}
+			// trialMaybe: something happened. It may be the owner's own turn, so it proves nothing, but the prompt
+			// may be running: it stays a guarded channel request until its report (which proves the window) or its
+			// deadline, and is never delivered another way.
 		}
 		rt.awaitChannelResult(ctx, client, deps, req, shown, result, waited, waitingReported)
 	}()
@@ -1002,27 +1031,37 @@ var channelStartWait = 60 * time.Second
 // channelStartPoll is how often that is checked.
 var channelStartPoll = 2 * time.Second
 
-// channelStarted waits for a trial channel delivery (the window has not shown its channel works) to start a turn: the
-// idle session turns busy, its Claude process calls a hook or tool, or the agent reports. On success the window is
-// proven and later deliveries skip the trial. False when none of that happens within channelStartWait, or the
-// request ended meanwhile (it was then not running in this window either).
-func (rt *Runtime) channelStarted(ctx context.Context, runner AgentRunner, session, requestID string, pickedAt time.Time) bool {
+// channelsOffFor: after a window drops a trial channel delivery, unproven windows on this machine get no channel
+// trial for this long (a channel block is an account or organisation setting, so it applies to the other windows too).
+var channelsOffFor = 24 * time.Hour
+
+type trialOutcome int
+
+const (
+	trialMaybe   trialOutcome = iota // some activity, or the request ended: treat the prompt as possibly running
+	trialDropped                     // no sign of it at all within channelStartWait
+	trialStopped                     // the daemon is stopping
+)
+
+// channelTrial watches a trial channel delivery (the window has not shown its channel works) for channelStartWait.
+// Only this request's report proves the window (report marks it); any other activity (the session turning busy, a hook
+// or tool call from its Claude process) may be the owner's own turn, so it only rules out "dropped".
+func (rt *Runtime) channelTrial(ctx context.Context, runner AgentRunner, session, requestID string, pickedAt time.Time) trialOutcome {
 	deadline := time.Now().Add(channelStartWait)
 	for {
-		// Evidence first: a quick turn may report and end before the first check.
-		if rt.hub().activeSince(session, pickedAt) || rt.hub().hasReport(requestID) || sessionBusy(ctx, runner, session) {
-			rt.hub().markProven(session)
-			return true
+		if ctx.Err() != nil {
+			return trialStopped
 		}
-		if !rt.hub().requestActive(requestID) {
-			return false
+		if rt.hub().hasReport(requestID) || !rt.hub().requestActive(requestID) ||
+			rt.hub().activeSince(session, pickedAt) || sessionBusy(ctx, runner, session) {
+			return trialMaybe
 		}
 		if !time.Now().Before(deadline) {
-			return false
+			return trialDropped
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return trialStopped
 		case <-time.After(channelStartPoll):
 		}
 	}

@@ -63,6 +63,8 @@ type holdsFile struct {
 	Holds []savedHold   `json:"holds,omitempty"`
 	Ended []restoredEnd `json:"ended,omitempty"`
 	Ready []savedReady  `json:"ready,omitempty"`
+	// ChannelsOffUntil: a window here dropped a trial channel delivery (channels blocked); no trials until then.
+	ChannelsOffUntil time.Time `json:"channels_off_until,omitzero"`
 }
 
 // bridgelessGrace bounds restored holds when the agent bridge never asks the server for its tasks back (it is off,
@@ -88,7 +90,7 @@ func saveChannelHolds(f holdsFile) error {
 	if err != nil {
 		return err
 	}
-	if len(f.Holds) == 0 && len(f.Ended) == 0 && len(f.Ready) == 0 {
+	if len(f.Holds) == 0 && len(f.Ended) == 0 && len(f.Ready) == 0 && !time.Now().Before(f.ChannelsOffUntil) {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -209,6 +211,9 @@ func (h *channelHub) saveLocked() {
 		f.Ready = append(f.Ready, savedReady{Session: session, PID: pid, PIDStart: h.guardStart[session],
 			Proven: h.proven[session], NoChannel: h.noChannel[session] == pid})
 	}
+	if time.Now().Before(h.channelsOffUntil) {
+		f.ChannelsOffUntil = h.channelsOffUntil
+	}
 	h.persist(f)
 }
 
@@ -231,6 +236,19 @@ func (h *channelHub) restoreEnded(ended []restoredEnd) {
 func (h *channelHub) restoreReady(ready []savedReady, alive func(int) bool, start func(int) (uint64, bool)) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.restoreReadyLocked(ready, alive, start)
+}
+
+// restoreChannelsOff puts back the machine-wide "channels look off" mark.
+func (h *channelHub) restoreChannelsOff(until time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if until.After(h.channelsOffUntil) {
+		h.channelsOffUntil = until
+	}
+}
+
+func (h *channelHub) restoreReadyLocked(ready []savedReady, alive func(int) bool, start func(int) (uint64, bool)) int {
 	n := 0
 	for _, r := range ready {
 		if r.Session == "" || r.PID <= 1 || r.PIDStart == 0 || !alive(r.PID) {

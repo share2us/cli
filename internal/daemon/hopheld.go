@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"os"
 	"time"
 
 	clicore "github.com/share2us/cli-core"
@@ -23,9 +24,16 @@ func (rt *Runtime) parkHop(deps Deps, req clicore.AgentRequest) {
 		rt.parked = map[string]bool{}
 	}
 	rt.parked[req.ID] = true
+	if key := nonceKey(req); key != "" {
+		if rt.parkedNonce == nil {
+			rt.parkedNonce = map[string]string{}
+		}
+		rt.parkedNonce[key] = req.ID
+	}
+	file := rt.hopFile[req.ID]
 	rt.parkMu.Unlock()
 	if deps.SenderPins != nil {
-		if err := deps.SenderPins.MarkHeld(req, time.Now()); err != nil {
+		if err := deps.SenderPins.MarkHeld(req, time.Now(), file); err != nil {
 			deps.logf("agent-bridge: could not record that %s waits here (a restart would fail it): %v", req.ID, err)
 		}
 	}
@@ -34,7 +42,7 @@ func (rt *Runtime) parkHop(deps Deps, req clicore.AgentRequest) {
 // hopStarting is called right before req starts. An error means it must not start: the store still lists it as held,
 // so after a restart its hand-back would be accepted and it could run twice.
 func (rt *Runtime) hopStarting(deps Deps, req clicore.AgentRequest) error {
-	rt.unpark(req.ID)
+	rt.unpark(req)
 	if deps.SenderPins == nil {
 		return nil
 	}
@@ -43,16 +51,45 @@ func (rt *Runtime) hopStarting(deps Deps, req clicore.AgentRequest) error {
 
 // hopSettled ends a waiting hop that will not start (cancelled, expired).
 func (rt *Runtime) hopSettled(deps Deps, req clicore.AgentRequest) {
-	rt.unpark(req.ID)
+	rt.unpark(req)
+	rt.parkMu.Lock()
+	delete(rt.hopFile, req.ID)
+	rt.parkMu.Unlock()
 	if deps.SenderPins != nil {
 		_ = deps.SenderPins.MarkStarted(req, time.Now())
 	}
 }
 
-func (rt *Runtime) unpark(id string) {
+func (rt *Runtime) unpark(req clicore.AgentRequest) {
 	rt.parkMu.Lock()
-	delete(rt.parked, id)
+	delete(rt.parked, req.ID)
+	if key := nonceKey(req); key != "" && rt.parkedNonce[key] == req.ID {
+		delete(rt.parkedNonce, key)
+	}
 	rt.parkMu.Unlock()
+}
+
+// noteHopFile remembers where req's file was placed, so a parked hop's hand-back can reuse it.
+func (rt *Runtime) noteHopFile(id, path string) {
+	rt.parkMu.Lock()
+	defer rt.parkMu.Unlock()
+	if rt.hopFile == nil {
+		rt.hopFile = map[string]string{}
+	}
+	rt.hopFile[id] = path
+}
+
+// nonceParkedBy is the request id of the hop waiting here with req's sender and nonce ("" when none). A held nonce is
+// accepted again only for a hand-back after a restart: while its first copy still waits here, another request
+// carrying the same signed hop is a replay.
+func (rt *Runtime) nonceParkedBy(req clicore.AgentRequest) string {
+	key := nonceKey(req)
+	if key == "" {
+		return ""
+	}
+	rt.parkMu.Lock()
+	defer rt.parkMu.Unlock()
+	return rt.parkedNonce[key]
 }
 
 // hopParked reports whether req already waits in this daemon: a second hand-over of it is not a new task.
@@ -60,4 +97,13 @@ func (rt *Runtime) hopParked(id string) bool {
 	rt.parkMu.Lock()
 	defer rt.parkMu.Unlock()
 	return rt.parked[id]
+}
+
+// heldFileUsable reports whether a held hop's placed file is still there to hand to the session again.
+func heldFileUsable(path string) bool {
+	if path == "" {
+		return false
+	}
+	st, err := os.Lstat(path)
+	return err == nil && st.Mode().IsRegular()
 }

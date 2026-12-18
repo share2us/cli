@@ -71,7 +71,14 @@ type senderStore struct {
 	// Held lists seen hops that were accepted but have not started yet: they wait on this machine (for a busy or
 	// open window, or for a channel to take them). A restart loses that wait and the server hands them back; one
 	// listed here is accepted once more instead of being refused as a replay. Started hops are never listed.
-	Held map[string]time.Time `json:"held,omitempty"`
+	Held map[string]heldHop `json:"held,omitempty"`
+}
+
+// heldHop is a waiting hop's entry: when it was parked, and the file it brought, already placed in the session's
+// inbox (a LAN-staged file is gone after the first handling, so the hand-back reuses this one).
+type heldHop struct {
+	At   time.Time `json:"at"`
+	File string    `json:"file,omitempty"`
 }
 
 // SenderPins is the on-disk store of pinned sender keys and seen nonces. It is
@@ -101,7 +108,7 @@ func NewSenderPins() (*SenderPins, error) {
 }
 
 func (s *SenderPins) load() (senderStore, error) {
-	st := senderStore{Version: 1, Pinned: map[string]pinnedSender{}, Seen: map[string]time.Time{}, Held: map[string]time.Time{}}
+	st := senderStore{Version: 1, Pinned: map[string]pinnedSender{}, Seen: map[string]time.Time{}, Held: map[string]heldHop{}}
 	raw, err := os.ReadFile(s.path)
 	if os.IsNotExist(err) {
 		return st, nil
@@ -121,7 +128,7 @@ func (s *SenderPins) load() (senderStore, error) {
 		st.Seen = map[string]time.Time{}
 	}
 	if st.Held == nil {
-		st.Held = map[string]time.Time{}
+		st.Held = map[string]heldHop{}
 	}
 	return st, nil
 }
@@ -229,21 +236,42 @@ func (s *SenderPins) VerifyDelivered(req clicore.AgentRequest, selfDeviceID stri
 
 // MarkHeld records that an accepted hop waits on this machine without having started, so the server may hand it back
 // after a restart (VerifyDelivered then accepts it once more). Unsigned hops have no nonce and need nothing.
-func (s *SenderPins) MarkHeld(req clicore.AgentRequest, now time.Time) error {
-	return s.setHeld(req, now, true)
+func (s *SenderPins) MarkHeld(req clicore.AgentRequest, now time.Time, file string) error {
+	return s.setHeld(req, now, true, file)
+}
+
+// HeldFile is the inbox path a held hop's file was placed at ("" when none, or the hop is not held).
+func (s *SenderPins) HeldFile(req clicore.AgentRequest) string {
+	if req.Nonce == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.load()
+	if err != nil {
+		return ""
+	}
+	return st.Held[nonceKey(req)].File
+}
+
+func nonceKey(req clicore.AgentRequest) string {
+	if req.Nonce == "" {
+		return ""
+	}
+	return req.SenderDeviceID + "|" + req.Nonce
 }
 
 // MarkStarted records that a hop is about to start (be typed, delivered or run): from now on a copy is a replay. It
 // must succeed before the hop starts; a hop still listed as held could otherwise run twice after a restart.
 func (s *SenderPins) MarkStarted(req clicore.AgentRequest, now time.Time) error {
-	return s.setHeld(req, now, false)
+	return s.setHeld(req, now, false, "")
 }
 
-func (s *SenderPins) setHeld(req clicore.AgentRequest, now time.Time, held bool) error {
+func (s *SenderPins) setHeld(req clicore.AgentRequest, now time.Time, held bool, file string) error {
 	if req.Nonce == "" {
 		return nil
 	}
-	key := req.SenderDeviceID + "|" + req.Nonce
+	key := nonceKey(req)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, err := s.load()
@@ -253,11 +281,11 @@ func (s *SenderPins) setHeld(req clicore.AgentRequest, now time.Time, held bool)
 	if _, seen := st.Seen[key]; !seen {
 		return nil // never accepted here (or aged out): nothing to mark
 	}
-	if _, was := st.Held[key]; was == held {
+	if cur, was := st.Held[key]; was == held && (!held || cur.File == file) {
 		return nil
 	}
 	if held {
-		st.Held[key] = now
+		st.Held[key] = heldHop{At: now, File: file}
 	} else {
 		delete(st.Held, key)
 	}

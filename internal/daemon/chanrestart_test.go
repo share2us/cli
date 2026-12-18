@@ -4,7 +4,11 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -99,23 +103,29 @@ func TestUnprovenWindowGetsTrialChannelDelivery(t *testing.T) {
 	if got := runtime.hub().poll("win-1", 123); len(got) != 1 || got[0].RequestID != "first" {
 		t.Fatalf("the unproven window got no trial delivery: %v", got)
 	}
-	waitUntil(t, "the window to be proven", func() bool { ok, trial := runtime.hub().channelUsable("win-1"); return ok && !trial })
+	waitUntil(t, "the request to be guarded and waiting", func() bool { s, _ := c.last(); return s == "waiting" })
+	if _, trial := runtime.hub().channelUsable("win-1"); !trial {
+		t.Fatal("a busy window proved the channel: it may be the owner's own turn")
+	}
 	if !runtime.hub().report("first", "done here") {
 		t.Fatal("report refused")
 	}
 	runtime.hub().turnEnded("win-1")
 	waitUntil(t, "the result", func() bool { s, _ := c.last(); return s == "done" })
+	if ok, trial := runtime.hub().channelUsable("win-1"); !ok || trial {
+		t.Fatal("the request's own report did not prove the window")
+	}
 	if r.ran() != 0 {
 		t.Fatalf("the request also ran headless (%d)", r.ran())
 	}
 	waitHolding(t, runtime)
 }
 
-// A tool call from the window's Claude process proves the trial even when its status still says available.
-func TestTrialChannelDeliveryStartedByToolCall(t *testing.T) {
+// Activity from the window during a trial may be the owner's own turn: it proves nothing, but the prompt may be
+// running, so the request stays a guarded channel request (never dropped, never delivered another way).
+func TestOwnerActivityDuringTrialProvesNothing(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	shortTrial(t)
-	channelStartWait = 2 * time.Second
 	dir := t.TempDir()
 	if _, _, err := BindSession(dir, "claude", "", "win-1"); err != nil {
 		t.Fatal(err)
@@ -133,11 +143,55 @@ func TestTrialChannelDeliveryStartedByToolCall(t *testing.T) {
 		t.Fatalf("no trial delivery: %v", got)
 	}
 	time.Sleep(10 * time.Millisecond)
-	runtime.hub().noteActivity("win-1", 999) // another process: not evidence
-	runtime.hub().noteActivity("win-1", 123)
-	waitUntil(t, "the window to be proven", func() bool { ok, trial := runtime.hub().channelUsable("win-1"); return ok && !trial })
+	runtime.hub().noteActivity("win-1", 123) // a tool call: perhaps the owner's
+	time.Sleep(3 * channelStartWait)
+	if active, _ := runtime.hub().guarded("win-1"); !active {
+		t.Fatal("the possibly running request lost its guard")
+	}
+	if ok, trial := runtime.hub().channelUsable("win-1"); !ok || !trial {
+		t.Fatalf("activity changed the window's channel state (ok=%v trial=%v)", ok, trial)
+	}
+	if runtime.hopParked("first") || r.ran() != 0 {
+		t.Fatal("the request taken by the channel was set up for another delivery")
+	}
 	cancel()
 	waitHolding(t, runtime)
+}
+
+// A daemon stopping during a trial keeps the hold as it is (saved, adopted after the restart): the window is not
+// marked as dropping channel messages, and the hop is not parked for another delivery.
+func TestDaemonStoppingDuringTrialKeepsTheHold(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	shortTrial(t)
+	channelStartWait = time.Hour
+	dir := t.TempDir()
+	if _, _, err := BindSession(dir, "claude", "", "win-1"); err != nil {
+		t.Fatal(err)
+	}
+	r := &safeSessions{f: &sessionFake{discovered: []DiscoveredSession{{SessionID: "win-1", Tool: "claude", Project: dir, Live: true}},
+		statuses: []string{"available"}, heldFor: 1 << 30}}
+	c := &lockedClient{}
+	runtime := rt()
+	runtime.hub().poll("win-1", 123)
+	runtime.hub().markGuardReady("win-1", 123)
+	ctx, cancel := context.WithCancel(t.Context())
+	runtime.handleInject(ctx, c, r, keyedDeps(), signedReq(t, clicore.AgentRequest{ID: "first", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "go"}))
+	if got := runtime.hub().poll("win-1", 123); len(got) != 1 {
+		t.Fatalf("no trial delivery: %v", got)
+	}
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	waitHolding(t, runtime)
+	if !runtime.hub().requestActive("first") {
+		t.Fatal("the hold was dropped while stopping")
+	}
+	runtime.hub().poll("win-1", 123)
+	if ok, _ := runtime.hub().channelUsable("win-1"); !ok {
+		t.Fatal("stopping marked the window as dropping channel messages")
+	}
+	if runtime.hopParked("first") {
+		t.Fatal("stopping parked the taken hop for another delivery")
+	}
 }
 
 // A window whose Claude takes the prompt off the channel but starts no turn (channels off by policy) is not used
@@ -164,6 +218,12 @@ func TestTrialChannelDeliveryThatNeverStartsFallsBack(t *testing.T) {
 	}
 	waitUntil(t, "the trial to fail", func() bool { ok, _ := runtime.hub().channelUsable("win-1"); return !ok })
 	waitUntil(t, "the hop to wait for the window", func() bool { return runtime.hopParked("first") })
+	// Channels are blocked for the account, so other windows here get no trial either for a while.
+	runtime.hub().markGuardReady("win-9", 777)
+	runtime.hub().poll("win-9", 777)
+	if ok, _ := runtime.hub().channelUsable("win-9"); ok {
+		t.Fatal("another window was offered a trial right after one was dropped")
+	}
 	if active, _ := runtime.hub().guarded("win-1"); active {
 		t.Fatal("the failed trial still guards the window")
 	}
@@ -305,6 +365,98 @@ func TestSecondHandOverOfWaitingHopIsIgnored(t *testing.T) {
 	waitHolding(t, runtime)
 }
 
+// While a hop waits here, another request carrying the same signed hop (same sender and nonce) is a replay: the held
+// nonce is accepted again only for the hand-back after a restart.
+func TestSameHopUnderAnotherRequestIsRefusedWhileItWaits(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	pollEvery := injectHoldPoll
+	injectHoldPoll = 5 * time.Millisecond
+	t.Cleanup(func() { injectHoldPoll = pollEvery })
+	dir := t.TempDir()
+	if _, _, err := BindSession(dir, "claude", "", "win-1"); err != nil {
+		t.Fatal(err)
+	}
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "held", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "go"})
+	runtime := rt()
+	c := &lockedClient{}
+	open := &safeSessions{f: &sessionFake{discovered: []DiscoveredSession{{SessionID: "win-1", Tool: "claude", Project: dir, Live: true, Status: "busy"}}, heldFor: 1 << 30}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runtime.handleInject(ctx, c, open, deps, req)
+	waitUntil(t, "the hop to wait", func() bool { return runtime.hopParked("held") })
+	copyReq := req
+	copyReq.ID = "copy"
+	c2 := &lockedClient{}
+	runtime.handleInject(ctx, c2, open, deps, copyReq)
+	if s, text := c2.last(); s != "failed" || !strings.Contains(text, "already been delivered once") {
+		t.Fatalf("the copy was accepted beside the waiting hop: %s %q", s, text)
+	}
+	if !runtime.hopParked("held") {
+		t.Fatal("the original stopped waiting")
+	}
+	cancel()
+	waitHolding(t, runtime)
+}
+
+// A waiting hop's file came over the LAN, and the stage is consumed on first handling. Its hand-back after a restart
+// reuses the file already in the inbox: no download (the relay has no copy), and no second copy.
+func TestHandedBackHopReusesItsPlacedFile(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	pollEvery := injectHoldPoll
+	injectHoldPoll = 5 * time.Millisecond
+	t.Cleanup(func() { injectHoldPoll = pollEvery })
+	dir := t.TempDir()
+	if _, _, err := BindSession(dir, "claude", "", "win-1"); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := newAgentFileStage(filepath.Join(t.TempDir(), "pending"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck, err := clicore.NewContentKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var encrypted bytes.Buffer
+	if err := clicore.EncryptStream(&encrypted, bytes.NewReader([]byte("direct bytes")), ck); err != nil {
+		t.Fatal(err)
+	}
+	deps := keyedDeps()
+	deps.AgentFiles = stage
+	deps.OpenContentKey = func(string) ([]byte, error) { return ck, nil }
+	deps.DownloadContent = func(context.Context, string) ([]byte, error) { return nil, errors.New("no relay object") }
+	req := signedReq(t, clicore.AgentRequest{ID: "lan", Tool: "claude", TargetSessionID: "win-1",
+		SealedPrompt: `{"prompt":"read it","file_name":"note.txt","sender_lan_fingerprint":"` + testStageFingerprint + `"}`,
+		HasFile:      true, SealedFileKey: "sealed-key"})
+	if err := stage.reserve(req.Nonce, testStageFingerprint, int64(encrypted.Len())); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stage.dir, req.Nonce), encrypted.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first := rt()
+	open := &safeSessions{f: &sessionFake{discovered: []DiscoveredSession{{SessionID: "win-1", Tool: "claude", Project: dir, Live: true, Status: "busy"}}, heldFor: 1 << 30}}
+	ctx1, stop1 := context.WithCancel(t.Context())
+	first.handleInject(ctx1, &lockedClient{}, open, deps, req)
+	waitUntil(t, "the hop to wait", func() bool { return first.hopParked("lan") })
+	stop1()
+	waitHolding(t, first)
+
+	second := rt()
+	c2 := &lockedClient{}
+	closed := &safeSessions{f: &sessionFake{discovered: []DiscoveredSession{{SessionID: "win-1", Tool: "claude", Project: dir}}}}
+	second.handleInject(t.Context(), c2, closed, deps, req)
+	waitUntil(t, "a final status", func() bool { s, _ := c2.last(); return s == "done" || s == "failed" })
+	if s, text := c2.last(); s != "done" || closed.ran() != 1 {
+		t.Fatalf("handed-back hop with a LAN file: %s %q ran=%d", s, text, closed.ran())
+	}
+	entries, _ := os.ReadDir(filepath.Join(dir, ".s2u-inbox"))
+	if len(entries) != 1 {
+		t.Fatalf("inbox = %v, want the one placed file", entries)
+	}
+}
+
 func TestHeldNonceIsAcceptedOnce(t *testing.T) {
 	deps := keyedDeps()
 	pins := deps.SenderPins
@@ -313,7 +465,7 @@ func TestHeldNonceIsAcceptedOnce(t *testing.T) {
 	if err := pins.VerifyDelivered(req, self, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := pins.MarkHeld(req, now); err != nil {
+	if err := pins.MarkHeld(req, now, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := pins.VerifyDelivered(req, self, now); err != nil {
@@ -322,7 +474,7 @@ func TestHeldNonceIsAcceptedOnce(t *testing.T) {
 	if err := pins.VerifyDelivered(req, self, now); err != ErrHopReplayed {
 		t.Fatalf("held hop accepted twice: %v", err)
 	}
-	if err := pins.MarkHeld(req, now); err != nil {
+	if err := pins.MarkHeld(req, now, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := pins.MarkStarted(req, now); err != nil {
@@ -333,7 +485,7 @@ func TestHeldNonceIsAcceptedOnce(t *testing.T) {
 	}
 	// A nonce never seen here cannot be marked held (so it cannot skip the first check either).
 	other := signedReq(t, clicore.AgentRequest{ID: "m", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "go"})
-	if err := pins.MarkHeld(other, now); err != nil {
+	if err := pins.MarkHeld(other, now, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := pins.VerifyDelivered(other, self, now); err != nil {
@@ -398,7 +550,8 @@ func TestWindowReadinessSurvivesRestart(t *testing.T) {
 	h.enablePersist(rec.save)
 	h.markGuardReady("win-1", 123)
 	h.markGuardReady("win-2", 124)
-	h.markProven("win-1")
+	h.poll("win-1", 123)
+	proveReportTool(t, h, "win-1")
 	h.markNoChannel("win-2")
 	saved := rec.get().Ready
 	if len(saved) != 2 {
