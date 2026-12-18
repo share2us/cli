@@ -169,7 +169,8 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		}
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
-		rt.hopNotStarted(deps, req) // the paste failed and is retried from the wait, as before
+		// The paste failed and is retried from the wait, as before. It stays started: part of it may have reached
+		// the input, so after a restart a copy is refused rather than typed again.
 		return false
 	}
 	rt.notify("Share2Us", fmt.Sprintf("A prompt reached your open %s input (%d/%d typed deliveries this hour)", req.Tool, count, typedDeliveryCap))

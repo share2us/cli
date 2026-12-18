@@ -496,3 +496,70 @@ func TestRefusedHeadlessRunStaysHeld(t *testing.T) {
 		t.Fatalf("the hand-back of a refused headless run was refused: %v", err)
 	}
 }
+
+// A held hop is accepted back only while its wait could still be running: one held longer than that was cancelled
+// or expired while this machine was off, and its copy is a replay.
+func TestStaleHeldHopIsAReplay(t *testing.T) {
+	deps := keyedDeps()
+	pins := deps.SenderPins
+	req := signedReq(t, clicore.AgentRequest{ID: "old", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "go"})
+	then := time.Now().Add(-heldHopMaxAge - time.Hour)
+	if err := pins.VerifyDelivered(req, self, then); err != nil {
+		t.Fatal(err)
+	}
+	if err := pins.MarkHeld(req, then, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := pins.VerifyDelivered(req, self, time.Now()); err != ErrHopReplayed {
+		t.Fatalf("a hop held past its wait was accepted: %v", err)
+	}
+}
+
+// A request adopted after a restart was picked up and may have run: if the old daemon stopped before recording that,
+// the adopting daemon does, so a later copy is a replay.
+func TestAdoptedHopIsMarkedStarted(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Cleanup(setProcHooks(allAlive, startOf(42)))
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "ad", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "go"})
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.SenderPins.MarkHeld(req, time.Now(), ""); err != nil { // picked, but the old daemon died first
+		t.Fatal(err)
+	}
+	runtime := rt()
+	if n := runtime.hub().restore([]savedHold{{Request: "ad", Session: "win-1", PID: 123, Since: time.Now()}}, allAlive, startOf(42)); n != 1 {
+		t.Fatalf("restored %d", n)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	r := &safeSessions{f: &sessionFake{discovered: []DiscoveredSession{{SessionID: "win-1", Tool: "claude", Live: true}}, heldFor: 1 << 30}}
+	runtime.handleInject(ctx, &lockedClient{}, r, deps, req)
+	cancel()
+	waitHolding(t, runtime)
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != ErrHopReplayed {
+		t.Fatalf("a copy of an adopted hop was accepted: %v", err)
+	}
+}
+
+// A held file is reused only from the inbox of the session's current directory.
+func TestHeldFileReusedOnlyFromTheCurrentInbox(t *testing.T) {
+	dir, other := t.TempDir(), t.TempDir()
+	for _, d := range []string{dir, other} {
+		if err := os.MkdirAll(filepath.Join(d, ".s2u-inbox"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mine, theirs := filepath.Join(dir, ".s2u-inbox", "a.txt"), filepath.Join(other, ".s2u-inbox", "a.txt")
+	for _, f := range []string{mine, theirs} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !heldFileUsable(mine, dir) {
+		t.Fatal("the file in the session's own inbox was not reused")
+	}
+	if heldFileUsable(theirs, dir) || heldFileUsable(filepath.Join(dir, "a.txt"), dir) {
+		t.Fatal("a file outside the session's inbox was reused")
+	}
+}

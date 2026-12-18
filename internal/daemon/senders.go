@@ -58,6 +58,9 @@ var (
 // take to arrive, and the file stays small.
 const seenNonceTTL = 30 * 24 * time.Hour
 
+// heldHopMaxAge bounds a held hop: a wait ends after injectHoldMax (24h), so a hand-back older than that is not one.
+var heldHopMaxAge = 24 * time.Hour
+
 type pinnedSender struct {
 	SigningPublicKey string    `json:"signing_public_key"`
 	PinnedAt         time.Time `json:"pinned_at"`
@@ -156,9 +159,9 @@ func (s *SenderPins) save(st senderStore, now time.Time) error {
 			delete(st.Seen, k)
 		}
 	}
-	for k := range st.Held {
-		if _, ok := st.Seen[k]; !ok {
-			delete(st.Held, k) // its nonce aged out: nothing to hand back any more
+	for k, h := range st.Held {
+		if _, ok := st.Seen[k]; !ok || now.Sub(h.At) > heldHopMaxAge {
+			delete(st.Held, k) // its nonce aged out, or its wait would have expired: nothing to hand back any more
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
@@ -236,7 +239,9 @@ func (s *SenderPins) VerifyDelivered(req clicore.AgentRequest, selfDeviceID stri
 	}
 	seenKey := req.SenderDeviceID + "|" + req.Nonce
 	if _, dup := st.Seen[seenKey]; dup {
-		if _, held := st.Held[seenKey]; !held {
+		if h, held := st.Held[seenKey]; !held || now.Sub(h.At) > heldHopMaxAge {
+			// Never held, or held longer than its wait could last (it was cancelled or expired while this machine
+			// was off): a copy is a replay.
 			return ErrHopReplayed
 		}
 		// It waited here without starting when the daemon stopped, and the server handed it back: accept it this

@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"os"
+	"path/filepath"
 	"time"
 
 	clicore "github.com/share2us/cli-core"
@@ -48,12 +49,14 @@ func (rt *Runtime) parkHop(deps Deps, req clicore.AgentRequest) {
 // hopStarting is called right before req starts. An error means it must not start: the store still lists it as held,
 // so after a restart its hand-back would be accepted and it could run twice.
 func (rt *Runtime) hopStarting(deps Deps, req clicore.AgentRequest) error {
-	rt.unpark(req)
+	// Off the held list on disk first, then out of the parked set: in between, a second hand-over of it is still seen
+	// as waiting here (hopParked, nonceParkedBy) and ignored or refused, never accepted beside it.
 	if deps.SenderPins != nil {
 		if err := deps.SenderPins.MarkStarted(req, time.Now()); err != nil {
 			return err
 		}
 	}
+	rt.unpark(req)
 	rt.parkMu.Lock()
 	if rt.started == nil {
 		rt.started = map[string]bool{}
@@ -128,9 +131,11 @@ func (rt *Runtime) hopParked(id string) bool {
 	return rt.parked[id]
 }
 
-// heldFileUsable reports whether a held hop's placed file is still there to hand to the session again.
-func heldFileUsable(path string) bool {
-	if path == "" {
+// heldFileUsable reports whether a held hop's placed file is still there to hand to the session again: a regular file
+// directly in the inbox of the session's current directory. Otherwise (the session moved, the file is gone) it is
+// fetched and placed again.
+func heldFileUsable(path, cwd string) bool {
+	if path == "" || cwd == "" || filepath.Dir(filepath.Clean(path)) != filepath.Join(cwd, ".s2u-inbox") {
 		return false
 	}
 	st, err := os.Lstat(path)

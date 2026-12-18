@@ -509,6 +509,10 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 	// report instead of delivering it a second time. Nothing is opened or run for it here.
 	if result, ok := rt.hub().adopt(req.ID, req.TargetSessionID); ok {
 		deps.logf("agent-bridge: request %s was still running in session %s after a restart; waiting for its report", req.ID, req.TargetSessionID)
+		if deps.SenderPins != nil && req.Kind != "channel" {
+			// It was picked up (and may have run): if the old daemon stopped before recording that, do it now.
+			_ = deps.SenderPins.MarkStarted(req, time.Now())
+		}
 		rt.holding.Add(1)
 		go func() {
 			defer rt.holding.Add(-1)
@@ -659,7 +663,7 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 			return
 		}
 		var ciphertext io.Reader
-		reuse := heldFileUsable(heldFile) // handed back after a restart: its file is already in the inbox
+		reuse := heldFileUsable(heldFile, cwd) // handed back after a restart: its file is already in the inbox
 		if reuse {
 			// nothing to fetch
 		} else if deps.AgentFiles != nil && env.SenderLANFingerprint != "" {
@@ -995,8 +999,11 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 			}
 			// Picked at the last moment: it is running.
 		case <-ctx.Done():
-			// Unpicked, it is still held on disk; picked, its hold is saved and the next daemon attaches to it.
-			rt.hub().withdrawQueued(req.TargetSessionID, req.ID)
+			// Unpicked, it is still held on disk. Picked, it may run: record that, and its saved hold lets the next
+			// daemon attach to it.
+			if !rt.hub().withdrawQueued(req.TargetSessionID, req.ID) {
+				_ = rt.hopStarting(deps, req)
+			}
 			return
 		}
 		// Taken: from now on a copy is a replay. (Best effort: the saved hold already stops a second run.)
