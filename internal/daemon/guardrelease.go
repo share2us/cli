@@ -76,9 +76,9 @@ func (h *channelHub) dropMoved() int {
 		return 0
 	}
 	if lookup == nil {
-		lookup = func() (map[int]DiscoveredSession, error) { return discoverClaudeProcesses(context.Background()) }
+		lookup = func() (map[int]map[string]bool, error) { return discoverClaudePIDSessions(context.Background()) }
 	}
-	bySession, err := lookup()
+	byPID, err := lookup()
 	if err != nil {
 		return 0
 	}
@@ -88,10 +88,12 @@ func (h *channelHub) dropMoved() int {
 	for session, ids := range h.active {
 		for id := range ids {
 			pid := h.activePID[id]
-			if !h.channel[id] || pid <= 1 {
+			if pid <= 1 {
 				continue
 			}
-			if s, listed := bySession[pid]; listed && s.SessionID != "" && s.SessionID != session {
+			// Only a process listed with sessions, none of them this one, has moved. A typed hop is ended too
+			// (endLocked tells its waiting goroutine why).
+			if sessions, listed := byPID[pid]; listed && len(sessions) > 0 && !sessions[session] {
 				h.endLocked(id, "This session was resumed or restarted before the agent reported a result for the request.")
 				n++
 			}

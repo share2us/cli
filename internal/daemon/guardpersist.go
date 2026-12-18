@@ -168,8 +168,8 @@ func (h *channelHub) saveLocked() {
 	}
 	if h.stopping {
 		for id, old := range h.lastSaved {
-			if _, ok := cur[id]; !ok {
-				cur[id] = old // ended while stopping: keep it for the next daemon
+			if _, ok := cur[id]; !ok && h.keepOnStop[id] {
+				cur[id] = old // ended while stopping and its result never sent: the next daemon finishes it
 			}
 		}
 	}

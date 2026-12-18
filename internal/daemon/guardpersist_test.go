@@ -288,12 +288,12 @@ func TestRequestOfAProcessThatMovedSessionIsDropped(t *testing.T) {
 	t.Cleanup(setProcHooks(allAlive, noStart))
 	h := newChannelHub()
 	moved := false
-	h.procSessions = func() (map[int]DiscoveredSession, error) {
-		sid := "s1"
+	h.procSessions = func() (map[int]map[string]bool, error) {
 		if moved {
-			sid = "s2"
+			return map[int]map[string]bool{111: {"s2": true}, 222: {"s1": true}}, nil
 		}
-		return map[int]DiscoveredSession{111: {SessionID: sid, PID: 111}, 222: {SessionID: "s1", PID: 222}}, nil
+		// Listed twice, the other entry last: still holds s1.
+		return map[int]map[string]bool{111: {"s1": true, "s9": true}, 222: {"s1": true}}, nil
 	}
 	_, result, _ := h.deliver("s1", ChannelDelivery{RequestID: "r1"})
 	h.poll("s1", 111)
@@ -330,7 +330,10 @@ func TestRequeueRetriesTransientErrors(t *testing.T) {
 		final bool
 	}{
 		{&clicore.APIError{Status: 401}, false},
-		{&clicore.APIError{Status: 409}, false},
+		{&clicore.APIError{Status: 409}, true},
+		{&clicore.APIError{Status: 403}, true},
+		{&clicore.APIError{Status: 429}, false},
+		{&clicore.APIError{Status: 500}, false},
 		{&clicore.APIError{Status: 503}, false},
 		{&clicore.APIError{Status: 404}, true},
 		{&clicore.APIError{Status: 501}, true},
@@ -713,4 +716,77 @@ func TestRequeueFinishesBeforeReceiving(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// While stopping, only a hold whose result nobody took stays on disk; one already sent does not come back guarded.
+func TestStoppingKeepsOnlyUnsentResults(t *testing.T) {
+	rec := &holdsRecorder{}
+	h := newChannelHub()
+	h.enablePersist(rec.save)
+	_, r1, _ := h.deliver("s1", ChannelDelivery{RequestID: "sent"})
+	h.poll("s1", 111)
+	h.deliver("s2", ChannelDelivery{RequestID: "unsent"})
+	h.poll("s2", 222)
+	h.stopPersistingRemovals()
+	h.reportFromCaller("sent", "a", 111)
+	h.reportFromCaller("unsent", "b", 222)
+	go func() { <-r1 }() // its waiter is still there and takes it
+	h.mu.Lock()
+	out := h.reported["sent"]
+	r := h.result["sent"]
+	h.mu.Unlock()
+	r <- out
+	for len(r) > 0 {
+		time.Sleep(time.Millisecond)
+	}
+	h.mu.Lock()
+	h.forget("sent")
+	h.mu.Unlock()
+	h.turnEndedForCaller("s2", "", true, 222, "") // nobody reads unsent's result
+	got := rec.get()
+	if len(got) != 1 || got[0].Request != "unsent" {
+		t.Fatalf("saved = %+v, want only the unsent one", got)
+	}
+}
+
+// A typed hop whose process moved to another session ends too, with its reason.
+func TestTypedHopOfAMovedProcessEnds(t *testing.T) {
+	t.Cleanup(setProcHooks(allAlive, noStart))
+	h := newChannelHub()
+	h.procSessions = func() (map[int]map[string]bool, error) { return map[int]map[string]bool{111: {"s2": true}}, nil }
+	_, abort, ok := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "t1"}, 111)
+	if !ok {
+		t.Fatal("refused")
+	}
+	if n := h.dropMoved(); n != 1 {
+		t.Fatalf("ended %d", n)
+	}
+	select {
+	case <-abort:
+	default:
+		t.Fatal("the typed hop was not told")
+	}
+}
+
+// Finished or processless background entries do not keep a session busy; unknown window statuses do.
+func TestFinishedBackgroundEntryDoesNotBlockIdle(t *testing.T) {
+	got, err := parseClaudeAgents([]byte(`[
+		{"pid": 10, "sessionId": "a", "kind": "interactive", "status": "idle"},
+		{"pid": 0, "sessionId": "a", "kind": "background", "state": "completed"},
+		{"pid": 0, "sessionId": "a", "kind": "background", "state": "running"},
+		{"pid": 20, "sessionId": "b", "kind": "interactive", "status": "idle"},
+		{"pid": 21, "sessionId": "b", "kind": "background", "state": "stopped"},
+		{"pid": 30, "sessionId": "c", "kind": "interactive", "status": "idle"},
+		{"pid": 31, "sessionId": "c", "kind": "background", "state": "running"}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idle := map[string]bool{}
+	for _, s := range got {
+		idle[s.SessionID] = s.Idle
+	}
+	if !idle["a"] || !idle["b"] || idle["c"] {
+		t.Fatalf("idle = %v, want a and b", idle)
+	}
 }

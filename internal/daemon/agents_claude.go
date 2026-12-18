@@ -78,10 +78,7 @@ func parseClaudeAgents(out []byte) ([]DiscoveredSession, error) {
 		if strings.TrimSpace(e.SessionID) == "" {
 			continue
 		}
-		// A window reports status; a background entry reports only state.
-		rest := strings.EqualFold(strings.TrimSpace(e.Status), "idle") ||
-			(strings.TrimSpace(e.Status) == "" && strings.EqualFold(strings.TrimSpace(e.State), "idle"))
-		if !rest {
+		if entryBusy(e) {
 			busy[e.SessionID] = true
 		}
 		s := DiscoveredSession{
@@ -122,6 +119,23 @@ func presenceRank(status string) int {
 		return 1
 	}
 	return 0
+}
+
+// entryBusy: an entry shows a turn in progress. A window reports status (only "idle" is at rest); a background entry
+// reports state, and counts only while its process runs in a known working state (a finished or unknown entry, or
+// one with no process, does not keep the session busy).
+func entryBusy(e claudeAgentEntry) bool {
+	if st := strings.ToLower(strings.TrimSpace(e.Status)); st != "" {
+		return st != "idle"
+	}
+	if e.PID <= 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(e.State)) {
+	case "running", "busy", "blocked", "waiting":
+		return true
+	}
+	return false
 }
 
 // claudeStatus is the one mapping from Claude's words to presence (ADR-041 §8).

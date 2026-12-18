@@ -1082,7 +1082,7 @@ func (rt *Runtime) requeueWaiting(ctx context.Context, client AgentClient, deps 
 }
 
 // requeueMaxWait bounds how long receiving waits for the requeue to succeed.
-var requeueMaxWait = 10 * time.Minute
+var requeueMaxWait = 2 * time.Minute
 
 // requeueWaitingOnce makes one attempt; false means it failed in a way worth retrying (the server was not reached).
 func (rt *Runtime) requeueWaitingOnce(ctx context.Context, client AgentClient, deps Deps) bool {
@@ -1096,10 +1096,11 @@ func (rt *Runtime) requeueWaitingOnce(ctx context.Context, client AgentClient, d
 	}
 	deps.logf("agent-bridge: could not ask for waiting hops back: %v", err)
 	var apiErr *clicore.APIError
-	if bridgeRefused(err) || (errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 405 || apiErr.Status == 501)) {
-		// The server answered and never will (an older server without the call, or the bridge is refused): nothing
-		// comes back, so restored holds are not waited for. Anything else (401 while a token refreshes, 5xx, no
-		// network) is retried. Nothing will be handed back, so the hand-over grace starts now.
+	if bridgeRefused(err) || (errors.As(err, &apiErr) && (apiErr.Status == 501 || (apiErr.Status >= 400 && apiErr.Status < 500 &&
+		apiErr.Status != 401 && apiErr.Status != 408 && apiErr.Status != 429))) {
+		// The server answered and will not (an older server without the call, the bridge refused, the device not
+		// allowed): nothing comes back, so receiving starts now and restored holds start their grace. Only a 401
+		// while a token refreshes, 408, 429, 5xx and no network are retried, for at most requeueMaxWait.
 		rt.hub().noteNoHandBack(time.Now())
 		return true
 	}
