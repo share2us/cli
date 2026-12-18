@@ -967,13 +967,10 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 		rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, true, waitingReported)
 		return
 	}
-	// Started before it is queued: once the channel picks it up it may run, and from then on a copy is a replay. If
-	// it is taken back unpicked (below), it never reached Claude and is parked again.
-	if err := rt.hopStarting(deps, req); err != nil {
-		deps.logf("agent-bridge: not delivering %s through the channel: could not record that it started: %v", req.ID, err)
-		rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, false, waitingReported)
-		return
-	}
+	// Queued, not started: it stays held until the channel picks it up, so a restart before then may take its
+	// hand-back. A picked-up request is saved with its hold (guardpersist.go), and a restart attaches to it (or to how
+	// it ended) before any replay check, so it never runs twice either way.
+	rt.parkHop(deps, req)
 	rt.holding.Add(1) // busy until the agent reports: a restart would lose the result
 	strict := false
 	if cr, ok := runner.(ClaudeRunner); ok {
@@ -991,7 +988,6 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 		case <-picked:
 		case <-time.After(channelPickup):
 			if rt.hub().withdrawQueued(req.TargetSessionID, req.ID) {
-				rt.hopNotStarted(deps, req)
 				// The channel went away between the check and the pickup.
 				deps.logf("agent-bridge: the channel of session %s did not take inject %s; waiting for the window instead", req.TargetSessionID, req.ID)
 				rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, false, waitingReported)
@@ -999,10 +995,13 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 			}
 			// Picked at the last moment: it is running.
 		case <-ctx.Done():
-			if rt.hub().withdrawQueued(req.TargetSessionID, req.ID) {
-				rt.hopNotStarted(deps, req) // never reached Claude: the hand-back after the restart is accepted
-			}
-			return // picked: its hold is saved, and the next daemon attaches to it
+			// Unpicked, it is still held on disk; picked, its hold is saved and the next daemon attaches to it.
+			rt.hub().withdrawQueued(req.TargetSessionID, req.ID)
+			return
+		}
+		// Taken: from now on a copy is a replay. (Best effort: the saved hold already stops a second run.)
+		if err := rt.hopStarting(deps, req); err != nil {
+			deps.logf("agent-bridge: could not record that %s started: %v", req.ID, err)
 		}
 		rt.awaitChannelResult(ctx, client, deps, req, shown, result, waited, waitingReported)
 	}()
@@ -1241,8 +1240,9 @@ func (rt *Runtime) runHeadless(ctx context.Context, client AgentClient, runner A
 		var after string
 		out, after, err = sr.RunSession(runCtx, req.TargetSessionID, cwd, prompt)
 		if errors.Is(err, ErrSessionHeld) {
-			// A window opened the session since the check: wait again.
+			// A window opened the session since the check: nothing ran, so it waits again as not started.
 			rt.hopRunning.Store(false)
+			rt.unstart(req)
 			rt.holdInject(ctx, client, runner, deps, req, shown, prompt, senderName, cwd)
 			return
 		}

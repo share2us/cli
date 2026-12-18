@@ -316,6 +316,19 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	// endpoint stays up until the process exits, so the guard keeps answering.
 	rt.hub().stopPersistingRemovals()
 	wg.Wait()
+	// Hold and delivery workers stop on ctx, and a few record on the way out that their hop is waiting again
+	// (hopheld.go), so the next daemon takes its hand-back. Give them a moment to finish.
+	holdDone := make(chan struct{})
+	go func() {
+		for rt.holding.Load() > 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		close(holdDone)
+	}()
+	select {
+	case <-holdDone:
+	case <-time.After(3 * time.Second):
+	}
 	// Open terminal sessions close themselves when ctx ends (ADR-059 step 4); give them a moment to
 	// tell the relay, so an owner's browser does not sit on a dead terminal.
 	termDone := make(chan struct{})

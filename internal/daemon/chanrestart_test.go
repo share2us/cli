@@ -438,3 +438,61 @@ func TestStartedHopIsNotHeldAgain(t *testing.T) {
 		t.Fatalf("a hop that never reached the session was refused: %v", err)
 	}
 }
+
+// A channel delivery refused because the window is occupied never reached Claude: it waits as held, so the hand-back
+// after a restart is accepted.
+func TestChannelHopRefusedByAnOccupiedWindowStaysHeld(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	shortPickup(t)
+	dir := t.TempDir()
+	if _, _, err := BindSession(dir, "claude", "", "win-1"); err != nil {
+		t.Fatal(err)
+	}
+	r := &safeSessions{f: &sessionFake{discovered: []DiscoveredSession{{SessionID: "win-1", Tool: "claude", Project: dir, Live: true, Status: "available"}}, heldFor: 1 << 30}}
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "h", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "go"})
+	runtime := rt()
+	runtime.hub().poll("win-1", 123)
+	runtime.hub().markGuardReady("win-1", 123)
+	proveReportTool(t, runtime.hub(), "win-1")
+	if _, _, ok := runtime.hub().deliver("win-1", ChannelDelivery{RequestID: "other"}); !ok { // the window is busy with another
+		t.Fatal("setup")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	runtime.handleInject(ctx, &lockedClient{}, r, deps, req)
+	waitUntil(t, "the hop to wait", func() bool { return runtime.hopParked("h") })
+	cancel()
+	waitHolding(t, runtime)
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != nil {
+		t.Fatalf("the hand-back of a hop the channel never took was refused: %v", err)
+	}
+}
+
+// heldRunner refuses every headless run: a window opened the session meanwhile.
+type heldRunner struct{ safeSessions }
+
+func (h *heldRunner) RunSession(context.Context, string, string, string) (string, string, error) {
+	return "", "", ErrSessionHeld
+}
+
+// A headless run refused because a window opened the session never ran: it waits as held again.
+func TestRefusedHeadlessRunStaysHeld(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	shortPickup(t)
+	dir := t.TempDir()
+	if _, _, err := BindSession(dir, "claude", "", "win-1"); err != nil {
+		t.Fatal(err)
+	}
+	r := &heldRunner{safeSessions{f: &sessionFake{discovered: []DiscoveredSession{{SessionID: "win-1", Tool: "claude", Project: dir}}}}}
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "hr", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "go"})
+	runtime := rt()
+	ctx, cancel := context.WithCancel(t.Context())
+	runtime.handleInject(ctx, &lockedClient{}, r, deps, req)
+	waitUntil(t, "the hop to wait again", func() bool { return runtime.hopParked("hr") })
+	cancel()
+	waitHolding(t, runtime)
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != nil {
+		t.Fatalf("the hand-back of a refused headless run was refused: %v", err)
+	}
+}

@@ -66,10 +66,15 @@ func (rt *Runtime) hopStarting(deps Deps, req clicore.AgentRequest) error {
 // hopNotStarted undoes hopStarting for a hop that is known not to have reached the session (nothing was typed, the
 // channel never picked it up): it waits again, and the next daemon may take its hand-back.
 func (rt *Runtime) hopNotStarted(deps Deps, req clicore.AgentRequest) {
+	rt.unstart(req)
+	rt.parkHop(deps, req)
+}
+
+// unstart forgets that req started, so the wait it goes back to parks it again (it never reached the session).
+func (rt *Runtime) unstart(req clicore.AgentRequest) {
 	rt.parkMu.Lock()
 	delete(rt.started, req.ID)
 	rt.parkMu.Unlock()
-	rt.parkHop(deps, req)
 }
 
 // hopSettled ends a waiting hop that will not start (cancelled, expired).
