@@ -118,6 +118,19 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		return false // no persistent fail-closed marker: type nothing
 	}
+	// Recorded as started before a typed-delivery slot is taken: a start that cannot be recorded must not use up the
+	// hourly limit on every retry.
+	newly, err := rt.hopStarting(deps, req)
+	if err != nil {
+		// Perhaps still listed as waiting: typing it now could run it twice after a restart.
+		rt.hub().withdraw(req.TargetSessionID, req.ID)
+		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		rt.hopNotStarted(deps, req, newly)
+		if rt.pausedLog.allow(req.TargetSessionID+"|start-record", time.Now()) {
+			deps.logf("agent-bridge: not typing %s: could not record that it started: %v (repeats are not logged for %s)", req.ID, err, pausedLogEvery)
+		}
+		return false
+	}
 	count, limitReason, limitErr := rt.reserveTypedDelivery(req.TargetSessionID)
 	if force && limitReason != "" {
 		limitReason = "" // the owner asked for this one
@@ -125,6 +138,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if limitErr != nil || limitReason != "" {
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		rt.hopNotStarted(deps, req, newly) // nothing was typed
 		if rt.pausedLog.allow(req.TargetSessionID+"|"+limitReason, time.Now()) {
 			deps.logf("agent-bridge: typed delivery paused for %s: %s %v (repeats are not logged for %s)", req.TargetSessionID, limitReason, limitErr, pausedLogEvery)
 		}
@@ -137,11 +151,13 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if visible, safe = safeTerminalText(visible); !safe {
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		rt.hopNotStarted(deps, req, newly)
 		return false
 	}
 	if cancelledBySender(ctx, client, req.ID) {
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		rt.hopNotStarted(deps, req, newly)
 		return false // the hold path sees the cancel and drops it
 	}
 	if stash != "" {
@@ -151,6 +167,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 			rt.hub().withdraw(req.TargetSessionID, req.ID)
 			_ = EndTypedGuard(req.TargetSessionID, req.ID)
 			rt.noteTypedBlock(req.ID, "its input holds unsent text that could not be set aside")
+			rt.hopNotStarted(deps, req, newly) // nothing was typed: it waits again
 			return false
 		}
 	}
@@ -160,6 +177,8 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		}
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		// The paste failed and is retried from the wait, as before. It stays started: part of it may have reached
+		// the input, so after a restart a copy is refused rather than typed again.
 		return false
 	}
 	rt.notify("Share2Us", fmt.Sprintf("A prompt reached your open %s input (%d/%d typed deliveries this hour)", req.Tool, count, typedDeliveryCap))

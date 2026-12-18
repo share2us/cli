@@ -148,6 +148,26 @@ func (h *channelHub) deliver(session string, d ChannelDelivery) (picked <-chan s
 	return p, r, true
 }
 
+// withdrawQueued takes back a delivery its channel has not picked up yet: true when it was still queued (it never
+// reached Claude). False when it was picked meanwhile: it then stays, held and saved, as a running request.
+func (h *channelHub) withdrawQueued(session, requestID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, waiting := h.picked[requestID]; !waiting {
+		return false
+	}
+	q := h.queue[session][:0]
+	for _, d := range h.queue[session] {
+		if d.RequestID != requestID {
+			q = append(q, d)
+		}
+	}
+	h.queue[session] = q
+	delete(h.picked, requestID)
+	h.forget(requestID)
+	return true
+}
+
 // beginTyped marks a hop active before any bytes are pasted. That makes the
 // PreToolUse hook enforce its guardrails even if the owner submits the text in
 // the small interval before the daemon's post-paste check. One session accepts

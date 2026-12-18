@@ -20,6 +20,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 - Agents: a session resumed in a second window no longer ends the request the first window is still working on. Only a request whose Claude process has exited, or whose process id now belongs to another program, is ended.
 - Agents: asking the owner to release a held request is forgotten together with that request, and is kept across a restart, so the owner is not asked twice. A release ask that was cancelled, or ended with a status this version does not recognise, is no longer checked forever.
 
+- Agents: a task waiting for a busy or open window when Share2Us restarted failed with "this hop has already been delivered once" when the server handed it back. A task that has not started yet is now accepted again after a restart, and runs or waits as before. A file it brought is reused, not downloaded or placed again. A task that may have started is still refused if it comes again, and so is a second copy of a task that is still waiting.
+
 ## [20261218062039] - 2026-12-18
 
 ### Fixed

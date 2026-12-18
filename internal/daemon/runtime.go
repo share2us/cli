@@ -165,6 +165,11 @@ type Runtime struct {
 	channelsOnce  sync.Once
 	channelCaller channelCallerVerifier
 	idleMu        sync.Mutex
+	parkMu        sync.Mutex                // guards parked, parkedNonce, hopFile, started (hopheld.go)
+	parked        map[string]bool           // hops waiting here that have not started
+	parkedNonce   map[string]string         // sender|nonce -> the waiting hop's request id
+	hopFile       map[string]placedFile     // request id -> where its file was placed, and its digest
+	started       map[string]bool           // hops that have started here: never parked again
 	idleCheck     func(session string) bool // set by the agent bridge: is a session idle (its turn over)
 	// zellij is the terminal driver for guarded live delivery. Tests install a
 	// fake before first use; production constructs the system driver lazily.
@@ -311,6 +316,19 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	// endpoint stays up until the process exits, so the guard keeps answering.
 	rt.hub().stopPersistingRemovals()
 	wg.Wait()
+	// Hold and delivery workers stop on ctx, and a few record on the way out that their hop is waiting again
+	// (hopheld.go), so the next daemon takes its hand-back. Give them a moment to finish.
+	holdDone := make(chan struct{})
+	go func() {
+		for rt.holding.Load() > 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		close(holdDone)
+	}()
+	select {
+	case <-holdDone:
+	case <-time.After(3 * time.Second):
+	}
 	// Open terminal sessions close themselves when ctx ends (ADR-059 step 4); give them a moment to
 	// tell the relay, so an owner's browser does not sit on a dead terminal.
 	termDone := make(chan struct{})
