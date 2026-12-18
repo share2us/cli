@@ -41,6 +41,17 @@ func discoverClaudeProcesses(ctx context.Context) (map[int]DiscoveredSession, er
 	return claudeSessionsByPID(out)
 }
 
+// discoverClaudePIDSessions is every session each running Claude process holds.
+func discoverClaudePIDSessions(ctx context.Context) (map[int]map[string]bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "claude", "agents", "--json").Output()
+	if err != nil {
+		return nil, err
+	}
+	return claudePIDSessions(out)
+}
+
 func (v *channelCallerVerifier) inSession(peerPID int, session string) bool {
 	return v.sessionPID(peerPID, session) > 1
 }

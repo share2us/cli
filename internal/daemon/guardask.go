@@ -37,6 +37,7 @@ func (h *channelHub) addReleaseAsk(consentID, requestID string) {
 	defer h.mu.Unlock()
 	h.releaseAsk[consentID] = requestID
 	h.asked[requestID] = true
+	h.saveLocked()
 }
 
 func (h *channelHub) dropReleaseAsk(consentID string) {
@@ -44,6 +45,7 @@ func (h *channelHub) dropReleaseAsk(consentID string) {
 	defer h.mu.Unlock()
 	delete(h.releaseAsk, consentID)
 	delete(h.askErrs, consentID)
+	h.saveLocked()
 }
 
 // releaseAsks is a copy of the open asks (consent request id -> held request id).
@@ -179,7 +181,7 @@ func (rt *Runtime) askGuardRelease(ctx context.Context, g GuardInfo, now time.Ti
 	return true
 }
 
-// settleGuardAsks checks the open asks. An approval releases the request. A denial or expiry forgets the ask (the
+// settleGuardAsks checks the open asks. An approval releases the request. Any other final answer forgets the ask (the
 // request stays as it is and is not asked about again). An ask whose request already ended another way (the agent's
 // report, a manual release, a dead session) is dropped. An API error keeps the ask, up to guardAskMaxErrors in a row.
 func (rt *Runtime) settleGuardAsks(ctx context.Context, logf func(string, ...any)) {
@@ -211,7 +213,11 @@ func (rt *Runtime) settleGuardAsks(ctx context.Context, logf func(string, ...any
 				logf("agent-bridge: the owner approved releasing request %s", requestID)
 			}
 			rt.hub().dropReleaseAsk(id)
-		case "denied", "expired":
+		case "pending", "":
+			// still waiting for the owner
+		default:
+			// denied, expired, cancelled, or a status this version does not know: the ask is over. The request
+			// stays as it is and is not asked about again.
 			rt.hub().dropReleaseAsk(id)
 		}
 	}

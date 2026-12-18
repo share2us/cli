@@ -164,6 +164,8 @@ type Runtime struct {
 	channels      *channelHub
 	channelsOnce  sync.Once
 	channelCaller channelCallerVerifier
+	idleMu        sync.Mutex
+	idleCheck     func(session string) bool // set by the agent bridge: is a session idle (its turn over)
 	// zellij is the terminal driver for guarded live delivery. Tests install a
 	// fake before first use; production constructs the system driver lazily.
 	zellij      zellijDriver
@@ -242,12 +244,26 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		life:      ctx,
 	}
 
+	// Held channel requests from before a restart are back before the first tool call is checked (guardpersist.go).
+	// Only memory changes here; nothing is written until this process holds the lock below.
+	saved := loadChannelHolds()
+	rt.hub().restoreEnded(saved.Ended)
+	restoredHolds := rt.hub().restore(saved.Holds, processAlive, processStartTime)
+
 	// Single-instance lock + control endpoint. Binding it is the lock.
 	closer, err := daemonctl.Listen(rt.control())
 	if err != nil {
 		return err
 	}
 	defer closer.Close()
+	rt.hub().enablePersist(func(f holdsFile) {
+		if err := saveChannelHolds(f); err != nil {
+			deps.logf("agent-bridge: could not save the held requests (a restart would lift their guard): %v", err)
+		}
+	})
+	if restoredHolds > 0 {
+		deps.logf("agent-bridge: %d request(s) still held by a running Claude session were restored after a restart", restoredHolds)
+	}
 
 	deps.logf("share2us daemon started (inbox=%v lan=%v notify=%v)", opts.RunInbox, opts.LANDiscoverable, opts.Notify)
 	if opts.AgentBridge && opts.LANDiscoverable && deps.Unseal != nil && deps.AgentClient != nil && len(deps.AgentRunners) > 0 && deps.AgentFiles == nil {
@@ -290,6 +306,10 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 
 	<-ctx.Done()
 	deps.logf("share2us daemon stopping")
+	// From here on a held request that ends is not removed from disk (its result may have no one left to send it), while
+	// a report is still saved: the next daemon restores the hold, report included, and finishes it. The control
+	// endpoint stays up until the process exits, so the guard keeps answering.
+	rt.hub().stopPersistingRemovals()
 	wg.Wait()
 	// Open terminal sessions close themselves when ctx ends (ADR-059 step 4); give them a moment to
 	// tell the relay, so an owner's browser does not sit on a dead terminal.
@@ -451,6 +471,15 @@ func (rt *Runtime) scheduler(ctx context.Context, opts Options, deps Deps) {
 			if n := rt.hub().dropDead(processAlive); n > 0 {
 				deps.logf("agent-bridge: ended %d request(s) whose Claude session no longer exists", n)
 			}
+			if n := rt.hub().dropMoved(); n > 0 {
+				deps.logf("agent-bridge: ended %d request(s) whose Claude process moved to another session", n)
+			}
+			if n := rt.hub().dropUnadopted(time.Now()); n > 0 {
+				deps.logf("agent-bridge: %d restored request(s) are no longer waiting on the server; their guard ends with the running turn", n)
+			}
+			if n := rt.hub().releaseOrphans(rt.sessionIdleFunc()); n > 0 {
+				deps.logf("agent-bridge: released %d restored request(s) whose session is idle", n)
+			}
 			now := time.Now()
 			// Ask in the app, on the portal and by email: a headless machine shows no desktop notice. A failed ask is retried.
 			for _, g := range rt.hub().unaskedStaleGuards(now, staleGuardAfter, guardAskRetry) {
@@ -538,4 +567,16 @@ func (rt *Runtime) notify(title, message string) {
 	if rt.notifier != nil {
 		rt.notifier.Info(title, message)
 	}
+}
+
+func (rt *Runtime) setIdleCheck(f func(string) bool) {
+	rt.idleMu.Lock()
+	defer rt.idleMu.Unlock()
+	rt.idleCheck = f
+}
+
+func (rt *Runtime) sessionIdleFunc() func(string) bool {
+	rt.idleMu.Lock()
+	defer rt.idleMu.Unlock()
+	return rt.idleCheck
 }

@@ -29,6 +29,10 @@ type DiscoveredSession struct {
 	// Live: a running tool process holds the session (Claude lists it in
 	// `claude agents`), so a hop waits until it lets the session go.
 	Live bool
+	// Idle: every entry for the session is an interactive window at rest (Claude's
+	// "idle"), so no turn is running. Stricter than Status "available", which also
+	// covers a background turn blocked on a prompt. Used to end a restored guard.
+	Idle bool
 }
 
 // injectRunTimeout bounds a single injected run.
@@ -69,9 +73,13 @@ func parseClaudeAgents(out []byte) ([]DiscoveredSession, error) {
 		return nil, err
 	}
 	byID := map[string]DiscoveredSession{}
+	busy := map[string]bool{} // a session with any entry not at rest
 	for _, e := range entries {
 		if strings.TrimSpace(e.SessionID) == "" {
 			continue
+		}
+		if entryBusy(e) {
+			busy[e.SessionID] = true
 		}
 		s := DiscoveredSession{
 			SessionID: e.SessionID,
@@ -94,6 +102,7 @@ func parseClaudeAgents(out []byte) ([]DiscoveredSession, error) {
 	}
 	list := make([]DiscoveredSession, 0, len(byID))
 	for _, s := range byID {
+		s.Idle = !busy[s.SessionID]
 		list = append(list, s)
 	}
 	return list, nil
@@ -110,6 +119,23 @@ func presenceRank(status string) int {
 		return 1
 	}
 	return 0
+}
+
+// entryBusy: an entry shows a turn in progress. A window reports status (only "idle" is at rest); a background entry
+// reports state, and counts only while its process runs in a known working state (a finished or unknown entry, or
+// one with no process, does not keep the session busy).
+func entryBusy(e claudeAgentEntry) bool {
+	if st := strings.ToLower(strings.TrimSpace(e.Status)); st != "" {
+		return st != "idle"
+	}
+	if e.PID <= 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(e.State)) {
+	case "running", "busy", "blocked", "waiting":
+		return true
+	}
+	return false
 }
 
 // claudeStatus is the one mapping from Claude's words to presence (ADR-041 §8).

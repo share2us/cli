@@ -25,6 +25,8 @@ func recv(t *testing.T, ch <-chan string) string {
 // The reported latch: a channel request the agent never reported keeps the session guarded, and a resumed or
 // restarted Claude (another process) could not clear it. Asking from the new process drops it and tells the sender.
 func TestStaleProcessGuardIsDroppedWhenAnotherProcessAsks(t *testing.T) {
+	alive111 := true
+	t.Cleanup(setProcHooks(func(pid int) bool { return pid != 111 || alive111 }, func(int) (uint64, bool) { return 0, false }))
 	h := newChannelHub()
 	_, result, ok := h.deliver("s1", ChannelDelivery{RequestID: "r1", Prompt: "p", Strict: true})
 	if !ok {
@@ -38,7 +40,12 @@ func TestStaleProcessGuardIsDroppedWhenAnotherProcessAsks(t *testing.T) {
 	if active, _ := h.guarded("s1"); !active {
 		t.Fatal("the owning process's own check dropped its guard")
 	}
-	h.dropOtherProcess("s1", 222) // the session was restarted: a different process
+	h.dropOtherProcess("s1", 222) // the session is open in a second window: the first can still report
+	if active, _ := h.guarded("s1"); !active {
+		t.Fatal("a guard whose process still runs was dropped")
+	}
+	alive111 = false
+	h.dropOtherProcess("s1", 222) // the session was restarted: the first process is gone
 	if active, _ := h.guarded("s1"); active {
 		t.Fatal("a guard owned by a dead process still holds the session")
 	}
@@ -106,6 +113,8 @@ func TestReleaseOfATypedHopClosesItsAbortChannel(t *testing.T) {
 }
 
 func TestChannelGuardedOpNamesTheHolderAndDropsStaleOwners(t *testing.T) {
+	alive111 := true
+	t.Cleanup(setProcHooks(func(pid int) bool { return pid != 111 || alive111 }, func(int) (uint64, bool) { return 0, false }))
 	h := newChannelHub()
 	h.deliver("s1", ChannelDelivery{RequestID: "r9", Strict: true})
 	h.poll("s1", 111)
@@ -114,6 +123,7 @@ func TestChannelGuardedOpNamesTheHolderAndDropsStaleOwners(t *testing.T) {
 	if !resp.OK || !strings.Contains(string(resp.Data), `"request":"r9"`) || !strings.Contains(string(resp.Data), `"channel":true`) {
 		t.Fatalf("response = ok=%v data=%s", resp.OK, resp.Data)
 	}
+	alive111 = false // the session was restarted: the first Claude process exited
 	resp, _ = h.channelControl(daemonctl.Request{Op: "channel-guarded", Args: map[string]string{"session": "s1"}}, caller(222))
 	if resp.OK {
 		t.Fatalf("a restarted session is still reported guarded: %s", resp.Data)

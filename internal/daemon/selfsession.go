@@ -75,6 +75,25 @@ func ownSession(pid int, match func(int) (DiscoveredSession, bool), parent func(
 	return DiscoveredSession{}, ErrNotInSession
 }
 
+// claudePIDSessions maps each Claude process to every session `claude agents` lists for it.
+func claudePIDSessions(out []byte) (map[int]map[string]bool, error) {
+	var entries []claudeAgentEntry
+	if err := json.Unmarshal(out, &entries); err != nil {
+		return nil, err
+	}
+	m := map[int]map[string]bool{}
+	for _, e := range entries {
+		if e.PID <= 1 || strings.TrimSpace(e.SessionID) == "" {
+			continue
+		}
+		if m[e.PID] == nil {
+			m[e.PID] = map[string]bool{}
+		}
+		m[e.PID][e.SessionID] = true
+	}
+	return m, nil
+}
+
 func claudeSessionsByPID(out []byte) (map[int]DiscoveredSession, error) {
 	var entries []claudeAgentEntry
 	if err := json.Unmarshal(out, &entries); err != nil {
