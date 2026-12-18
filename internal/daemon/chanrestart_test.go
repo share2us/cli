@@ -562,4 +562,64 @@ func TestHeldFileReusedOnlyFromTheCurrentInbox(t *testing.T) {
 	if heldFileUsable(theirs, dir) || heldFileUsable(filepath.Join(dir, "a.txt"), dir) {
 		t.Fatal("a file outside the session's inbox was reused")
 	}
+	// An inbox replaced by a symlink is not followed.
+	linked := t.TempDir()
+	if err := os.Symlink(filepath.Join(other, ".s2u-inbox"), filepath.Join(linked, ".s2u-inbox")); err != nil {
+		t.Skip("no symlinks here")
+	}
+	if heldFileUsable(filepath.Join(linked, ".s2u-inbox", "a.txt"), linked) {
+		t.Fatal("a file through a symlinked inbox was reused")
+	}
+}
+
+// A held hop's age counts from when it was first held, across restarts: re-parking a handed-back hop does not give
+// it a new 24 hours.
+func TestHeldAgeSurvivesReParking(t *testing.T) {
+	deps := keyedDeps()
+	pins := deps.SenderPins
+	req := signedReq(t, clicore.AgentRequest{ID: "age", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "go"})
+	start := time.Now().Add(-20 * time.Hour)
+	if err := pins.VerifyDelivered(req, self, start); err != nil {
+		t.Fatal(err)
+	}
+	if err := pins.MarkHeld(req, start, ""); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := pins.VerifyDelivered(req, self, now); err != nil { // the first restart's hand-back
+		t.Fatal(err)
+	}
+	if err := pins.MarkHeld(req, now, ""); err != nil { // parked again by the new daemon
+		t.Fatal(err)
+	}
+	if err := pins.VerifyDelivered(req, self, now.Add(10*time.Hour)); err != ErrHopReplayed {
+		t.Fatalf("a hop held 30 hours in all was accepted: %v", err)
+	}
+}
+
+// A headless run queued behind another run is still waiting: it is marked started only once it holds the run lock.
+func TestQueuedHeadlessRunStaysHeld(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "q2", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "go"})
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	runtime := rt()
+	runtime.parkHop(deps, req)
+	runtime.hopMu.Lock() // another hop is running
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.runInject(ctx, &lockedClient{}, &safeSessions{f: &sessionFake{}}, deps, req, "", "go", "", t.TempDir(), 0)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	err := deps.SenderPins.VerifyDelivered(req, self, time.Now())
+	cancel()
+	runtime.hopMu.Unlock()
+	<-done
+	if err != nil {
+		t.Fatalf("a hop still queued for the run lock was taken off the held list: %v", err)
+	}
 }

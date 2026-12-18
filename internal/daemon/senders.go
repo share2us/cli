@@ -80,8 +80,9 @@ type senderStore struct {
 // heldHop is a waiting hop's entry: when it was parked, and the file it brought, already placed in the session's
 // inbox (a LAN-staged file is gone after the first handling, so the hand-back reuses this one).
 type heldHop struct {
-	At   time.Time `json:"at"`
-	File string    `json:"file,omitempty"`
+	At    time.Time `json:"at"` // when it was first held: kept across restarts, so its age is the hop's whole wait
+	File  string    `json:"file,omitempty"`
+	Taken bool      `json:"taken,omitempty"` // its hand-back was accepted; not held again until it is parked again
 }
 
 // UnmarshalJSON never fails: an entry it cannot read (an earlier format) is just not held, which is the safe
@@ -239,14 +240,16 @@ func (s *SenderPins) VerifyDelivered(req clicore.AgentRequest, selfDeviceID stri
 	}
 	seenKey := req.SenderDeviceID + "|" + req.Nonce
 	if _, dup := st.Seen[seenKey]; dup {
-		if h, held := st.Held[seenKey]; !held || now.Sub(h.At) > heldHopMaxAge {
-			// Never held, or held longer than its wait could last (it was cancelled or expired while this machine
-			// was off): a copy is a replay.
+		h, held := st.Held[seenKey]
+		if !held || h.Taken || now.Sub(h.At) > heldHopMaxAge {
+			// Never held, already taken back, or held longer than its wait could last (cancelled or expired while
+			// this machine was off): a copy is a replay.
 			return ErrHopReplayed
 		}
 		// It waited here without starting when the daemon stopped, and the server handed it back: accept it this
-		// once. It is no longer held until the new daemon parks it again (MarkHeld), so a second copy is refused.
-		delete(st.Held, seenKey)
+		// once. It is not held again until the new daemon parks it again (MarkHeld), so a second copy is refused.
+		h.Taken = true
+		st.Held[seenKey] = h
 	}
 
 	st.Seen[seenKey] = now
@@ -303,11 +306,16 @@ func (s *SenderPins) setHeld(req clicore.AgentRequest, now time.Time, held bool,
 	if _, seen := st.Seen[key]; !seen {
 		return nil // never accepted here (or aged out): nothing to mark
 	}
-	if cur, was := st.Held[key]; was == held && (!held || cur.File == file) {
+	cur, was := st.Held[key]
+	if was == held && (!held || (cur.File == file && !cur.Taken)) {
 		return nil
 	}
 	if held {
-		st.Held[key] = heldHop{At: now, File: file}
+		at := now
+		if was {
+			at = cur.At // the same wait, continued: its age counts from when it was first held
+		}
+		st.Held[key] = heldHop{At: at, File: file}
 	} else {
 		delete(st.Held, key)
 	}

@@ -243,6 +243,11 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 			rt.runHeadless(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, waited)
 			return
 		}
+		// Started only now, with the session's turn lock held: while it queued behind another hop it was waiting.
+		if !rt.startOrFail(ctx, client, deps, req) {
+			_ = EndTypedGuard(session, req.ID)
+			return
+		}
 		done := rt.codexLive().expect(session, req.ID)
 		defer rt.codexLive().drop(req.ID)
 		defer rt.runningHeadless(session, req.ID)()

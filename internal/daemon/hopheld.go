@@ -51,11 +51,11 @@ func (rt *Runtime) parkHop(deps Deps, req clicore.AgentRequest) {
 func (rt *Runtime) hopStarting(deps Deps, req clicore.AgentRequest) error {
 	// Off the held list on disk first, then out of the parked set: in between, a second hand-over of it is still seen
 	// as waiting here (hopParked, nonceParkedBy) and ignored or refused, never accepted beside it.
+	var err error
 	if deps.SenderPins != nil {
-		if err := deps.SenderPins.MarkStarted(req, time.Now()); err != nil {
-			return err
-		}
+		err = deps.SenderPins.MarkStarted(req, time.Now())
 	}
+	// Started in memory even if the disk write failed: this daemon never parks or accepts it again either way.
 	rt.unpark(req)
 	rt.parkMu.Lock()
 	if rt.started == nil {
@@ -63,7 +63,7 @@ func (rt *Runtime) hopStarting(deps Deps, req clicore.AgentRequest) error {
 	}
 	rt.started[req.ID] = true
 	rt.parkMu.Unlock()
-	return nil
+	return err
 }
 
 // hopNotStarted undoes hopStarting for a hop that is known not to have reached the session (nothing was typed, the
@@ -135,7 +135,11 @@ func (rt *Runtime) hopParked(id string) bool {
 // directly in the inbox of the session's current directory. Otherwise (the session moved, the file is gone) it is
 // fetched and placed again.
 func heldFileUsable(path, cwd string) bool {
-	if path == "" || cwd == "" || filepath.Dir(filepath.Clean(path)) != filepath.Join(cwd, ".s2u-inbox") {
+	inbox := filepath.Join(cwd, ".s2u-inbox")
+	if path == "" || cwd == "" || filepath.Dir(filepath.Clean(path)) != inbox {
+		return false
+	}
+	if dir, err := os.Lstat(inbox); err != nil || !dir.IsDir() { // a symlinked inbox is refused, as when placing
 		return false
 	}
 	st, err := os.Lstat(path)
