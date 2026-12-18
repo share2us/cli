@@ -28,8 +28,6 @@ type ChannelDelivery struct {
 	// Strict: the daemon runs agents read-only (--agent-strict); the hook
 	// enforces that too while this hop is in progress.
 	Strict bool `json:"-"`
-	// Trial: the window has not shown its channel works yet (channelUsable); tracked from pickup (trialSince).
-	Trial bool `json:"-"`
 	// Kind "result": a notice that a request this session SENT finished. Not a task:
 	// nothing is tracked, guarded or reported for it.
 	Kind string `json:"kind,omitempty"`
@@ -39,49 +37,44 @@ type ChannelDelivery struct {
 const channelAlive = 5 * time.Second
 
 type channelHub struct {
-	mu               sync.Mutex
-	seen             map[string]time.Time                    // session -> last poll
-	seenPID          map[string]int                          // session -> Claude process behind last poll
-	queue            map[string][]ChannelDelivery            // session -> not yet picked up
-	picked           map[string]chan struct{}                // request -> closed when picked up
-	result           map[string]chan string                  // request -> the result, once
-	aborted          map[string]chan struct{}                // typed request -> closed if owner abandons the turn
-	active           map[string]map[string]bool              // session -> requests in progress
-	activePID        map[string]int                          // request -> Claude process running this hop
-	owner            map[string]string                       // request -> session
-	guard            map[string]bool                         // session -> SessionStart hook proved loaded
-	guardPID         map[string]int                          // session -> Claude process whose hook registered
-	proven           map[string]bool                         // session -> its Claude process took a channel delivery (it started a turn, or reported)
-	noChannel        map[string]int                          // session -> Claude process whose trial channel delivery never started (channel.go: no retry)
-	guardStart       map[string]uint64                       // session -> start marker of guardPID (saved readiness survives only for that process)
-	activity         map[string]time.Time                    // session -> last hook or tool call from its guarded Claude process
-	trial            map[string]time.Time                    // channel request -> pickup time, while it is an unconfirmed trial
-	channelsOffUntil time.Time                               // a window here dropped a trial channel delivery: no trials until then
-	channel          map[string]bool                         // request -> requires an explicit report, never Stop
-	reported         map[string]string                       // request -> result, held until the guarded turn ends
-	denied           map[string][]string                     // request -> tool uses the guard refused during it
-	awaiting         map[string][]string                     // request -> refused uses its owner is still deciding (with the approval page)
-	since            map[string]time.Time                    // request -> when it became active (shown by `s2u agent guards`)
-	endReason        map[string]string                       // typed request -> why the daemon ended it (read once by the hop that waits on it)
-	turns            map[string]int                          // channel request -> turns that ended since it was picked up without a report
-	told             map[string]bool                         // channel request -> the owner was already notified that it holds the guard
-	releaseAsk       map[string]string                       // consent request id -> the held request the owner was asked to release (guardask.go)
-	asked            map[string]bool                         // held request -> the owner was asked in the app to release it
-	askTried         map[string]time.Time                    // held request -> when an ask was last tried
-	askErrs          map[string]int                          // consent request id -> consecutive failures reading its answer
-	pidStart         map[string]uint64                       // channel request -> start marker of its Claude process (tells a reused pid apart)
-	restored         map[string]bool                         // channel request restored after a restart, not yet handed over again (guardpersist.go)
-	adoptBy          time.Time                               // restored requests not handed over by then become orphans
-	requeued         bool                                    // the server was asked for its waiting tasks back since start
-	restoredAt       time.Time                               // when holds were restored (bounds them when the bridge never runs)
-	orphaned         map[string]bool                         // restored request the server did not hand back: guarded until its turn ends or the session idles
-	tombstone        map[string]restoredEnd                  // restored request that ended before it was handed back: its final text, for adopt
-	requeuedAt       time.Time                               // when the server took the requeue
-	stopping         bool                                    // the daemon is stopping: saved holds are no longer removed
-	lastSaved        map[string]savedHold                    // what was last written (kept while stopping)
-	procSessions     func() (map[int]map[string]bool, error) // pid -> sessions of running Claude processes (nil: claude agents)
-	keepOnStop       map[string]bool                         // ended while stopping with its result never taken: kept on disk
-	persist          func(holdsFile)                         // writes the held channel requests (nil: memory only, as in tests)
+	mu           sync.Mutex
+	seen         map[string]time.Time                    // session -> last poll
+	seenPID      map[string]int                          // session -> Claude process behind last poll
+	queue        map[string][]ChannelDelivery            // session -> not yet picked up
+	picked       map[string]chan struct{}                // request -> closed when picked up
+	result       map[string]chan string                  // request -> the result, once
+	aborted      map[string]chan struct{}                // typed request -> closed if owner abandons the turn
+	active       map[string]map[string]bool              // session -> requests in progress
+	activePID    map[string]int                          // request -> Claude process running this hop
+	owner        map[string]string                       // request -> session
+	guard        map[string]bool                         // session -> SessionStart hook proved loaded
+	guardPID     map[string]int                          // session -> Claude process whose hook registered
+	proven       map[string]bool                         // session -> a channel-delivered request was answered via report
+	channel      map[string]bool                         // request -> requires an explicit report, never Stop
+	reported     map[string]string                       // request -> result, held until the guarded turn ends
+	denied       map[string][]string                     // request -> tool uses the guard refused during it
+	awaiting     map[string][]string                     // request -> refused uses its owner is still deciding (with the approval page)
+	since        map[string]time.Time                    // request -> when it became active (shown by `s2u agent guards`)
+	endReason    map[string]string                       // typed request -> why the daemon ended it (read once by the hop that waits on it)
+	turns        map[string]int                          // channel request -> turns that ended since it was picked up without a report
+	told         map[string]bool                         // channel request -> the owner was already notified that it holds the guard
+	releaseAsk   map[string]string                       // consent request id -> the held request the owner was asked to release (guardask.go)
+	asked        map[string]bool                         // held request -> the owner was asked in the app to release it
+	askTried     map[string]time.Time                    // held request -> when an ask was last tried
+	askErrs      map[string]int                          // consent request id -> consecutive failures reading its answer
+	pidStart     map[string]uint64                       // channel request -> start marker of its Claude process (tells a reused pid apart)
+	restored     map[string]bool                         // channel request restored after a restart, not yet handed over again (guardpersist.go)
+	adoptBy      time.Time                               // restored requests not handed over by then become orphans
+	requeued     bool                                    // the server was asked for its waiting tasks back since start
+	restoredAt   time.Time                               // when holds were restored (bounds them when the bridge never runs)
+	orphaned     map[string]bool                         // restored request the server did not hand back: guarded until its turn ends or the session idles
+	tombstone    map[string]restoredEnd                  // restored request that ended before it was handed back: its final text, for adopt
+	requeuedAt   time.Time                               // when the server took the requeue
+	stopping     bool                                    // the daemon is stopping: saved holds are no longer removed
+	lastSaved    map[string]savedHold                    // what was last written (kept while stopping)
+	procSessions func() (map[int]map[string]bool, error) // pid -> sessions of running Claude processes (nil: claude agents)
+	keepOnStop   map[string]bool                         // ended while stopping with its result never taken: kept on disk
+	persist      func(holdsFile)                         // writes the held channel requests (nil: memory only, as in tests)
 }
 
 func newChannelHub() *channelHub {
@@ -90,7 +83,6 @@ func newChannelHub() *channelHub {
 		picked: map[string]chan struct{}{}, result: map[string]chan string{}, aborted: map[string]chan struct{}{},
 		active: map[string]map[string]bool{}, activePID: map[string]int{}, owner: map[string]string{},
 		guard: map[string]bool{}, guardPID: map[string]int{}, proven: map[string]bool{}, channel: map[string]bool{},
-		noChannel: map[string]int{}, guardStart: map[string]uint64{}, activity: map[string]time.Time{}, trial: map[string]time.Time{},
 		reported: map[string]string{}, denied: map[string][]string{}, awaiting: map[string][]string{}, since: map[string]time.Time{}, endReason: map[string]string{},
 		turns: map[string]int{}, told: map[string]bool{}, releaseAsk: map[string]string{}, asked: map[string]bool{}, askTried: map[string]time.Time{}, askErrs: map[string]int{},
 		pidStart: map[string]uint64{}, restored: map[string]bool{}, orphaned: map[string]bool{}, tombstone: map[string]restoredEnd{},
@@ -101,15 +93,9 @@ func (h *channelHub) markGuardReady(session string, claudePID int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if session != "" && claudePID > 1 {
-		if h.guardPID[session] != claudePID {
-			// Channel proof belongs to one Claude process: a new one (resumed, restarted) proves itself again.
-			delete(h.proven, session)
-			delete(h.noChannel, session)
-			delete(h.guardStart, session)
-		}
 		h.guard[session] = true
 		h.guardPID[session] = claudePID
-		h.saveLocked()
+		delete(h.proven, session)
 	}
 }
 
@@ -119,71 +105,15 @@ func (h *channelHub) guardRegistered(session string, claudePID int) bool {
 	return session != "" && claudePID > 1 && h.guard[session] && h.guardPID[session] == claudePID
 }
 
-// channelUsable says whether a hop may go to session's channel now. A window started with `s2u claude` (its
-// channel polls and its guard hook registered, from the same process) that has not yet shown the channel works gets
-// one trial: trial is true, and the delivery must start a turn within channelStartWait or the process is marked as
-// not taking channel deliveries (noChannel). Before 2026-12-18 an unproven window never got a channel delivery, and
-// only a channel delivery could prove it, so live channel delivery never started.
-func (h *channelHub) channelUsable(session string) (ok, trial bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	seen, polled := h.seen[session]
-	pid := h.guardPID[session]
-	if !polled || time.Since(seen) >= channelAlive || !h.guard[session] || pid <= 1 || h.seenPID[session] != pid {
-		return false, false
-	}
-	if h.proven[session] {
-		return true, false
-	}
-	if h.noChannel[session] == pid || time.Now().Before(h.channelsOffUntil) {
-		return false, false
-	}
-	return true, true
-}
-
-// noteActivity records a hook or tool call from session's guarded Claude process: evidence that a turn is running.
-func (h *channelHub) noteActivity(session string, claudePID int) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if session != "" && claudePID > 1 && h.guardPID[session] == claudePID {
-		h.activity[session] = time.Now()
-	}
-}
-
-// activeSince reports whether session's guarded process showed activity after t.
-func (h *channelHub) activeSince(session string, t time.Time) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.activity[session].After(t)
-}
-
-// noteChannelsOff records that a window dropped a trial channel delivery: until then, unproven windows here get no
-// trial (channelUsable).
-func (h *channelHub) noteChannelsOff(until time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if until.After(h.channelsOffUntil) {
-		h.channelsOffUntil = until
-		h.saveLocked()
-	}
-}
-
-// markNoChannel records that session's current process did not start a trial channel delivery: its hops wait for
-// the window (typed delivery, or a run once it is closed) instead, with no further channel attempts.
-func (h *channelHub) markNoChannel(session string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if pid := h.guardPID[session]; pid > 1 {
-		h.noChannel[session] = pid
-		h.saveLocked()
-	}
-}
-
-// channelReady says whether a hop may go to session's channel now: a proven window, or one that gets its trial
-// (channelUsable).
+// channelReady is separate from guardedAlive: polling and hooks do not prove
+// Claude can receive notifications. A typed request's report proves only the
+// report tool, not channel delivery; only a channel-delivered request can
+// establish readiness. Each channel request still needs its own report.
 func (h *channelHub) channelReady(session string) bool {
-	ok, _ := h.channelUsable(session)
-	return ok
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen, ok := h.seen[session]
+	return ok && time.Since(seen) < channelAlive && h.guard[session] && h.guardPID[session] > 1 && h.seenPID[session] == h.guardPID[session] && h.proven[session]
 }
 
 // guardedAlive proves both halves started by `s2u claude` are present: the
@@ -236,21 +166,6 @@ func (h *channelHub) withdrawQueued(session, requestID string) bool {
 	delete(h.picked, requestID)
 	h.forget(requestID)
 	return true
-}
-
-// trialSince is when an unconfirmed trial request was picked up (false when it is not one).
-func (h *channelHub) trialSince(requestID string) (time.Time, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	t, ok := h.trial[requestID]
-	return t, ok
-}
-
-// turnsWithoutReport counts the turns that ended in the request's session since pickup without its report.
-func (h *channelHub) turnsWithoutReport(requestID string) int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.turns[requestID]
 }
 
 // beginTyped marks a hop active before any bytes are pasted. That makes the
@@ -369,9 +284,6 @@ func (h *channelHub) poll(session string, claudePID int) []ChannelDelivery {
 		h.active[session][d.RequestID] = d.Strict
 		h.activePID[d.RequestID] = claudePID
 		h.since[d.RequestID] = time.Now()
-		if d.Trial {
-			h.trial[d.RequestID] = h.since[d.RequestID]
-		}
 	}
 	if len(out) > 0 {
 		h.saveLocked()
@@ -469,9 +381,7 @@ func (h *channelHub) report(requestID, text string) bool {
 		return false
 	}
 	if h.channel[requestID] {
-		delete(h.trial, requestID)
 		h.proven[session] = true
-		h.channelsOffUntil = time.Time{} // a channel works here after all
 	}
 	h.reported[requestID] = text
 	h.saveLocked()
@@ -558,7 +468,6 @@ func (h *channelHub) requestOwnedByProcess(requestID string, claudePID int) bool
 // forget drops every record of a request. Callers hold h.mu.
 func (h *channelHub) forget(requestID string) {
 	wasChannel := h.channel[requestID]
-	delete(h.trial, requestID)
 	delete(h.channel, requestID)
 	delete(h.aborted, requestID)
 	delete(h.reported, requestID)
@@ -639,7 +548,6 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 		if pid <= 1 {
 			return daemonctl.Response{Err: "caller does not own this request"}, true
 		}
-		h.noteActivity(h.requestSession(req.Args["request_id"]), pid)
 		return daemonctl.Response{OK: h.reportFromCaller(req.Args["request_id"], req.Args["result"], pid)}, true
 	case "channel-turn-ended":
 		session := req.Args["session"]
@@ -651,7 +559,6 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 			(h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, pid)) {
 			return daemonctl.Response{Err: "caller does not own this request"}, true
 		}
-		h.noteActivity(session, pid)
 		h.turnEndedForCaller(session, req.Args["request_id"], true, pid, req.Args["reply"])
 		return daemonctl.Response{OK: true}, true
 	case "channel-abandon-typed":
@@ -681,10 +588,8 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 		session := req.Args["session"]
 		// A guard entry owned by an earlier Claude process (the session was resumed or restarted) can never be
 		// completed by this one, so it must not keep guarding the owner's own input.
-		pid := callerPID(session)
-		h.dropOtherProcess(session, pid)
+		h.dropOtherProcess(session, callerPID(session))
 		h.dropDead(processAlive)
-		h.noteActivity(session, pid) // a tool call: evidence that a turn runs (a trial channel delivery started)
 		active, strict := h.guarded(session)
 		holder := h.holder(session)
 		b, _ := json.Marshal(map[string]any{"strict": strict, "request": holder.ID, "channel": holder.Channel, "since": holder.Since})

@@ -427,8 +427,8 @@ func TestStopBeforeBusyTransitionCannotCompleteChannelHop(t *testing.T) {
 	}
 }
 
-// A dropped event plus the owner's own turn must never complete the request, whether the window was proven or the
-// delivery is its trial (an unproven window gets one, see channelUsable).
+// Even after readiness was established, a dropped event plus the owner's own
+// turn must never complete the request. Before readiness it must not be queued.
 func TestOwnerTurnCannotCompleteUnreportedChannelHop(t *testing.T) {
 	for _, proven := range []bool{false, true} {
 		t.Run(fmt.Sprint(proven), func(t *testing.T) {
@@ -466,7 +466,7 @@ func TestOwnerTurnCannotCompleteUnreportedChannelHop(t *testing.T) {
 			if runtime.holding.Load() != 0 {
 				t.Fatal("worker did not stop")
 			}
-			if deliveries != 1 {
+			if (!proven && deliveries != 0) || (proven && deliveries != 1) {
 				t.Fatalf("proven=%v deliveries=%d", proven, deliveries)
 			}
 			if len(c.reports) != 1 || c.reports[0][0] != "waiting" || r.ran != 0 {
@@ -495,16 +495,9 @@ func TestNewGuardRegistrationResetsChannelProof(t *testing.T) {
 	if !h.channelReady("s1") {
 		t.Fatal("channel proof was not established")
 	}
-	// SessionStart again in the same process (/clear, /resume): its channel still works.
 	h.markGuardReady("s1", 123)
-	if _, trial := h.channelUsable("s1"); !h.guardRegistered("s1", 123) || trial {
-		t.Fatal("a SessionStart in the same process dropped its channel proof")
-	}
-	// Another process holds the session now: it proves itself again (a trial).
-	h.markGuardReady("s1", 456)
-	h.poll("s1", 456)
-	if ok, trial := h.channelUsable("s1"); !ok || !trial {
-		t.Fatalf("a new process reused the previous process's channel proof (ok=%v trial=%v)", ok, trial)
+	if !h.guardRegistered("s1", 123) || h.channelReady("s1") {
+		t.Fatal("a new SessionStart reused the previous process's channel proof")
 	}
 }
 
@@ -543,40 +536,35 @@ func TestChannelReadinessRequiresReportAndResetsOnStart(t *testing.T) {
 	h := newChannelHub()
 	h.poll("s1", 123)
 	h.markGuardReady("s1", 123)
-	// Poll and guard make the window usable, but only for a trial delivery.
-	if ok, trial := h.channelUsable("s1"); !ok || !trial {
-		t.Fatalf("an unproven window gets no trial (ok=%v trial=%v)", ok, trial)
+	if h.channelReady("s1") {
+		t.Fatal("poll and guard incorrectly prove channel readiness")
 	}
-	trialOnly := func(why string) {
-		t.Helper()
-		if ok, trial := h.channelUsable("s1"); !ok || !trial {
-			t.Fatal(why)
-		}
+	if h.report("unknown", "forged") || h.channelReady("s1") {
+		t.Fatal("unknown report proved readiness")
 	}
-	if h.report("unknown", "forged") {
-		t.Fatal("unknown report accepted")
-	}
-	trialOnly("unknown report proved readiness")
 	_, _, _ = h.beginTyped("s1", ChannelDelivery{RequestID: "typed"})
 	if h.report("typed", "  ") {
-		t.Fatal("blank report accepted")
+		t.Fatal("blank report proved readiness")
 	}
 	h.turnEnded("s1")
-	trialOnly("Stop proved readiness")
+	if h.channelReady("s1") {
+		t.Fatal("Stop proved readiness")
+	}
 	_, _, ok := h.beginTyped("s1", ChannelDelivery{RequestID: "typed-confirmed"})
 	if !ok || !h.report("typed-confirmed", "confirmed") {
 		t.Fatal("typed report setup")
 	}
 	h.turnEnded("s1")
-	trialOnly("typed report falsely proved channel delivery")
+	if h.channelReady("s1") {
+		t.Fatal("typed report falsely proved channel delivery")
+	}
 	proveReportTool(t, h, "s1")
-	if ok, trial := h.channelUsable("s1"); !ok || trial || h.channelReady("s2") {
+	if !h.channelReady("s1") || h.channelReady("s2") {
 		t.Fatal("readiness is not session-specific")
 	}
-	h.markGuardReady("s1", 124)
-	h.poll("s1", 124)
-	if _, trial := h.channelUsable("s1"); !trial {
-		t.Fatal("a new process retained readiness")
+	h.markGuardReady("s1", 123)
+	if h.channelReady("s1") {
+		t.Fatal("restart retained readiness")
 	}
 }
 

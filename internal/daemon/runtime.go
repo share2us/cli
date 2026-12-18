@@ -165,10 +165,11 @@ type Runtime struct {
 	channelsOnce  sync.Once
 	channelCaller channelCallerVerifier
 	idleMu        sync.Mutex
-	parkMu        sync.Mutex                // guards parked
-	parked        map[string]bool           // hops waiting here that have not started (hopheld.go)
+	parkMu        sync.Mutex                // guards parked, parkedNonce, hopFile, started (hopheld.go)
+	parked        map[string]bool           // hops waiting here that have not started
 	parkedNonce   map[string]string         // sender|nonce -> the waiting hop's request id
 	hopFile       map[string]string         // request id -> where its file was placed
+	started       map[string]bool           // hops that have started here: never parked again
 	idleCheck     func(session string) bool // set by the agent bridge: is a session idle (its turn over)
 	// zellij is the terminal driver for guarded live delivery. Tests install a
 	// fake before first use; production constructs the system driver lazily.
@@ -253,9 +254,6 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	saved := loadChannelHolds()
 	rt.hub().restoreEnded(saved.Ended)
 	restoredHolds := rt.hub().restore(saved.Holds, processAlive, processStartTime)
-	// Open windows keep their guard registration and channel proof, so live delivery works right after a restart.
-	restoredReady := rt.hub().restoreReady(saved.Ready, processAlive, processStartTime)
-	rt.hub().restoreChannelsOff(saved.ChannelsOffUntil)
 
 	// Single-instance lock + control endpoint. Binding it is the lock.
 	closer, err := daemonctl.Listen(rt.control())
@@ -268,9 +266,6 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 			deps.logf("agent-bridge: could not save the held requests (a restart would lift their guard): %v", err)
 		}
 	})
-	if restoredReady > 0 {
-		deps.logf("agent-bridge: %d open Claude window(s) keep live delivery after the restart", restoredReady)
-	}
 	if restoredHolds > 0 {
 		deps.logf("agent-bridge: %d request(s) still held by a running Claude session were restored after a restart", restoredHolds)
 	}

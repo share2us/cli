@@ -20,6 +20,12 @@ import (
 // parkHop marks req as waiting here without having started.
 func (rt *Runtime) parkHop(deps Deps, req clicore.AgentRequest) {
 	rt.parkMu.Lock()
+	if rt.started[req.ID] {
+		// It may already have reached the session (an Enter that errored, a paste left unverified): it waits again in
+		// this daemon, but stays a replay for the next one.
+		rt.parkMu.Unlock()
+		return
+	}
 	if rt.parked == nil {
 		rt.parked = map[string]bool{}
 	}
@@ -43,10 +49,27 @@ func (rt *Runtime) parkHop(deps Deps, req clicore.AgentRequest) {
 // so after a restart its hand-back would be accepted and it could run twice.
 func (rt *Runtime) hopStarting(deps Deps, req clicore.AgentRequest) error {
 	rt.unpark(req)
-	if deps.SenderPins == nil {
-		return nil
+	if deps.SenderPins != nil {
+		if err := deps.SenderPins.MarkStarted(req, time.Now()); err != nil {
+			return err
+		}
 	}
-	return deps.SenderPins.MarkStarted(req, time.Now())
+	rt.parkMu.Lock()
+	if rt.started == nil {
+		rt.started = map[string]bool{}
+	}
+	rt.started[req.ID] = true
+	rt.parkMu.Unlock()
+	return nil
+}
+
+// hopNotStarted undoes hopStarting for a hop that is known not to have reached the session (nothing was typed, the
+// channel never picked it up): it waits again, and the next daemon may take its hand-back.
+func (rt *Runtime) hopNotStarted(deps Deps, req clicore.AgentRequest) {
+	rt.parkMu.Lock()
+	delete(rt.started, req.ID)
+	rt.parkMu.Unlock()
+	rt.parkHop(deps, req)
 }
 
 // hopSettled ends a waiting hop that will not start (cancelled, expired).
@@ -54,6 +77,7 @@ func (rt *Runtime) hopSettled(deps Deps, req clicore.AgentRequest) {
 	rt.unpark(req)
 	rt.parkMu.Lock()
 	delete(rt.hopFile, req.ID)
+	delete(rt.started, req.ID)
 	rt.parkMu.Unlock()
 	if deps.SenderPins != nil {
 		_ = deps.SenderPins.MarkStarted(req, time.Now())
