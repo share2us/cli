@@ -892,6 +892,7 @@ func (rt *Runtime) holdInjectState(ctx context.Context, client AgentClient, runn
 			}
 			if SessionPaused(req.TargetSessionID) {
 				if lastBlock != "paused" {
+					rt.keepHeldWhilePaused(deps, req)
 					lastBlock = "paused"
 					_ = client.AgentReportResult(ctx, req.ID, "waiting", pausedStatus)
 				}
@@ -975,9 +976,10 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 	// must not accept its copy. If it is taken back unpicked (refused, timed out, stopping), it never reached Claude
 	// and waits as held again (hopNotStarted). A kill in between leaves it started: its hand-back then fails rather
 	// than risk a second run.
-	if err := rt.hopStarting(deps, req); err != nil {
+	newly, err := rt.hopStarting(deps, req)
+	if err != nil {
 		deps.logf("agent-bridge: not delivering %s through the channel: could not record that it started: %v", req.ID, err)
-		rt.hopNotStarted(deps, req)
+		rt.hopNotStarted(deps, req, newly)
 		rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, false, waitingReported)
 		return
 	}
@@ -989,7 +991,7 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 	picked, result, accepted := rt.hub().deliver(req.TargetSessionID, ChannelDelivery{RequestID: req.ID, Prompt: prompt, From: req.SenderDeviceID, Strict: strict})
 	if !accepted {
 		rt.holding.Add(-1)
-		rt.hopNotStarted(deps, req) // the window is busy with another: nothing was queued
+		rt.hopNotStarted(deps, req, newly) // the window is busy with another: nothing was queued
 		rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, true, waitingReported)
 		return
 	}
@@ -999,7 +1001,7 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 		case <-picked:
 		case <-time.After(channelPickup):
 			if rt.hub().withdrawQueued(req.TargetSessionID, req.ID) {
-				rt.hopNotStarted(deps, req)
+				rt.hopNotStarted(deps, req, newly)
 				// The channel went away between the check and the pickup.
 				deps.logf("agent-bridge: the channel of session %s did not take inject %s; waiting for the window instead", req.TargetSessionID, req.ID)
 				rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, false, waitingReported)
@@ -1010,7 +1012,7 @@ func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, ru
 			// Unpicked, it never reached Claude: held again, so the hand-back after the restart is accepted. Picked,
 			// it stays started, and its saved hold lets the next daemon attach to it.
 			if rt.hub().withdrawQueued(req.TargetSessionID, req.ID) {
-				rt.hopNotStarted(deps, req)
+				rt.hopNotStarted(deps, req, newly)
 			}
 			return
 		}
@@ -1211,13 +1213,14 @@ func (rt *Runtime) runInject(ctx context.Context, client AgentClient, runner Age
 }
 
 // startOrFail records that req starts now; when that cannot be recorded it is not run, and the sender is told.
-func (rt *Runtime) startOrFail(ctx context.Context, client AgentClient, deps Deps, req clicore.AgentRequest) bool {
-	if err := rt.hopStarting(deps, req); err != nil {
+func (rt *Runtime) startOrFail(ctx context.Context, client AgentClient, deps Deps, req clicore.AgentRequest) (ok, newly bool) {
+	newly, err := rt.hopStarting(deps, req)
+	if err != nil {
 		deps.logf("agent-bridge: not running %s: could not record that it started: %v", req.ID, err)
 		_ = client.AgentReportResult(ctx, req.ID, "failed", "the receiving device could not record that this task started, so it did not run it")
-		return false
+		return false, newly
 	}
-	return true
+	return true, newly
 }
 
 // runHeadless resumes the session without a window (codex exec resume, claude -p).
@@ -1225,7 +1228,8 @@ func (rt *Runtime) runHeadless(ctx context.Context, client AgentClient, runner A
 	rt.hopMu.Lock()
 	defer rt.hopMu.Unlock()
 	// Started only now, with the run lock held: while it queued behind another run it was still waiting.
-	if !rt.startOrFail(ctx, client, deps, req) {
+	ok, newly := rt.startOrFail(ctx, client, deps, req)
+	if !ok {
 		return
 	}
 	rt.notify("Share2Us", "Running a prompt in your "+req.Tool+" session")
@@ -1262,7 +1266,7 @@ func (rt *Runtime) runHeadless(ctx context.Context, client AgentClient, runner A
 		if errors.Is(err, ErrSessionHeld) {
 			// A window opened the session since the check: nothing ran, so it waits again as not started.
 			rt.hopRunning.Store(false)
-			rt.unstart(req)
+			rt.unstart(req, newly)
 			rt.holdInject(ctx, client, runner, deps, req, shown, prompt, senderName, cwd)
 			return
 		}

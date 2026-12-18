@@ -244,7 +244,7 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 			return
 		}
 		// Started only now, with the session's turn lock held: while it queued behind another hop it was waiting.
-		if !rt.startOrFail(ctx, client, deps, req) {
+		if ok, _ := rt.startOrFail(ctx, client, deps, req); !ok {
 			_ = EndTypedGuard(session, req.ID)
 			return
 		}

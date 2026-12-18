@@ -418,7 +418,7 @@ func TestStartedHopIsNotHeldAgain(t *testing.T) {
 	}
 	runtime := rt()
 	runtime.parkHop(deps, req)
-	if err := runtime.hopStarting(deps, req); err != nil {
+	if _, err := runtime.hopStarting(deps, req); err != nil {
 		t.Fatal(err)
 	}
 	runtime.parkHop(deps, req) // the uncertain-Enter path waits for the window again
@@ -430,10 +430,11 @@ func TestStartedHopIsNotHeldAgain(t *testing.T) {
 	if err := deps.SenderPins.VerifyDelivered(other, self, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := runtime.hopStarting(deps, other); err != nil {
-		t.Fatal(err)
+	newly, err := runtime.hopStarting(deps, other)
+	if err != nil || !newly {
+		t.Fatal(newly, err)
 	}
-	runtime.hopNotStarted(deps, other)
+	runtime.hopNotStarted(deps, other, newly)
 	if err := deps.SenderPins.VerifyDelivered(other, self, time.Now()); err != nil {
 		t.Fatalf("a hop that never reached the session was refused: %v", err)
 	}
@@ -621,5 +622,71 @@ func TestQueuedHeadlessRunStaysHeld(t *testing.T) {
 	<-done
 	if err != nil {
 		t.Fatalf("a hop still queued for the run lock was taken off the held list: %v", err)
+	}
+}
+
+// Only the attempt that started a hop may undo it: a later attempt that is known not to have reached the session
+// (a refused headless run, a refused channel queue) leaves a start an earlier, uncertain attempt made (an errored
+// paste) in place, so the hop's hand-back stays refused.
+func TestLaterAttemptKeepsAnUncertainStart(t *testing.T) {
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "u2", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "go"})
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	runtime := rt()
+	runtime.parkHop(deps, req)
+	if newly, err := runtime.hopStarting(deps, req); err != nil || !newly { // the paste errored: left started
+		t.Fatal(newly, err)
+	}
+	newly, err := runtime.hopStarting(deps, req) // a later headless attempt
+	if err != nil || newly {
+		t.Fatalf("a second start counted as new: %v %v", newly, err)
+	}
+	runtime.hopNotStarted(deps, req, newly) // that attempt was refused before running
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != ErrHopReplayed {
+		t.Fatalf("an uncertain start was undone by a later attempt: %v", err)
+	}
+}
+
+// A start that is undone keeps the hop's first held time: retries do not give it a new 24 hours.
+func TestHeldAgeSurvivesAnUndoneStart(t *testing.T) {
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "a2", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "go"})
+	start := time.Now().Add(-20 * time.Hour)
+	if err := deps.SenderPins.VerifyDelivered(req, self, start); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.SenderPins.MarkHeld(req, start, ""); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := deps.SenderPins.MarkStarted(req, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.SenderPins.MarkHeld(req, now, ""); err != nil { // the channel never took it
+		t.Fatal(err)
+	}
+	if err := deps.SenderPins.VerifyDelivered(req, self, now.Add(10*time.Hour)); err != ErrHopReplayed {
+		t.Fatalf("a hop waiting 30 hours in all was accepted: %v", err)
+	}
+}
+
+// A hop waiting on a paused session has no 24h bound: its hand-back after a long pause is accepted.
+func TestPausedHeldHopOutlivesTheBound(t *testing.T) {
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "p", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "go"})
+	start := time.Now().Add(-30 * time.Hour)
+	if err := deps.SenderPins.VerifyDelivered(req, self, start); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.SenderPins.MarkHeld(req, start, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.SenderPins.MarkPaused(req, start); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != nil {
+		t.Fatalf("the hand-back of a hop paused for 30 hours was refused: %v", err)
 	}
 }

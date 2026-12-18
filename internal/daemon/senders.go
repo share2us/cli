@@ -80,10 +80,20 @@ type senderStore struct {
 // heldHop is a waiting hop's entry: when it was parked, and the file it brought, already placed in the session's
 // inbox (a LAN-staged file is gone after the first handling, so the hand-back reuses this one).
 type heldHop struct {
-	At    time.Time `json:"at"` // when it was first held: kept across restarts, so its age is the hop's whole wait
-	File  string    `json:"file,omitempty"`
-	Taken bool      `json:"taken,omitempty"` // its hand-back was accepted; not held again until it is parked again
+	At      time.Time `json:"at"` // when it was first held: kept across restarts and retries, so its age is the hop's whole wait
+	File    string    `json:"file,omitempty"`
+	Taken   bool      `json:"taken,omitempty"`   // its hand-back was accepted; not held again until it is parked again
+	Started bool      `json:"started,omitempty"` // it started (or may have): a copy is a replay
+	Paused  bool      `json:"paused,omitempty"`  // it waited on a paused session, a wait with no end: no 24h bound
 }
+
+// acceptable reports whether a copy of this hop may be taken back now: it waits here, unstarted, not yet taken back,
+// and within the longest a wait can last.
+func (h heldHop) acceptable(now time.Time) bool {
+	return !h.Taken && !h.Started && !h.expired(now)
+}
+
+func (h heldHop) expired(now time.Time) bool { return !h.Paused && now.Sub(h.At) > heldHopMaxAge }
 
 // UnmarshalJSON never fails: an entry it cannot read (an earlier format) is just not held, which is the safe
 // direction (the hop is then refused as a replay), while a parse error would make the whole store unreadable and
@@ -161,7 +171,7 @@ func (s *SenderPins) save(st senderStore, now time.Time) error {
 		}
 	}
 	for k, h := range st.Held {
-		if _, ok := st.Seen[k]; !ok || now.Sub(h.At) > heldHopMaxAge {
+		if _, ok := st.Seen[k]; !ok || h.expired(now) {
 			delete(st.Held, k) // its nonce aged out, or its wait would have expired: nothing to hand back any more
 		}
 	}
@@ -241,7 +251,7 @@ func (s *SenderPins) VerifyDelivered(req clicore.AgentRequest, selfDeviceID stri
 	seenKey := req.SenderDeviceID + "|" + req.Nonce
 	if _, dup := st.Seen[seenKey]; dup {
 		h, held := st.Held[seenKey]
-		if !held || h.Taken || now.Sub(h.At) > heldHopMaxAge {
+		if !held || !h.acceptable(now) {
 			// Never held, already taken back, or held longer than its wait could last (cancelled or expired while
 			// this machine was off): a copy is a replay.
 			return ErrHopReplayed
@@ -276,7 +286,10 @@ func (s *SenderPins) HeldFile(req clicore.AgentRequest) string {
 	if err != nil {
 		return ""
 	}
-	return st.Held[nonceKey(req)].File
+	if h := st.Held[nonceKey(req)]; h.acceptable(time.Now()) {
+		return h.File
+	}
+	return ""
 }
 
 func nonceKey(req clicore.AgentRequest) string {
@@ -289,10 +302,24 @@ func nonceKey(req clicore.AgentRequest) string {
 // MarkStarted records that a hop is about to start (be typed, delivered or run): from now on a copy is a replay. It
 // must succeed before the hop starts; a hop still listed as held could otherwise run twice after a restart.
 func (s *SenderPins) MarkStarted(req clicore.AgentRequest, now time.Time) error {
-	return s.setHeld(req, now, false, "")
+	return s.updateHeld(req, now, false, func(h *heldHop) { h.Started, h.Taken = true, false })
+}
+
+// MarkPaused records that a held hop waits on a paused session, so it keeps its held entry past the 24h bound.
+func (s *SenderPins) MarkPaused(req clicore.AgentRequest, now time.Time) error {
+	return s.updateHeld(req, now, false, func(h *heldHop) { h.Paused = true })
 }
 
 func (s *SenderPins) setHeld(req clicore.AgentRequest, now time.Time, held bool, file string) error {
+	if !held {
+		return s.MarkStarted(req, now)
+	}
+	return s.updateHeld(req, now, true, func(h *heldHop) { h.File, h.Taken, h.Started = file, false, false })
+}
+
+// updateHeld changes req's held entry with change and saves it when it changed. create makes the entry when there is
+// none (parking); otherwise a hop with no entry is left alone (it is not held, so it is refused anyway).
+func (s *SenderPins) updateHeld(req clicore.AgentRequest, now time.Time, create bool, change func(*heldHop)) error {
 	if req.Nonce == "" {
 		return nil
 	}
@@ -307,17 +334,17 @@ func (s *SenderPins) setHeld(req clicore.AgentRequest, now time.Time, held bool,
 		return nil // never accepted here (or aged out): nothing to mark
 	}
 	cur, was := st.Held[key]
-	if was == held && (!held || (cur.File == file && !cur.Taken)) {
+	if !was && !create {
 		return nil
 	}
-	if held {
-		at := now
-		if was {
-			at = cur.At // the same wait, continued: its age counts from when it was first held
-		}
-		st.Held[key] = heldHop{At: at, File: file}
-	} else {
-		delete(st.Held, key)
+	next := cur
+	if !was {
+		next = heldHop{At: now}
 	}
+	change(&next)
+	if was && next == cur {
+		return nil
+	}
+	st.Held[key] = next
 	return s.save(st, now)
 }

@@ -46,12 +46,11 @@ func (rt *Runtime) parkHop(deps Deps, req clicore.AgentRequest) {
 	}
 }
 
-// hopStarting is called right before req starts. An error means it must not start: the store still lists it as held,
-// so after a restart its hand-back would be accepted and it could run twice.
-func (rt *Runtime) hopStarting(deps Deps, req clicore.AgentRequest) error {
-	// Off the held list on disk first, then out of the parked set: in between, a second hand-over of it is still seen
-	// as waiting here (hopParked, nonceParkedBy) and ignored or refused, never accepted beside it.
-	var err error
+// hopStarting is called right before req starts. An error means it must not start: the store may still list it as
+// held, so after a restart its hand-back would be accepted and it could run twice. newly reports whether this call
+// started it: only that attempt may undo it (hopNotStarted). A hop an earlier attempt may already have put in front of
+// the session (an errored paste or Enter) stays started for good.
+func (rt *Runtime) hopStarting(deps Deps, req clicore.AgentRequest) (newly bool, err error) {
 	if deps.SenderPins != nil {
 		err = deps.SenderPins.MarkStarted(req, time.Now())
 	}
@@ -61,23 +60,36 @@ func (rt *Runtime) hopStarting(deps Deps, req clicore.AgentRequest) error {
 	if rt.started == nil {
 		rt.started = map[string]bool{}
 	}
+	newly = !rt.started[req.ID]
 	rt.started[req.ID] = true
 	rt.parkMu.Unlock()
-	return err
+	return newly, err
 }
 
-// hopNotStarted undoes hopStarting for a hop that is known not to have reached the session (nothing was typed, the
-// channel never picked it up): it waits again, and the next daemon may take its hand-back.
-func (rt *Runtime) hopNotStarted(deps Deps, req clicore.AgentRequest) {
-	rt.unstart(req)
+// hopNotStarted undoes a start this attempt made (newly) for a hop known not to have reached the session by it
+// (nothing was typed, the channel never picked it up): it waits again as held, and the next daemon may take its
+// hand-back. A hop an earlier attempt left uncertain stays started; it waits, but its hand-back is refused.
+func (rt *Runtime) hopNotStarted(deps Deps, req clicore.AgentRequest, newly bool) {
+	rt.unstart(req, newly)
 	rt.parkHop(deps, req)
 }
 
-// unstart forgets that req started, so the wait it goes back to parks it again (it never reached the session).
-func (rt *Runtime) unstart(req clicore.AgentRequest) {
+// unstart forgets a start this attempt made (newly), so the wait it goes back to parks it again.
+func (rt *Runtime) unstart(req clicore.AgentRequest, newly bool) {
+	if !newly {
+		return
+	}
 	rt.parkMu.Lock()
 	delete(rt.started, req.ID)
 	rt.parkMu.Unlock()
+}
+
+// keepHeldWhilePaused marks req's held entry as waiting on a paused session: such a wait has no end, so the entry does
+// not age out after the usual 24 hours.
+func (rt *Runtime) keepHeldWhilePaused(deps Deps, req clicore.AgentRequest) {
+	if deps.SenderPins != nil {
+		_ = deps.SenderPins.MarkPaused(req, time.Now())
+	}
 }
 
 // hopSettled ends a waiting hop that will not start (cancelled, expired).

@@ -144,11 +144,12 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
 		return false // the hold path sees the cancel and drops it
 	}
-	if err := rt.hopStarting(deps, req); err != nil {
-		// Still listed as waiting: typing it now could run it twice after a restart.
+	newly, err := rt.hopStarting(deps, req)
+	if err != nil {
+		// Perhaps still listed as waiting: typing it now could run it twice after a restart.
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
-		rt.parkHop(deps, req)
+		rt.hopNotStarted(deps, req, newly)
 		deps.logf("agent-bridge: not typing %s: could not record that it started: %v", req.ID, err)
 		return false
 	}
@@ -159,7 +160,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 			rt.hub().withdraw(req.TargetSessionID, req.ID)
 			_ = EndTypedGuard(req.TargetSessionID, req.ID)
 			rt.noteTypedBlock(req.ID, "its input holds unsent text that could not be set aside")
-			rt.hopNotStarted(deps, req) // nothing was typed: it waits again
+			rt.hopNotStarted(deps, req, newly) // nothing was typed: it waits again
 			return false
 		}
 	}
