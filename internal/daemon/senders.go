@@ -275,7 +275,11 @@ func (s *SenderPins) VerifyDelivered(req clicore.AgentRequest, selfDeviceID stri
 // after a restart (VerifyDelivered then accepts it once more). Unsigned hops have no nonce and need nothing.
 func (s *SenderPins) MarkHeld(req clicore.AgentRequest, now time.Time, file, fileSHA string) error {
 	return s.updateHeld(req, now, true, func(h *heldHop) {
-		h.Request, h.File, h.FileSHA, h.Taken, h.Started = req.ID, file, fileSHA, false, false
+		h.Request, h.File, h.FileSHA, h.Taken, h.Started, h.Paused = req.ID, file, fileSHA, false, false, false
+		// Its wait began when it was sent, as the hold loop counts it (requestDeadline), not when it reached here.
+		if created, err := time.Parse(time.RFC3339, req.CreatedAt); err == nil && created.Before(h.At) {
+			h.At = created
+		}
 	})
 }
 

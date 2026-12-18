@@ -901,6 +901,7 @@ func (rt *Runtime) holdInjectState(ctx context.Context, client AgentClient, runn
 			}
 			if lastBlock == "paused" {
 				lastBlock = ""
+				rt.parkHop(deps, req) // held again without the paused mark: its wait has a bound once more
 				_ = client.AgentReportResult(ctx, req.ID, "waiting", "Waiting: its owner resumed deliveries; it is delivered next.")
 			}
 			// Prefer a proven channel; if the organisation blocks it, a verified

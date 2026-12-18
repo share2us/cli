@@ -168,11 +168,16 @@ func (rt *Runtime) hopParked(id string) bool {
 // regular file directly in the inbox of the session's current directory, with the digest it was placed with.
 // Otherwise (the session moved, the file is gone or was changed) it is fetched and placed again.
 func heldFileUsable(file placedFile, cwd string) bool {
-	inbox := filepath.Join(cwd, ".s2u-inbox")
-	if file.Path == "" || file.SHA == "" || cwd == "" || filepath.Dir(filepath.Clean(file.Path)) != inbox {
+	if file.Path == "" || file.SHA == "" || cwd == "" {
 		return false
 	}
-	if dir, err := os.Lstat(inbox); err != nil || !dir.IsDir() { // a symlinked inbox is refused, as when placing
+	inbox := filepath.Join(cwd, ".s2u-inbox")
+	dir, err := os.Lstat(inbox)
+	if err != nil || !dir.IsDir() { // a symlinked inbox is refused, as when placing
+		return false
+	}
+	// The same directory, whichever path names it (a window's cwd and its binding may differ by a symlink).
+	if parent, err := os.Stat(filepath.Dir(filepath.Clean(file.Path))); err != nil || !os.SameFile(parent, dir) {
 		return false
 	}
 	st, err := os.Lstat(file.Path)

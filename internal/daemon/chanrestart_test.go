@@ -743,3 +743,56 @@ func TestHopArrivingWhilePausedIsHeldAsPaused(t *testing.T) {
 		t.Fatalf("a paused hop's hand-back was refused: %v", err)
 	}
 }
+
+// Resuming a paused session takes the paused mark off a held hop: from then on its wait has the 24h bound again.
+func TestResumedHopIsBoundAgain(t *testing.T) {
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "rz", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "go"})
+	now := time.Now()
+	if err := deps.SenderPins.VerifyDelivered(req, self, now); err != nil {
+		t.Fatal(err)
+	}
+	_ = deps.SenderPins.MarkHeld(req, now, "", "")
+	_ = deps.SenderPins.MarkPaused(req, now)
+	_ = deps.SenderPins.MarkHeld(req, now, "", "") // resumed
+	if err := deps.SenderPins.VerifyDelivered(req, self, now.Add(30*time.Hour)); err != ErrHopReplayed {
+		t.Fatalf("a resumed hop kept its unbounded wait: %v", err)
+	}
+}
+
+// A held hop's wait counts from when it was sent, like the hold loop's: a hop that reached this machine late is not
+// given a fresh 24 hours.
+func TestHeldAgeCountsFromWhenItWasSent(t *testing.T) {
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "late", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "go"})
+	req.CreatedAt = time.Now().Add(-20 * time.Hour).UTC().Format(time.RFC3339)
+	now := time.Now()
+	if err := deps.SenderPins.VerifyDelivered(req, self, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.SenderPins.MarkHeld(req, now, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.SenderPins.VerifyDelivered(req, self, now.Add(10*time.Hour)); err != ErrHopReplayed {
+		t.Fatalf("a hop sent 30 hours ago was taken back: %v", err)
+	}
+}
+
+// The held file is reused when the session's directory is named through a symlink.
+func TestHeldFileReusedThroughASymlinkedProject(t *testing.T) {
+	real := t.TempDir()
+	link := filepath.Join(t.TempDir(), "proj")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skip("no symlinks here")
+	}
+	if err := os.MkdirAll(filepath.Join(real, ".s2u-inbox"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(real, ".s2u-inbox", "a.txt")
+	if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !heldFileUsable(placedFile{f, fileSHA(f)}, link) {
+		t.Fatal("the file placed under the real path was not reused through the symlinked project")
+	}
+}
