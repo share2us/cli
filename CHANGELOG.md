@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261218062039] - 2026-12-18
+
 ### Fixed
 
 - Guard: a delivered prompt could edit the agent's own settings or rules files by spelling the path differently (`.claude//settings.json`, `.claude/x/../settings.json`, other letter case, a trailing dot): the protected-file check compared the raw text. It now compares the cleaned path, case-insensitively.
