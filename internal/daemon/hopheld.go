@@ -4,6 +4,9 @@
 package daemon
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -40,7 +43,7 @@ func (rt *Runtime) parkHop(deps Deps, req clicore.AgentRequest) {
 	file := rt.hopFile[req.ID]
 	rt.parkMu.Unlock()
 	if deps.SenderPins != nil {
-		if err := deps.SenderPins.MarkHeld(req, time.Now(), file); err != nil {
+		if err := deps.SenderPins.MarkHeld(req, time.Now(), file.Path, file.SHA); err != nil {
 			deps.logf("agent-bridge: could not record that %s waits here (a restart would fail it): %v", req.ID, err)
 		}
 	}
@@ -113,14 +116,32 @@ func (rt *Runtime) unpark(req clicore.AgentRequest) {
 	rt.parkMu.Unlock()
 }
 
-// noteHopFile remembers where req's file was placed, so a parked hop's hand-back can reuse it.
+// placedFile is where a hop's file was placed in the session's inbox, and the SHA-256 of what was placed.
+type placedFile struct{ Path, SHA string }
+
+// noteHopFile remembers where req's file was placed and what it held, so a parked hop's hand-back can reuse it only
+// while it is unchanged.
 func (rt *Runtime) noteHopFile(id, path string) {
+	sum := fileSHA(path)
 	rt.parkMu.Lock()
 	defer rt.parkMu.Unlock()
 	if rt.hopFile == nil {
-		rt.hopFile = map[string]string{}
+		rt.hopFile = map[string]placedFile{}
 	}
-	rt.hopFile[id] = path
+	rt.hopFile[id] = placedFile{Path: path, SHA: sum}
+}
+
+func fileSHA(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // nonceParkedBy is the request id of the hop waiting here with req's sender and nonce ("" when none). A held nonce is
@@ -143,17 +164,17 @@ func (rt *Runtime) hopParked(id string) bool {
 	return rt.parked[id]
 }
 
-// heldFileUsable reports whether a held hop's placed file is still there to hand to the session again: a regular file
-// directly in the inbox of the session's current directory. Otherwise (the session moved, the file is gone) it is
-// fetched and placed again.
-func heldFileUsable(path, cwd string) bool {
+// heldFileUsable reports whether a held hop's placed file is still there, unchanged, to hand to the session again: a
+// regular file directly in the inbox of the session's current directory, with the digest it was placed with.
+// Otherwise (the session moved, the file is gone or was changed) it is fetched and placed again.
+func heldFileUsable(file placedFile, cwd string) bool {
 	inbox := filepath.Join(cwd, ".s2u-inbox")
-	if path == "" || cwd == "" || filepath.Dir(filepath.Clean(path)) != inbox {
+	if file.Path == "" || file.SHA == "" || cwd == "" || filepath.Dir(filepath.Clean(file.Path)) != inbox {
 		return false
 	}
 	if dir, err := os.Lstat(inbox); err != nil || !dir.IsDir() { // a symlinked inbox is refused, as when placing
 		return false
 	}
-	st, err := os.Lstat(path)
-	return err == nil && st.Mode().IsRegular()
+	st, err := os.Lstat(file.Path)
+	return err == nil && st.Mode().IsRegular() && fileSHA(file.Path) == file.SHA
 }

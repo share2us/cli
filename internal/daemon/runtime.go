@@ -168,7 +168,7 @@ type Runtime struct {
 	parkMu        sync.Mutex                // guards parked, parkedNonce, hopFile, started (hopheld.go)
 	parked        map[string]bool           // hops waiting here that have not started
 	parkedNonce   map[string]string         // sender|nonce -> the waiting hop's request id
-	hopFile       map[string]string         // request id -> where its file was placed
+	hopFile       map[string]placedFile     // request id -> where its file was placed, and its digest
 	started       map[string]bool           // hops that have started here: never parked again
 	idleCheck     func(session string) bool // set by the agent bridge: is a session idle (its turn over)
 	// zellij is the terminal driver for guarded live delivery. Tests install a

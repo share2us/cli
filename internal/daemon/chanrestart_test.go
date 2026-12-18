@@ -304,7 +304,7 @@ func TestHeldNonceIsAcceptedOnce(t *testing.T) {
 	if err := pins.VerifyDelivered(req, self, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := pins.MarkHeld(req, now, ""); err != nil {
+	if err := pins.MarkHeld(req, now, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := pins.VerifyDelivered(req, self, now); err != nil {
@@ -313,7 +313,7 @@ func TestHeldNonceIsAcceptedOnce(t *testing.T) {
 	if err := pins.VerifyDelivered(req, self, now); err != ErrHopReplayed {
 		t.Fatalf("held hop accepted twice: %v", err)
 	}
-	if err := pins.MarkHeld(req, now, ""); err != nil {
+	if err := pins.MarkHeld(req, now, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := pins.MarkStarted(req, now); err != nil {
@@ -324,7 +324,7 @@ func TestHeldNonceIsAcceptedOnce(t *testing.T) {
 	}
 	// A nonce never seen here cannot be marked held (so it cannot skip the first check either).
 	other := signedReq(t, clicore.AgentRequest{ID: "m", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "go"})
-	if err := pins.MarkHeld(other, now, ""); err != nil {
+	if err := pins.MarkHeld(other, now, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := pins.VerifyDelivered(other, self, now); err != nil {
@@ -508,7 +508,7 @@ func TestStaleHeldHopIsAReplay(t *testing.T) {
 	if err := pins.VerifyDelivered(req, self, then); err != nil {
 		t.Fatal(err)
 	}
-	if err := pins.MarkHeld(req, then, ""); err != nil {
+	if err := pins.MarkHeld(req, then, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := pins.VerifyDelivered(req, self, time.Now()); err != ErrHopReplayed {
@@ -526,7 +526,7 @@ func TestAdoptedHopIsMarkedStarted(t *testing.T) {
 	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := deps.SenderPins.MarkHeld(req, time.Now(), ""); err != nil { // picked, but the old daemon died first
+	if err := deps.SenderPins.MarkHeld(req, time.Now(), "", ""); err != nil { // picked, but the old daemon died first
 		t.Fatal(err)
 	}
 	runtime := rt()
@@ -557,10 +557,11 @@ func TestHeldFileReusedOnlyFromTheCurrentInbox(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !heldFileUsable(mine, dir) {
+	sum := fileSHA(mine)
+	if !heldFileUsable(placedFile{mine, sum}, dir) {
 		t.Fatal("the file in the session's own inbox was not reused")
 	}
-	if heldFileUsable(theirs, dir) || heldFileUsable(filepath.Join(dir, "a.txt"), dir) {
+	if heldFileUsable(placedFile{theirs, sum}, dir) || heldFileUsable(placedFile{filepath.Join(dir, "a.txt"), sum}, dir) {
 		t.Fatal("a file outside the session's inbox was reused")
 	}
 	// An inbox replaced by a symlink is not followed.
@@ -568,8 +569,15 @@ func TestHeldFileReusedOnlyFromTheCurrentInbox(t *testing.T) {
 	if err := os.Symlink(filepath.Join(other, ".s2u-inbox"), filepath.Join(linked, ".s2u-inbox")); err != nil {
 		t.Skip("no symlinks here")
 	}
-	if heldFileUsable(filepath.Join(linked, ".s2u-inbox", "a.txt"), linked) {
+	if heldFileUsable(placedFile{filepath.Join(linked, ".s2u-inbox", "a.txt"), sum}, linked) {
 		t.Fatal("a file through a symlinked inbox was reused")
+	}
+	// A file changed since it was placed is not reused.
+	if err := os.WriteFile(mine, []byte("changed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if heldFileUsable(placedFile{mine, sum}, dir) {
+		t.Fatal("a changed file was reused")
 	}
 }
 
@@ -583,14 +591,14 @@ func TestHeldAgeSurvivesReParking(t *testing.T) {
 	if err := pins.VerifyDelivered(req, self, start); err != nil {
 		t.Fatal(err)
 	}
-	if err := pins.MarkHeld(req, start, ""); err != nil {
+	if err := pins.MarkHeld(req, start, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
 	if err := pins.VerifyDelivered(req, self, now); err != nil { // the first restart's hand-back
 		t.Fatal(err)
 	}
-	if err := pins.MarkHeld(req, now, ""); err != nil { // parked again by the new daemon
+	if err := pins.MarkHeld(req, now, "", ""); err != nil { // parked again by the new daemon
 		t.Fatal(err)
 	}
 	if err := pins.VerifyDelivered(req, self, now.Add(10*time.Hour)); err != ErrHopReplayed {
@@ -607,8 +615,7 @@ func TestQueuedHeadlessRunStaysHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := rt()
-	runtime.parkHop(deps, req)
-	runtime.hopMu.Lock() // another hop is running
+	runtime.hopMu.Lock() // another hop is running; this one came straight from the server (no window wait)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
@@ -657,14 +664,14 @@ func TestHeldAgeSurvivesAnUndoneStart(t *testing.T) {
 	if err := deps.SenderPins.VerifyDelivered(req, self, start); err != nil {
 		t.Fatal(err)
 	}
-	if err := deps.SenderPins.MarkHeld(req, start, ""); err != nil {
+	if err := deps.SenderPins.MarkHeld(req, start, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
 	if err := deps.SenderPins.MarkStarted(req, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := deps.SenderPins.MarkHeld(req, now, ""); err != nil { // the channel never took it
+	if err := deps.SenderPins.MarkHeld(req, now, "", ""); err != nil { // the channel never took it
 		t.Fatal(err)
 	}
 	if err := deps.SenderPins.VerifyDelivered(req, self, now.Add(10*time.Hour)); err != ErrHopReplayed {
@@ -680,7 +687,7 @@ func TestPausedHeldHopOutlivesTheBound(t *testing.T) {
 	if err := deps.SenderPins.VerifyDelivered(req, self, start); err != nil {
 		t.Fatal(err)
 	}
-	if err := deps.SenderPins.MarkHeld(req, start, ""); err != nil {
+	if err := deps.SenderPins.MarkHeld(req, start, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := deps.SenderPins.MarkPaused(req, start); err != nil {
@@ -688,5 +695,51 @@ func TestPausedHeldHopOutlivesTheBound(t *testing.T) {
 	}
 	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != nil {
 		t.Fatalf("the hand-back of a hop paused for 30 hours was refused: %v", err)
+	}
+}
+
+// A held hop is taken back only under the request it was held as: the same signed hop under another request id is a
+// replay.
+func TestHeldHopTakenBackOnlyUnderItsRequest(t *testing.T) {
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "r1", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "go"})
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.SenderPins.MarkHeld(req, time.Now(), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	copyReq := req
+	copyReq.ID = "r2"
+	if err := deps.SenderPins.VerifyDelivered(copyReq, self, time.Now()); err != ErrHopReplayed {
+		t.Fatalf("the held hop was taken back under another request: %v", err)
+	}
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now()); err != nil {
+		t.Fatalf("its own hand-back was refused: %v", err)
+	}
+}
+
+// A hop that arrives while its session is paused is held as paused from the start.
+func TestHopArrivingWhilePausedIsHeldAsPaused(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	shortPickup(t)
+	dir := t.TempDir()
+	if _, _, err := BindSession(dir, "claude", "", "win-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetPaused(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	deps := keyedDeps()
+	req := signedReq(t, clicore.AgentRequest{ID: "pz", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "go"})
+	runtime := rt()
+	ctx, cancel := context.WithCancel(t.Context())
+	runtime.handleInject(ctx, &lockedClient{}, &safeSessions{f: &sessionFake{discovered: []DiscoveredSession{{SessionID: "win-1", Tool: "claude", Project: dir}}}}, deps, req)
+	waitUntil(t, "the hop to wait", func() bool { return runtime.hopParked("pz") })
+	cancel()
+	waitHolding(t, runtime)
+	// 30 hours later, the hand-back is still accepted: a paused wait has no 24h bound.
+	if err := deps.SenderPins.VerifyDelivered(req, self, time.Now().Add(30*time.Hour)); err != nil {
+		t.Fatalf("a paused hop's hand-back was refused: %v", err)
 	}
 }

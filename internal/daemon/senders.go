@@ -80,8 +80,10 @@ type senderStore struct {
 // heldHop is a waiting hop's entry: when it was parked, and the file it brought, already placed in the session's
 // inbox (a LAN-staged file is gone after the first handling, so the hand-back reuses this one).
 type heldHop struct {
-	At      time.Time `json:"at"` // when it was first held: kept across restarts and retries, so its age is the hop's whole wait
+	At      time.Time `json:"at"`                // when it was first held: kept across restarts and retries, so its age is the hop's whole wait
+	Request string    `json:"request,omitempty"` // the request it was held under: only that request's hand-back is accepted
 	File    string    `json:"file,omitempty"`
+	FileSHA string    `json:"file_sha,omitempty"`
 	Taken   bool      `json:"taken,omitempty"`   // its hand-back was accepted; not held again until it is parked again
 	Started bool      `json:"started,omitempty"` // it started (or may have): a copy is a replay
 	Paused  bool      `json:"paused,omitempty"`  // it waited on a paused session, a wait with no end: no 24h bound
@@ -251,7 +253,7 @@ func (s *SenderPins) VerifyDelivered(req clicore.AgentRequest, selfDeviceID stri
 	seenKey := req.SenderDeviceID + "|" + req.Nonce
 	if _, dup := st.Seen[seenKey]; dup {
 		h, held := st.Held[seenKey]
-		if !held || !h.acceptable(now) {
+		if !held || !h.acceptable(now) || h.Request != req.ID {
 			// Never held, already taken back, or held longer than its wait could last (cancelled or expired while
 			// this machine was off): a copy is a replay.
 			return ErrHopReplayed
@@ -271,25 +273,27 @@ func (s *SenderPins) VerifyDelivered(req clicore.AgentRequest, selfDeviceID stri
 
 // MarkHeld records that an accepted hop waits on this machine without having started, so the server may hand it back
 // after a restart (VerifyDelivered then accepts it once more). Unsigned hops have no nonce and need nothing.
-func (s *SenderPins) MarkHeld(req clicore.AgentRequest, now time.Time, file string) error {
-	return s.setHeld(req, now, true, file)
+func (s *SenderPins) MarkHeld(req clicore.AgentRequest, now time.Time, file, fileSHA string) error {
+	return s.updateHeld(req, now, true, func(h *heldHop) {
+		h.Request, h.File, h.FileSHA, h.Taken, h.Started = req.ID, file, fileSHA, false, false
+	})
 }
 
-// HeldFile is the inbox path a held hop's file was placed at ("" when none, or the hop is not held).
-func (s *SenderPins) HeldFile(req clicore.AgentRequest) string {
+// HeldFile is where a held hop's file was placed and its digest (empty when none, or the hop cannot be taken back).
+func (s *SenderPins) HeldFile(req clicore.AgentRequest) (path, sha string) {
 	if req.Nonce == "" {
-		return ""
+		return "", ""
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, err := s.load()
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	if h := st.Held[nonceKey(req)]; h.acceptable(time.Now()) {
-		return h.File
+	if h := st.Held[nonceKey(req)]; h.acceptable(time.Now()) && h.Request == req.ID {
+		return h.File, h.FileSHA
 	}
-	return ""
+	return "", ""
 }
 
 func nonceKey(req clicore.AgentRequest) string {
@@ -308,13 +312,6 @@ func (s *SenderPins) MarkStarted(req clicore.AgentRequest, now time.Time) error 
 // MarkPaused records that a held hop waits on a paused session, so it keeps its held entry past the 24h bound.
 func (s *SenderPins) MarkPaused(req clicore.AgentRequest, now time.Time) error {
 	return s.updateHeld(req, now, false, func(h *heldHop) { h.Paused = true })
-}
-
-func (s *SenderPins) setHeld(req clicore.AgentRequest, now time.Time, held bool, file string) error {
-	if !held {
-		return s.MarkStarted(req, now)
-	}
-	return s.updateHeld(req, now, true, func(h *heldHop) { h.File, h.Taken, h.Started = file, false, false })
 }
 
 // updateHeld changes req's held entry with change and saves it when it changed. create makes the entry when there is

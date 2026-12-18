@@ -532,7 +532,7 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 		return
 	}
 	var env InjectEnvelope
-	heldFile := "" // a handed-back hop's file, placed when it first arrived
+	var heldFile placedFile // a handed-back hop's file, placed when it first arrived
 	if req.Kind == "channel" {
 		// An @mention in a sharenet project (ADR-053): no sending device to verify; the server
 		// vouches for the author, and the prompt is the message the project's members see.
@@ -566,7 +566,7 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 			_ = client.AgentReportResult(ctx, req.ID, "failed", "refused by the receiving device: "+ErrHopReplayed.Error())
 			return
 		}
-		heldFile = deps.SenderPins.HeldFile(req) // read before VerifyDelivered takes the hop off the held list
+		heldFile.Path, heldFile.SHA = deps.SenderPins.HeldFile(req) // read before VerifyDelivered takes the hop off the held list
 		if verr := deps.SenderPins.VerifyDelivered(req, deps.DeviceSessionID, time.Now()); verr != nil {
 			deps.logf("agent-bridge: refusing inject %s from %s: %v", req.ID, req.SenderDeviceID, verr)
 			rt.notify("Share2Us", "Refused a prompt that could not be verified as coming from its sender")
@@ -692,7 +692,7 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 			}
 			ciphertext = bytes.NewReader(remote)
 		}
-		path := heldFile
+		path := heldFile.Path
 		if !reuse {
 			ck, kerr := deps.OpenContentKey(req.SealedFileKey)
 			if kerr != nil {
@@ -872,6 +872,7 @@ func (rt *Runtime) holdInjectState(ctx context.Context, client AgentClient, runn
 	lastBlock := ""
 	if SessionPaused(req.TargetSessionID) {
 		lastBlock = "paused" // holdMessages already said so
+		rt.keepHeldWhilePaused(deps, req)
 	}
 	go func() {
 		defer rt.holding.Add(-1)
@@ -1205,6 +1206,9 @@ func sessionHeld(ctx context.Context, runner AgentRunner, sessionID string) bool
 // runInject runs the hop in the target session itself and reports the result: in its open
 // `s2u codex` window when there is one, else headless.
 func (rt *Runtime) runInject(ctx context.Context, client AgentClient, runner AgentRunner, deps Deps, req clicore.AgentRequest, shown, prompt, senderName, cwd string, waited time.Duration) {
+	// Waiting until it holds its run or turn lock (startOrFail): parked, so a restart while it queues behind another
+	// run takes its hand-back. (A no-op for a hop an earlier attempt left started.)
+	rt.parkHop(deps, req)
 	if req.Tool == "codex" && CodexLiveReady(req.TargetSessionID) > 0 {
 		rt.startCodexLive(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, waited)
 		return
