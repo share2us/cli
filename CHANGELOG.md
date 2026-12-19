@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261219202812] - 2026-12-19
+
 ### Fixed
 
 - Agents: restarting Share2Us (an update, a crash, a service restart) while an agent was working on a channel request lifted that request's read-only guard, and the server could deliver the same task into the session a second time. Held requests are now saved on disk. After a restart, Share2Us restores each one whose Claude session is still running, so the guard is back straight away. When the server hands the task over again, Share2Us waits for the running copy's report instead of delivering it again. A request whose session has exited ends by itself. A request the server no longer has waiting keeps its guard until the turn running it ends or the session is idle, then ends by itself. Blocked and waiting actions recorded before the restart are still reported to the sender.
