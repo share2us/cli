@@ -312,6 +312,7 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 		approvals := approvalWatch{}
 		stuck := typedStuckWatch{}
 		var out string
+		cancelled := false // cancelled by its sender, but still running (the Escape did not reach it)
 	wait:
 		for {
 			select {
@@ -334,13 +335,18 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+".")
 				return
 			case <-ticker.C:
-				if cancelledBySender(ctx, client, req.ID) {
+				if !cancelled && cancelledBySender(ctx, client, req.ID) {
 					deps.logf("agent-bridge: typed inject %s cancelled while running", req.ID)
-					rt.hub().withdraw(req.TargetSessionID, req.ID)
-					hop.Status = "cancelled"
-					_ = AppendHop(hop)
-					rt.interruptTypedTurn(ctx, deps, req.TargetSessionID, req.ID, pane.Session, pane.Pane)
-					return
+					// The guard is lifted only once the turn is stopped: a turn the Escape could not reach keeps
+					// running, so it stays guarded until it ends (the result below).
+					if rt.interruptTypedTurn(ctx, deps, req.TargetSessionID, req.ID, pane.Session, pane.Pane) {
+						rt.hub().withdraw(req.TargetSessionID, req.ID)
+						hop.Status = "cancelled"
+						_ = AppendHop(hop)
+						return
+					}
+					cancelled = true
+					rt.notify("Share2Us", cancelledButRunningNote(req.Tool))
 				}
 				approvals.check(ctx, rt, client, req, pane)
 				if reason := rt.typedStuck(&stuck, req.ID, req.TargetSessionID, approvals.screen, approvals.screenOK); reason != "" {
@@ -357,6 +363,9 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 			}
 		}
 		hop.Status = "done"
+		if cancelled {
+			hop.Status = "cancelled"
+		}
 		_ = AppendHop(hop)
 		if strings.TrimSpace(out) == "" {
 			out = noReportResult
@@ -468,9 +477,16 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		for {
 			select {
 			case <-aborted:
+				// As on the verified path: the daemon may have ended it (a release, a dead session) with its own
+				// reason, and the typed-guard marker must go with it, or every later tool call stays blocked.
+				msg := rt.hub().takeEndReason(req.ID)
+				if msg == "" {
+					msg = "The typed turn was interrupted by a later owner turn."
+				}
+				_ = EndTypedGuard(req.TargetSessionID, req.ID)
 				_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 					Target: req.TargetSessionID, Mode: "typed", Status: "failed", Prompt: shown})
-				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed turn was interrupted by a later owner turn.")
+				_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
 				return
 			case out := <-result:
 				// The turn ended (submitted by Share2Us below, or by the owner).
@@ -537,6 +553,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				}
 				if time.Now().After(deadline) {
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
+					_ = EndTypedGuard(req.TargetSessionID, req.ID)
 					_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 						Target: req.TargetSessionID, Mode: "expired", Status: "failed", Prompt: shown})
 					_ = client.AgentReportResult(ctx, req.ID, "failed", "The Claude input was not submitted or cleared within "+injectHoldMax.String()+".")

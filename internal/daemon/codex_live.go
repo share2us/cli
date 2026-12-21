@@ -270,6 +270,7 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 			hop.Waited = waited.Round(time.Second).String()
 		}
 		deadline := requestDeadline(req)
+		cancelled := false // cancelled by its sender, but the Escape did not reach the window
 		t := time.NewTicker(codexLivePoll)
 		defer t.Stop()
 		for {
@@ -285,6 +286,9 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 					return
 				}
 				hop.Status = "done"
+				if cancelled {
+					hop.Status = "cancelled"
+				}
 				_ = AppendHop(hop)
 				if len(reply) > maxReportedResult {
 					reply = reply[:maxReportedResult]
@@ -293,19 +297,24 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 				return
 			case <-t.C:
 			}
-			if cancelledBySender(ctx, client, req.ID) {
+			if !cancelled && cancelledBySender(ctx, client, req.ID) {
 				// Interrupted with Escape in its zellij pane, read from the Codex process (a
 				// window outside zellij can't be reached: its turn finishes, and the server
 				// refuses the reply).
 				deps.logf("agent-bridge: codex inject %s cancelled while running", req.ID)
-				hop.Status = "cancelled"
-				_ = AppendHop(hop)
 				zs, zp := "", ""
 				if pane := ProcessZellijPane(pid); pane != nil {
 					zs, zp = pane.Session, pane.Pane
 				}
-				rt.interruptTypedTurn(ctx, deps, session, req.ID, zs, zp)
-				return
+				if rt.interruptTypedTurn(ctx, deps, session, req.ID, zs, zp) {
+					hop.Status = "cancelled"
+					_ = AppendHop(hop)
+					return
+				}
+				// Still running: keep it guarded and wait for its turn to end.
+				cancelled = true
+				rt.notify("Share2Us", cancelledButRunningNote(req.Tool))
+				continue
 			}
 			fail := ""
 			switch {

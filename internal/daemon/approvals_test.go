@@ -59,11 +59,11 @@ func TestSelfProtectionIsNeverApprovable(t *testing.T) {
 }
 
 func TestActionDisplayHidesSecrets(t *testing.T) {
-	if got := actionDisplay("ip -4 addr"); got != "ip -4 addr" {
-		t.Fatalf("plain: %q", got)
+	if got, why := actionDisplay("ip -4 addr"); got != "ip -4 addr" || why != "" {
+		t.Fatalf("plain: %q %q", got, why)
 	}
-	got := actionDisplay("curl -H 'Authorization: Bearer ghp_u8jzPde0IgxLd6GncfBAepfJBd0Kh8oOOL8d' https://api.github.com")
-	if strings.Contains(got, "ghp_") || !strings.HasPrefix(got, "curl") {
+	got, why := actionDisplay("curl -H 'Authorization: Bearer ghp_u8jzPde0IgxLd6GncfBAepfJBd0Kh8oOOL8d' https://api.github.com")
+	if strings.Contains(got, "ghp_") || (why == "" && !strings.HasPrefix(got, "curl")) {
 		t.Fatalf("secret shown: %q", got)
 	}
 	if ActionHash("Bash", "a") == ActionHash("Edit", "a") {

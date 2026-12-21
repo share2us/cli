@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	clicore "github.com/share2us/cli-core"
 	"github.com/share2us/cli-core/daemonctl"
@@ -40,17 +42,42 @@ var (
 	parkedLifetime = 24 * time.Hour
 )
 
-// ActionText is what an approval and a grant are about: a Bash command, or a tool on a path.
+// ActionText is what an approval and a grant are about: a Bash command, a tool on a path, a URL or
+// search, or else the tool with its whole input. A tool's name alone made an approval for one
+// WebFetch (or one message to one recipient) cover every later call of that tool.
 func ActionText(tool string, input map[string]any) string {
 	if cmd, ok := input["command"].(string); ok && tool == "Bash" {
 		return strings.TrimSpace(cmd)
 	}
-	for _, k := range []string{"file_path", "notebook_path", "path"} {
-		if p, ok := input[k].(string); ok && p != "" {
-			return tool + " " + p
+	switch tool {
+	case "WebFetch":
+		// The prompt only says what to take from the page; the URL is what is fetched.
+		if u, ok := input["url"].(string); ok && u != "" {
+			return tool + " " + u
+		}
+	case "WebSearch":
+		if q, ok := input["query"].(string); ok && q != "" && len(input) == 1 {
+			return tool + " " + q
 		}
 	}
-	return tool
+	// Claude's own file tools are about a path. An MCP tool's other arguments (a message, a
+	// recipient) matter as much as a path, so it gets its whole input below.
+	if !strings.HasPrefix(tool, "mcp__") {
+		for _, k := range []string{"file_path", "notebook_path", "path"} {
+			if p, ok := input[k].(string); ok && p != "" {
+				return tool + " " + p
+			}
+		}
+	}
+	if len(input) == 0 {
+		return tool
+	}
+	// json.Marshal sorts map keys, so the same input always gives the same text and hash.
+	b, err := json.Marshal(input)
+	if err != nil {
+		return tool + " (input not readable)"
+	}
+	return tool + " " + string(b)
 }
 
 // ActionHash identifies an action exactly without sending it anywhere.
@@ -59,21 +86,81 @@ func ActionHash(tool, text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// actionDisplay is what the owner is shown: the action, or its program name only when it
-// looks like it carries a secret (the scanner gives no positions, so it isn't partly shown).
-func actionDisplay(text string) string {
-	if res, err := clicore.ScanBytesForSecrets([]byte(text), clicore.SecretScanOptions{}); err == nil && len(res.Findings) > 0 {
-		first := strings.Fields(text)
-		name := "command"
-		if len(first) > 0 {
-			name = first[0]
+// maxActionDisplay is the longest action the owner is asked about (the API cuts what it stores at
+// 2000 characters, and a cut text would be approved by the hash of what the owner never saw).
+const maxActionDisplay = 2000
+
+// actionDisplay is what the owner is shown. It must show the whole action, since the approval and
+// any grant cover exactly that: a word that looks like a secret is replaced by [secret], characters
+// that render invisibly or reorder text are shown as <U+XXXX>, and an action that can't be shown
+// that way (too long, or a secret spread over several words) is not sent for approval at all.
+func actionDisplay(text string) (string, string) {
+	if utf8.RuneCountInString(text) > 2*maxActionDisplay {
+		return "", fmt.Sprintf("it is longer than the %d characters the owner can be shown", maxActionDisplay)
+	}
+	shown := text
+	if hasSecret(text) {
+		// The scanner gives no positions, and each scan costs tens of milliseconds, so only the
+		// words long enough to be a credential are checked one by one; a final scan of the whole
+		// text catches whatever that misses, and then nothing is sent.
+		var words []string
+		checked := 0
+		for _, w := range strings.SplitAfter(text, " ") {
+			if word := strings.TrimSpace(w); len(word) >= minSecretWord && checked < maxSecretWords {
+				checked++
+				if hasSecret(word) {
+					w = maskWord(w)
+				}
+			}
+			words = append(words, w)
 		}
-		return name + " … (hidden: it looks like it contains a secret)"
+		shown = strings.Join(words, "")
+		if hasSecret(shown) {
+			return "", "it contains what looks like a secret, and the owner could not be shown the rest of it"
+		}
 	}
-	if r := []rune(text); len(r) > 2000 {
-		return string(r[:2000]) + "…"
+	var b strings.Builder
+	for _, r := range shown {
+		switch {
+		case r == '\n' || r == '\t':
+			b.WriteRune(r)
+		case r == utf8.RuneError || unicode.IsControl(r) || unicode.In(r, unicode.Cf) || unicode.Is(unicode.Zs, r) && r != ' ':
+			fmt.Fprintf(&b, "<U+%04X>", r)
+		default:
+			b.WriteRune(r)
+		}
 	}
-	return text
+	shown = b.String()
+	if utf8.RuneCountInString(shown) > maxActionDisplay {
+		return "", fmt.Sprintf("it is longer than the %d characters the owner can be shown", maxActionDisplay)
+	}
+	return shown, ""
+}
+
+const (
+	minSecretWord  = 12
+	maxSecretWords = 20
+)
+
+// maskWord replaces a word that holds a secret by [secret], keeping a `KEY=` or `--token=` name
+// so the owner sees what is being set.
+func maskWord(w string) string {
+	tail := ""
+	if strings.HasSuffix(w, " ") {
+		tail = " "
+	}
+	if i := strings.IndexAny(w, "=:"); i > 0 && i < len(strings.TrimSpace(w))-1 && !hasSecret(w[:i]) {
+		return w[:i+1] + "[secret]" + tail
+	}
+	return "[secret]" + tail
+}
+
+func hasSecret(s string) bool {
+	if s == "" {
+		return false
+	}
+	res, err := clicore.ScanBytesForSecrets([]byte(s), clicore.SecretScanOptions{})
+	return err == nil && len(res.Findings) > 0
 }
 
 // SelfProtected: refusals no approval can lift (the guard protecting itself and Git).
@@ -278,7 +365,10 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 	}
 	sender := s.senders[requestID]
 	s.mu.Unlock()
-	display := actionDisplay(text)
+	display, why := actionDisplay(text)
+	if why != "" {
+		return jsonResp(map[string]string{"decision": "deny", "error": "not sent to the owner for approval: " + why})
+	}
 	id, url, created, err := ac.CreateApproval(ctx, clicore.ApprovalRequest{
 		AgentID: b.AgentID, SessionID: session, RequestID: requestID, SenderLabel: sender,
 		Tool: tool, DisplayText: display, CommandHash: ActionHash(tool, text), Reason: reason,
@@ -461,7 +551,8 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 	if tool != "Bash" {
 		pp, ok1 := strings.CutPrefix(pattern, tool+" ")
 		tp, ok2 := strings.CutPrefix(text, tool+" ")
-		if ok1 && ok2 {
+		// A whole-input action (a tool with neither a path nor a URL) is granted exactly, never by prefix.
+		if ok1 && ok2 && !strings.HasPrefix(tp, "{") && !strings.HasPrefix(pp, "{") {
 			pp = path.Clean(strings.ReplaceAll(strings.TrimSpace(pp), `\`, "/"))
 			tp = path.Clean(strings.ReplaceAll(strings.TrimSpace(tp), `\`, "/"))
 			return tp == pp || strings.HasPrefix(tp, strings.TrimRight(pp, "/")+"/")

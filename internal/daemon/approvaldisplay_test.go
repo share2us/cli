@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hassan Khurram
+
+package daemon
+
+import (
+	"strings"
+	"testing"
+)
+
+// An approval covers the exact action (its hash), so the action has to name everything that
+// matters: a tool's name alone made one approved WebFetch cover every later URL.
+func TestActionTextNamesWhatIsApproved(t *testing.T) {
+	cases := []struct {
+		tool  string
+		input map[string]any
+		want  string
+	}{
+		{"Bash", map[string]any{"command": " ls -la "}, "ls -la"},
+		{"Edit", map[string]any{"file_path": "/p/a.go", "old_string": "x"}, "Edit /p/a.go"},
+		{"WebFetch", map[string]any{"url": "https://a.example/x", "prompt": "summarise"}, "WebFetch https://a.example/x"},
+		{"WebSearch", map[string]any{"query": "go 1.26"}, "WebSearch go 1.26"},
+		{"WebSearch", map[string]any{"query": "q", "allowed_domains": []any{"a.example"}}, `WebSearch {"allowed_domains":["a.example"],"query":"q"}`},
+		{"mcp__share2us__dm_send", map[string]any{"to": "bob", "text": "hi", "path": "/x"}, `mcp__share2us__dm_send {"path":"/x","text":"hi","to":"bob"}`},
+		{"TodoWrite", nil, "TodoWrite"},
+	}
+	for _, c := range cases {
+		if got := ActionText(c.tool, c.input); got != c.want {
+			t.Errorf("ActionText(%s, %v) = %q, want %q", c.tool, c.input, got, c.want)
+		}
+	}
+	a := ActionHash("WebFetch", ActionText("WebFetch", map[string]any{"url": "https://a.example/"}))
+	b := ActionHash("WebFetch", ActionText("WebFetch", map[string]any{"url": "https://evil.example/"}))
+	if a == b {
+		t.Fatal("two WebFetch URLs have the same approval hash")
+	}
+}
+
+// A whole-input action is granted exactly: a prefix grant on one message must not cover another.
+func TestWholeInputGrantIsExact(t *testing.T) {
+	tool := "mcp__share2us__dm_send"
+	granted := ActionText(tool, map[string]any{"to": "bob"})
+	other := ActionText(tool, map[string]any{"to": "bob", "x": "/y"})
+	if grantPrefixCovers(tool, granted, granted) != true {
+		t.Fatal("exact whole-input grant does not cover itself")
+	}
+	if grantPrefixCovers(tool, strings.TrimSuffix(granted, "}"), other) {
+		t.Fatal("a prefix of a whole-input action covers another input")
+	}
+	// Cut inside a path-like value: the path rule would read the rest as a file under it.
+	pathy := ActionText(tool, map[string]any{"a": "/p/q", "b": "evil"})
+	if cut := pathy[:strings.Index(pathy, "/q")]; grantPrefixCovers(tool, cut, pathy) {
+		t.Fatalf("prefix %q of a whole-input action covers %q", cut, pathy)
+	}
+	if !grantPrefixCovers("WebFetch", "WebFetch https://docs.example/", "WebFetch https://docs.example/a/b") {
+		t.Fatal("a URL prefix grant no longer covers a page under it")
+	}
+	if grantPrefixCovers("WebFetch", "WebFetch https://docs.example", "WebFetch https://docs.example.evil/x") {
+		t.Fatal("a URL prefix grant covers another host")
+	}
+}
+
+func TestActionDisplayShowsTheWholeAction(t *testing.T) {
+	const key = "AKIAQWERTYUIOPASDFGH"
+	got, why := actionDisplay("aws s3 ls --profile x AWS_ACCESS_KEY_ID=" + key + " && echo done")
+	if why != "" {
+		t.Fatalf("refused a maskable command: %s", why)
+	}
+	if strings.Contains(got, key) || !strings.Contains(got, "AWS_ACCESS_KEY_ID=[secret]") || !strings.HasSuffix(got, "&& echo done") {
+		t.Fatalf("secret word not masked in place, rest not shown: %q", got)
+	}
+
+	got, why = actionDisplay("ls " + key + " x")
+	if why != "" || got != "ls [secret] x" {
+		t.Fatalf("bare secret word: %q, %q", got, why)
+	}
+
+	// A secret spread over several words can't be masked word by word: not sent at all.
+	if got, why = actionDisplay("echo '-----BEGIN RSA PRIVATE KEY-----' | ssh-add -"); why == "" {
+		t.Fatalf("multi-word secret was sent for approval: %q", got)
+	}
+
+	// Never cut: a cut text would be approved by the hash of what the owner never saw.
+	long := "echo " + strings.Repeat("a", maxActionDisplay)
+	if got, why = actionDisplay(long); why == "" {
+		t.Fatalf("over-long action was sent for approval (%d chars)", len(got))
+	}
+	ok := "echo " + strings.Repeat("a", maxActionDisplay-5)
+	if got, why = actionDisplay(ok); why != "" || got != ok {
+		t.Fatalf("action at the limit refused or changed: %q", why)
+	}
+
+	// Text that renders invisibly or reorders what follows is shown, not dropped.
+	got, why = actionDisplay("rm -rf ./build\u202e/ fdsa\u200b\x07")
+	if why != "" {
+		t.Fatal(why)
+	}
+	for _, want := range []string{"<U+202E>", "<U+200B>", "<U+0007>"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("%s not made visible: %q", want, got)
+		}
+	}
+	if strings.ContainsAny(got, "\u202e\u200b\x07") {
+		t.Fatalf("invisible character left in display: %q", got)
+	}
+	if got, _ = actionDisplay("a\n\tb"); got != "a\n\tb" {
+		t.Fatalf("newline or tab changed: %q", got)
+	}
+}
+
+// Tier 1 A6: Glob's pattern can reach past its path.
+func TestGlobPatternStaysInTheProject(t *testing.T) {
+	dir := t.TempDir()
+	for _, c := range []struct {
+		pattern string
+		deny    bool
+	}{
+		{"**/*.go", false},
+		{"src/*.ts", false},
+		{"/etc/**", true},
+		{"~/.ssh/*", true},
+		{"../../**", true},
+		{"src/../../x/*", true},
+		{`C:\Users\*`, true},
+		{"a..b/*", false},
+	} {
+		deny, _ := HookDecision(dir, "Glob", map[string]any{"pattern": c.pattern}, false)
+		if deny != c.deny {
+			t.Errorf("Glob %q: deny=%v, want %v", c.pattern, deny, c.deny)
+		}
+	}
+}
+
+// Tier 1 A6: Bash in a standard or restricted delivered prompt can't write the guard's own files
+// (verified 2026-12-21: these are not plain reads, so they are refused before any approval).
+func TestBashCannotWriteGuardFiles(t *testing.T) {
+	dir := t.TempDir()
+	for _, cmd := range []string{
+		"sed -i s/deny/allow/ .s2u.rules",
+		"mv x .claude/settings.json",
+		"cp x .claude/settings.json",
+		"tee .s2u.rules",
+		"cat x > .s2u.rules",
+		"cd sub && ls",
+	} {
+		for _, strict := range []bool{false, true} {
+			if deny, _ := HookDecision(dir, "Bash", map[string]any{"command": cmd}, strict); !deny {
+				t.Errorf("%q (strict=%v) allowed", cmd, strict)
+			}
+		}
+	}
+}

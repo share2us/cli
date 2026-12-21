@@ -122,6 +122,15 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || !insideDir(cwd, path) {
 			return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ")."
 		}
+		// Glob's pattern is matched from its path, but an absolute, home or `..` pattern reaches past it
+		// (`/etc/**`, `../../**`) and lists names outside the project.
+		if tool == "Glob" {
+			pat, _ := input["pattern"].(string)
+			pat = strings.ReplaceAll(pat, `\`, "/")
+			if strings.HasPrefix(pat, "/") || strings.HasPrefix(pat, "~") || (len(pat) > 1 && pat[1] == ':') || dotDotSegment.MatchString(pat) {
+				return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ")."
+			}
+		}
 		return false, ""
 	case hookFreeTools[tool]:
 		return false, ""

@@ -12,6 +12,18 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Security
+
+- Agents: an owner approval now names exactly what it allows. Approving one web fetch or web search allowed every later one, and approving one call of a connected (MCP) tool allowed it with any arguments; the approval now covers that URL, that search, or that tool with those arguments. A command is never shortened for the owner: one too long to show in full is refused instead of being cut. A word that looks like a secret is shown as `[secret]` with the rest of the command visible; if the secret can't be pinned to a word, the command is refused. Characters that are invisible or reorder text are shown as `<U+202E>`-style codes.
+- Agents: a delivered prompt can no longer list file names outside its project with a Glob pattern such as `/etc/**` or `../../**`.
+
+### Fixed
+
+- Agents: a cancelled task that Share2Us could not interrupt (its window couldn't be reached) kept running with its read-only guard lifted. It now stays guarded until its turn ends, and you are told to press Esc there.
+- Agents: a typed task whose paste could not be confirmed, then released or ended by Share2Us, left the window blocking every tool call until a later clean-up, and its sender was told it was interrupted by your turn. The block now ends with the task and the sender gets the real reason. The same goes for one that timed out.
+- Agents: a finished task's result notice that a window never collected kept that window busy, so no new task could be delivered into it.
+- Agents: asking you to release a held request now says the agent may still be working on it, and a slow answer from Share2Us no longer delays the other checks.
+
 ## [20261219202812] - 2026-12-19
 
 ### Fixed

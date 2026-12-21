@@ -326,7 +326,7 @@ func askOwner(in hookInput, reason string, hold time.Duration, call func(daemonc
 	resp, ok := call(daemonctl.Request{Op: "approval-check", Args: map[string]string{
 		"session": in.SessionID, "tool": in.ToolName, "text": text, "reason": ownerReason}})
 	var check struct {
-		Decision, ID, URL, Display string
+		Decision, ID, URL, Display, Error string
 	}
 	if !ok || !resp.OK || json.Unmarshal(resp.Data, &check) != nil {
 		return false, reason, ""
@@ -336,6 +336,9 @@ func askOwner(in hookInput, reason string, hold time.Duration, call func(daemonc
 		return true, "", ""
 	case "pending":
 	default:
+		if strings.HasPrefix(check.Error, "not sent to the owner") {
+			return false, reason + " (" + check.Error + ".)", ""
+		}
 		return false, reason, ""
 	}
 	deadline := time.Now().Add(hold)
