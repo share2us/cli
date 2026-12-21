@@ -138,7 +138,9 @@ func guardReleaseText(g GuardInfo, project, sender string, now time.Time) (summa
 	} else {
 		b.WriteString("An agent")
 	}
-	b.WriteString(" has been read-only for " + plainDuration(now.Sub(g.Since)) + " because a request sent to it is not finished. That includes your own prompts there. A request is finished when the agent reports it. The agent may still be working on it.")
+	// The text must not change between sweeps: the API answers a repeated ask with the same text with the open
+	// request, so an ask whose answer was lost (a timeout after the server filed it) is found again, not filed twice.
+	b.WriteString(" has been read-only since " + g.Since.UTC().Format("2006-01-02 15:04 UTC") + " because a request sent to it is not finished. That includes your own prompts there. A request is finished when the agent reports it. The agent may still be working on it.")
 	if sender != "" {
 		b.WriteString("\nSent by: " + sender)
 	}

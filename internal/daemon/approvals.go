@@ -62,7 +62,8 @@ func ActionText(tool string, input map[string]any) string {
 	}
 	// Claude's own file tools are about a path. An MCP tool's other arguments (a message, a
 	// recipient) matter as much as a path, so it gets its whole input below.
-	if !strings.HasPrefix(tool, "mcp__") {
+	// Glob's pattern decides what it lists (`/etc/**`), so it is about its whole input too.
+	if !strings.HasPrefix(tool, "mcp__") && tool != "Glob" {
 		for _, k := range []string{"file_path", "notebook_path", "path"} {
 			if p, ok := input[k].(string); ok && p != "" {
 				return tool + " " + p
@@ -105,11 +106,15 @@ func actionDisplay(text string) (string, string) {
 		// text catches whatever that misses, and then nothing is sent.
 		var words []string
 		checked := 0
-		for _, w := range strings.SplitAfter(text, " ") {
-			if word := strings.TrimSpace(w); len(word) >= minSecretWord && checked < maxSecretWords {
+		for _, w := range splitWords(text) {
+			if len(w) >= minSecretWord && checked < maxSecretWords && !isSpace(w) {
 				checked++
-				if hasSecret(word) {
-					w = maskWord(w)
+				if hasSecret(w) {
+					m, ok := maskWord(w)
+					if !ok {
+						return "", "it contains what looks like a secret next to other text, which the owner could not be shown"
+					}
+					w = m
 				}
 			}
 			words = append(words, w)
@@ -124,7 +129,7 @@ func actionDisplay(text string) (string, string) {
 		switch {
 		case r == '\n' || r == '\t':
 			b.WriteRune(r)
-		case r == utf8.RuneError || unicode.IsControl(r) || unicode.In(r, unicode.Cf) || unicode.Is(unicode.Zs, r) && r != ' ':
+		case hiddenRune(r):
 			fmt.Fprintf(&b, "<U+%04X>", r)
 		default:
 			b.WriteRune(r)
@@ -137,30 +142,77 @@ func actionDisplay(text string) (string, string) {
 	return shown, ""
 }
 
+// hiddenRune: a character that may render as nothing, as blank, as part of its neighbour, or reorder the text around
+// it. Anything not plainly printable is shown by its code.
+func hiddenRune(r rune) bool {
+	if r == ' ' {
+		return false
+	}
+	if r == utf8.RuneError || !unicode.IsPrint(r) || unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf, unicode.Zs, unicode.Zl, unicode.Zp,
+		unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point) {
+		return true
+	}
+	switch r {
+	case 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800, 0x034F, 0x180E:
+		return true
+	}
+	return false
+}
+
+// splitWords splits text into words and the whitespace between them, keeping both, so joining them gives text back.
+func splitWords(text string) []string {
+	var out []string
+	start := 0
+	for i, r := range text {
+		if i == 0 {
+			continue
+		}
+		prev, _ := utf8.DecodeLastRuneInString(text[:i])
+		if unicode.IsSpace(prev) != unicode.IsSpace(r) {
+			out = append(out, text[start:i])
+			start = i
+		}
+	}
+	if start < len(text) {
+		out = append(out, text[start:])
+	}
+	return out
+}
+
+func isSpace(w string) bool {
+	return strings.TrimSpace(w) == ""
+}
+
 const (
 	minSecretWord  = 12
 	maxSecretWords = 20
 )
 
-// maskWord replaces a word that holds a secret by [secret], keeping a `KEY=` or `--token=` name
-// so the owner sees what is being set.
-func maskWord(w string) string {
-	tail := ""
-	if strings.HasSuffix(w, " ") {
-		tail = " "
+// maskableSecretWord is a word that is a credential and nothing else: an optional `NAME=` / `--name=` / `name:` before a
+// token (quoted or not) of characters a credential uses. A word holding anything else (`;`, `|`, `$`, a second
+// command, a JSON field after the secret) can't be masked without hiding that from the owner.
+var maskableSecretWord = regexp.MustCompile(`^((?:--?)?[A-Za-z_][A-Za-z0-9_.-]*[=:])?(['"]?)([A-Za-z0-9_+/=.-]+)(['"]?)$`)
+
+// maskWord replaces the credential in a word by [secret], keeping a `KEY=` or `--token=` name so the owner sees what
+// is being set. It refuses (false) a word that holds anything besides the credential.
+func maskWord(w string) (string, bool) {
+	m := maskableSecretWord.FindStringSubmatch(w)
+	if m == nil || m[2] != m[4] || strings.Contains(m[3], "..") || strings.Contains(m[3], "//") {
+		return "", false
 	}
-	if i := strings.IndexAny(w, "=:"); i > 0 && i < len(strings.TrimSpace(w))-1 && !hasSecret(w[:i]) {
-		return w[:i+1] + "[secret]" + tail
+	if m[1] != "" && hasSecret(m[1]) {
+		return "", false
 	}
-	return "[secret]" + tail
+	return m[1] + m[2] + "[secret]" + m[4], true
 }
 
+// hasSecret fails closed: text the scanner can't read (a NUL byte, invalid UTF-8, an error) counts as a secret.
 func hasSecret(s string) bool {
 	if s == "" {
 		return false
 	}
 	res, err := clicore.ScanBytesForSecrets([]byte(s), clicore.SecretScanOptions{})
-	return err == nil && len(res.Findings) > 0
+	return err != nil || res.Skipped || res.Truncated || len(res.Findings) > 0
 }
 
 // SelfProtected: refusals no approval can lift (the guard protecting itself and Git).

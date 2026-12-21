@@ -112,3 +112,21 @@ func TestCancelledTurnThatCannotBeInterruptedStaysGuarded(t *testing.T) {
 		t.Fatalf("typed guard marker %q left after the turn ended", got)
 	}
 }
+
+// Review of #204: a cancelled hop that had not started when watching stopped (the daemon stopping) may still be
+// submitted, so its typed guard is kept.
+func TestCancelWatchStoppedBeforeStartKeepsTheGuard(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := BeginTypedGuard("win-9", "req-q", 123); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rt := &Runtime{}
+	if rt.interruptTypedTurn(ctx, keyedDeps(), "win-9", "req-q", "", "") {
+		t.Fatal("an unstarted hop was reported over when watching stopped")
+	}
+	if got := TypedGuardRequest("win-9"); got != "req-q" {
+		t.Fatalf("typed guard marker = %q, want it kept", got)
+	}
+}

@@ -86,9 +86,9 @@ func typedTurnStarted(session, request string) bool {
 // queued behind the owner's own turn is never interrupted early (that would stop the owner's
 // work): it is watched and interrupted as soon as it starts.
 //
-// It reports whether the hop is over: interrupted, or its turn ended or never started. When the
-// Escape could not reach the window the hop is still running, so its typed guard is kept (the
-// caller keeps the request guarded until the turn ends) and false is returned.
+// It reports whether the hop is over: interrupted, or its turn ended. When the Escape could not
+// reach the window, or the hop had not started when watching stopped, it may still run, so its
+// typed guard is kept (the caller keeps the request guarded) and false is returned.
 func (rt *Runtime) interruptTypedTurn(ctx context.Context, deps Deps, session, request, zSession, zPane string) bool {
 	keep := false
 	defer func() {
@@ -112,12 +112,16 @@ func (rt *Runtime) interruptTypedTurn(ctx context.Context, deps Deps, session, r
 			keep = true
 			return false
 		}
+		// Not started yet, and we stop watching (the daemon is stopping, or the hold ran out): the prompt may still be
+		// submitted later, so it stays guarded (the orphan check clears a marker nobody holds any more).
 		if time.Now().After(deadline) {
-			return true
+			keep = true
+			return false
 		}
 		select {
 		case <-ctx.Done():
-			return true
+			keep = true
+			return false
 		case <-t.C:
 		}
 	}
