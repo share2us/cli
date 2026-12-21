@@ -330,6 +330,7 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				return
 			case <-deadline.C:
 				rt.hub().withdraw(req.TargetSessionID, req.ID)
+				_ = EndTypedGuard(req.TargetSessionID, req.ID)
 				hop.Status = "failed"
 				_ = AppendHop(hop)
 				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+".")

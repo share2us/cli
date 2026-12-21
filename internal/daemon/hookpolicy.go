@@ -126,10 +126,12 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 		// (`/etc/**`, `../../**`) and lists names outside the project.
 		if tool == "Glob" {
 			pat, _ := input["pattern"].(string)
-			pat = strings.ReplaceAll(pat, `\`, "/")
-			// Each brace alternative is a pattern of its own (`{/etc,src}/*`, `{..,x}/*`).
-			flat := strings.NewReplacer("{", "/", ",", "/", "}", "/").Replace(pat)
-			if globEscapes.MatchString(pat) || dotDotSegment.MatchString(flat) {
+			// Braces, extglobs and escapes can spell `..` or `/etc` in ways a plain check misses (`.{.,x}/*`,
+			// `@(..|x)/*`, `\.\./*`), so a pattern using them is refused outright.
+			if strings.ContainsAny(pat, "{}()\\") {
+				return true, "Share2Us: delivered prompts may use only simple Glob patterns (no braces, groups or escapes) inside this project (" + cwd + ")."
+			}
+			if globEscapes.MatchString(pat) || dotDotSegment.MatchString(pat) {
 				return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ")."
 			}
 		}
@@ -140,8 +142,8 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 	return true, "Share2Us: a delivered prompt may not use " + tool + " without your approval. Use it yourself if you want it."
 }
 
-// globEscapes: a Glob pattern (or one of its brace alternatives) that is absolute, home-relative or on a drive.
-var globEscapes = regexp.MustCompile(`(^|[{,])\s*([/~]|[A-Za-z]:)`)
+// globEscapes: a Glob pattern that is absolute, home-relative or on a drive.
+var globEscapes = regexp.MustCompile(`^\s*([/~]|[A-Za-z]:)`)
 
 // HeadlessGitDecision is the non-removable Git boundary for unattended Claude
 // runs. Literal --disallowedTools paths cannot describe symlink aliases or a

@@ -100,7 +100,11 @@ func (a app) agentHook(args []string) int {
 		return 2
 	}
 	var in hookInput
-	if err := json.NewDecoder(io.LimitReader(os.Stdin, 8<<20)).Decode(&in); err != nil || in.SessionID == "" {
+	// UseNumber: a tool's input is re-encoded into the text an approval covers, and a float64 would round a large
+	// integer argument, so two different calls could share one approval.
+	dec := json.NewDecoder(io.LimitReader(os.Stdin, 8<<20))
+	dec.UseNumber()
+	if err := dec.Decode(&in); err != nil || in.SessionID == "" {
 		switch args[0] {
 		case "headless-pre-tool-use", daemon.CodexPreToolUseHook:
 			fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guard could not identify this tool call."))

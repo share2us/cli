@@ -66,7 +66,7 @@ func ActionText(tool string, input map[string]any) string {
 	if !strings.HasPrefix(tool, "mcp__") && tool != "Glob" {
 		for _, k := range []string{"file_path", "notebook_path", "path"} {
 			if p, ok := input[k].(string); ok && p != "" {
-				return tool + " " + p
+				return tool + " " + p + contentTag(tool, input, k)
 			}
 		}
 	}
@@ -79,6 +79,30 @@ func ActionText(tool string, input map[string]any) string {
 		return tool + " (input not readable)"
 	}
 	return tool + " " + string(b)
+}
+
+// contentTag binds a file edit's approval to what it writes: `Write /p/run.sh` alone let one approved write cover any
+// later content in that file. The owner can't read the content in an approval, but the approval no longer covers
+// different content. A path-prefix grant (a pattern the owner chose) still covers any content under it.
+func contentTag(tool string, input map[string]any, pathKey string) string {
+	if !fileEditTools[tool] {
+		return ""
+	}
+	rest := make(map[string]any, len(input))
+	for k, v := range input {
+		if k != pathKey {
+			rest[k] = v
+		}
+	}
+	if len(rest) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(rest)
+	if err != nil {
+		return " (content not readable)"
+	}
+	sum := sha256.Sum256(b)
+	return " (content " + hex.EncodeToString(sum[:6]) + ")"
 }
 
 // ActionHash identifies an action exactly without sending it anywhere.
@@ -124,6 +148,13 @@ func actionDisplay(text string) (string, string) {
 			return "", "it contains what looks like a secret, and the owner could not be shown the rest of it"
 		}
 	}
+	// Long blank runs can push the rest of a command out of a notification or an email preview: say how long they are.
+	shown = blankLines.ReplaceAllStringFunc(shown, func(m string) string {
+		return fmt.Sprintf("\n<%d blank lines>\n", strings.Count(m, "\n")-1)
+	})
+	shown = blankRun.ReplaceAllStringFunc(shown, func(m string) string {
+		return fmt.Sprintf("<%d spaces>", len(m))
+	})
 	var b strings.Builder
 	for _, r := range shown {
 		switch {
@@ -183,6 +214,11 @@ func isSpace(w string) bool {
 	return strings.TrimSpace(w) == ""
 }
 
+var (
+	blankLines = regexp.MustCompile(`\n[ \t\r]*(?:\n[ \t\r]*){2,}\n`)
+	blankRun   = regexp.MustCompile(`[ \t]{20,}`)
+)
+
 const (
 	minSecretWord  = 12
 	maxSecretWords = 20
@@ -191,7 +227,9 @@ const (
 // maskableSecretWord is a word that is a credential and nothing else: an optional `NAME=` / `--name=` / `name:` before a
 // token (quoted or not) of characters a credential uses. A word holding anything else (`;`, `|`, `$`, a second
 // command, a JSON field after the secret) can't be masked without hiding that from the owner.
-var maskableSecretWord = regexp.MustCompile(`^((?:--?)?[A-Za-z_][A-Za-z0-9_.-]*[=:])?(['"]?)([A-Za-z0-9_+/=.-]+)(['"]?)$`)
+// The token may not hold `/` or `.`: a host or a path written next to a key (`evil.example/AKIA...`) would vanish into
+// [secret]. A credential that uses them (base64 with `/`, a JWT) is refused instead.
+var maskableSecretWord = regexp.MustCompile(`^((?:--?)?[A-Za-z_][A-Za-z0-9_.-]*[=:])?(['"]?)([A-Za-z0-9_+=-]+)(['"]?)$`)
 
 // maskWord replaces the credential in a word by [secret], keeping a `KEY=` or `--token=` name so the owner sees what
 // is being set. It refuses (false) a word that holds anything besides the credential.
@@ -604,6 +642,9 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 		pp, ok1 := strings.CutPrefix(pattern, tool+" ")
 		tp, ok2 := strings.CutPrefix(text, tool+" ")
 		// A whole-input action (a tool with neither a path nor a URL) is granted exactly, never by prefix.
+		if i := strings.Index(tp, " (content "); i >= 0 && ok1 && !strings.Contains(pp, " (content ") {
+			tp = tp[:i] // a path-prefix grant covers any content under it
+		}
 		if ok1 && ok2 && !strings.HasPrefix(tp, "{") && !strings.HasPrefix(pp, "{") {
 			pp = path.Clean(strings.ReplaceAll(strings.TrimSpace(pp), `\`, "/"))
 			tp = path.Clean(strings.ReplaceAll(strings.TrimSpace(tp), `\`, "/"))

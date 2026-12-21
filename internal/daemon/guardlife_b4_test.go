@@ -130,3 +130,21 @@ func TestCancelWatchStoppedBeforeStartKeepsTheGuard(t *testing.T) {
 		t.Fatalf("typed guard marker = %q, want it kept", got)
 	}
 }
+
+// Review round 2 of #204: a typed task that runs out of time drops its typed-guard marker too.
+func TestTypedTaskPastItsDeadlineDropsTheTypedGuard(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	fastPolls(t)
+	screens := []string{"│ ❯  │", "│ ❯ [Pasted text #1 +3 lines] │"}
+	for i := 0; i < 2000; i++ {
+		screens = append(screens, "· Working… (esc to interrupt)\n│ ❯  │")
+	}
+	runtime, _, dir := typedRuntime(t, screens...)
+	c := &flipClient{fakeAgentClient: fakeAgentClient{reportNotify: make(chan struct{}, 8)}}
+	created := time.Now().Add(-injectHoldMax + 1500*time.Millisecond).UTC().Format(time.RFC3339)
+	runtime.handleInject(context.Background(), c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-late", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "x", CreatedAt: created}))
+	waitForReport(t, &c.fakeAgentClient, "running", "")
+	waitForReport(t, &c.fakeAgentClient, "failed", "did not finish")
+	waitFor(t, func() bool { return TypedGuardRequest("win-1") == "" })
+}
