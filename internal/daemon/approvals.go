@@ -243,7 +243,8 @@ const (
 // The token may not hold `/` or `.`: a host or a path written next to a key (`evil.example/AKIA...`) would vanish into
 // [secret]. A credential that uses them (base64 with `/`, a JWT) is refused instead.
 // It may not start with `-` or `+` either: `-i-<key>` or `+<key>` would hide a flag or a forced push.
-var maskableSecretWord = regexp.MustCompile(`^((?:--?)?[A-Za-z_][A-Za-z0-9_.-]*[=:])?(['"]?)([A-Za-z0-9_][A-Za-z0-9_+=-]*)(['"]?)$`)
+// Nor `=` or `+`: `--opt=exec=<key>` would hide the `exec=` inside [secret].
+var maskableSecretWord = regexp.MustCompile(`^((?:--?)?[A-Za-z_][A-Za-z0-9_.-]*[=:])?(['"]?)([A-Za-z0-9_][A-Za-z0-9_-]*)(['"]?)$`)
 
 // maskWord replaces the credential in a word by [secret], keeping a `KEY=` or `--token=` name so the owner sees what
 // is being set. It refuses (false) a word that holds anything besides the credential.
@@ -658,8 +659,16 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 		// A whole-input action (a tool with neither a path nor a URL) is granted exactly, never by prefix.
 		// A path-prefix grant covers any content under it: drop the edit's own content tag (only that exact
 		// suffix, only on a file edit) before comparing paths.
-		if fileEditTools[tool] && ok1 && ok2 && !contentSuffix.MatchString(pp) {
+		// A pattern that is itself a content-bound edit covers only that exact edit.
+		if contentSuffix.MatchString(pp) {
+			return text == pattern
+		}
+		if fileEditTools[tool] && ok1 && ok2 {
 			tp = contentSuffix.ReplaceAllString(tp, "")
+		}
+		// A search query is free text, not a path: covered only exactly.
+		if tool == "WebSearch" {
+			return text == pattern
 		}
 		// A URL is compared as a path below; percent-encoding or backslashes could spell a `..` that only the fetcher
 		// decodes (`/docs/%2e%2e/admin`), so a URL holding them is covered only exactly.

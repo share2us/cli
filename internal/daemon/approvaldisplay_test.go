@@ -339,3 +339,18 @@ func TestCodexPatchApprovalIsBoundToThePatch(t *testing.T) {
 		t.Fatal("two Codex patches to one file share an approval")
 	}
 }
+
+// Review round 4 of #204.
+func TestRoundFourGrantAndMaskGaps(t *testing.T) {
+	exact := ActionText("Write", map[string]any{"file_path": "/p/run.sh", "content": "x"})
+	under := ActionText("Write", map[string]any{"file_path": strings.TrimPrefix(exact, "Write ") + "/x", "content": "y"})
+	if grantPrefixCovers("Write", exact, under) {
+		t.Fatal("a content-bound pattern covers writes under a directory named after it")
+	}
+	if grantPrefixCovers("WebSearch", "WebSearch site docs", "WebSearch site docs/secret leak") {
+		t.Fatal("a search grant covers another query")
+	}
+	if got, why := actionDisplay("tar -cf x.tar . --checkpoint-action=exec=AKIAQWERTYUIOPASDFGH"); why == "" {
+		t.Fatalf("exec= hidden inside the mask: %q", got)
+	}
+}
