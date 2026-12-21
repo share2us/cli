@@ -131,7 +131,8 @@ func TestCancelWatchStoppedBeforeStartKeepsTheGuard(t *testing.T) {
 	}
 }
 
-// Review round 2 of #204: a typed task that runs out of time drops its typed-guard marker too.
+// Review rounds 2-3 of #204: a typed task past its deadline is reported failed but stays guarded until its turn
+// ends, then drops its typed-guard marker.
 func TestTypedTaskPastItsDeadlineDropsTheTypedGuard(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	fastPolls(t)
@@ -146,5 +147,16 @@ func TestTypedTaskPastItsDeadlineDropsTheTypedGuard(t *testing.T) {
 		signedReq(t, clicore.AgentRequest{ID: "req-late", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "x", CreatedAt: created}))
 	waitForReport(t, &c.fakeAgentClient, "running", "")
 	waitForReport(t, &c.fakeAgentClient, "failed", "did not finish")
+	// Still working on the remote task: the guard stays until the turn ends.
+	time.Sleep(50 * time.Millisecond)
+	if active, _ := runtime.hub().guarded("win-1"); !active || TypedGuardRequest("win-1") != "req-late" {
+		t.Fatal("guard lifted by the deadline while the turn still runs")
+	}
+	runtime.hub().turnEnded("win-1")
 	waitFor(t, func() bool { return TypedGuardRequest("win-1") == "" })
+	for _, r := range c.reportsSnapshot() {
+		if r[0] == "done" {
+			t.Fatalf("an expired turn was reported done: %v", r)
+		}
+	}
 }

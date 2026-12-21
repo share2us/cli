@@ -313,6 +313,7 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 		stuck := typedStuckWatch{}
 		var out string
 		cancelled := false // cancelled by its sender, but still running (the Escape did not reach it)
+		expired := false   // past its deadline and reported failed, but still running
 	wait:
 		for {
 			select {
@@ -326,15 +327,15 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				_ = EndTypedGuard(req.TargetSessionID, req.ID)
 				hop.Status = "failed"
 				_ = AppendHop(hop)
-				_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
+				if !expired {
+					_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
+				}
 				return
 			case <-deadline.C:
-				rt.hub().withdraw(req.TargetSessionID, req.ID)
-				_ = EndTypedGuard(req.TargetSessionID, req.ID)
-				hop.Status = "failed"
-				_ = AppendHop(hop)
-				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+".")
-				return
+				// The sender is told now, but the turn may still be running the remote task: it keeps its guard until
+				// it ends (its Stop hook, a later owner turn, a release or a dead session), never lifted by the clock.
+				expired = true
+				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+". It stays read-only in that window until the turn ends.")
 			case <-ticker.C:
 				if !cancelled && cancelledBySender(ctx, client, req.ID) {
 					deps.logf("agent-bridge: typed inject %s cancelled while running", req.ID)
@@ -362,6 +363,12 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 			case <-ctx.Done():
 				return
 			}
+		}
+		if expired {
+			hop.Status = "failed"
+			_ = AppendHop(hop)
+			_ = EndTypedGuard(req.TargetSessionID, req.ID)
+			return
 		}
 		hop.Status = "done"
 		if cancelled {
@@ -465,7 +472,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		deadline := requestDeadline(req)
 		// entered: Enter can no longer be pressed by us. pressed: WE pressed it here (a
 		// cleared input then means the turn ran, not that the owner discarded our text).
-		checks, unclean, entered, pressed, stuckReported := 0, 0, !u.allowEnter, false, false
+		checks, unclean, entered, pressed, stuckReported, expiredReported := 0, 0, !u.allowEnter, false, false, false
 		approvals := approvalWatch{}
 		next := func() time.Duration {
 			if checks < len(recheck) {
@@ -487,7 +494,9 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				_ = EndTypedGuard(req.TargetSessionID, req.ID)
 				_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 					Target: req.TargetSessionID, Mode: "typed", Status: "failed", Prompt: shown})
-				_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
+				if !expiredReported {
+					_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
+				}
 				return
 			case out := <-result:
 				// The turn ended (submitted by Share2Us below, or by the owner).
@@ -496,7 +505,14 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				if waited > 0 {
 					hop.Waited = waited.Round(time.Second).String()
 				}
+				if expiredReported {
+					hop.Status = "failed"
+				}
 				_ = AppendHop(hop)
+				if expiredReported {
+					_ = EndTypedGuard(req.TargetSessionID, req.ID)
+					return
+				}
 				if strings.TrimSpace(out) == "" {
 					out = noReportResult
 				}
@@ -552,7 +568,14 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 						}
 					}
 				}
-				if time.Now().After(deadline) {
+				if time.Now().After(deadline) && entered {
+					// Enter may have reached the window: the turn may be running the remote task, so it keeps its
+					// guard until it ends (the result above), as on the confirmed path.
+					if !expiredReported {
+						expiredReported = true
+						_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+". It stays read-only in that window until the turn ends.")
+					}
+				} else if time.Now().After(deadline) {
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
 					_ = EndTypedGuard(req.TargetSessionID, req.ID)
 					_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,

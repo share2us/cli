@@ -47,6 +47,10 @@ var (
 // WebFetch (or one message to one recipient) cover every later call of that tool.
 func ActionText(tool string, input map[string]any) string {
 	if cmd, ok := input["command"].(string); ok && tool == "Bash" {
+		// Leaving the sandbox changes what the same command can do, so it is a different action.
+		if off, _ := input["dangerouslyDisableSandbox"].(bool); off {
+			return strings.TrimSpace(cmd) + outsideSandboxTag
+		}
 		return strings.TrimSpace(cmd)
 	}
 	switch tool {
@@ -62,8 +66,9 @@ func ActionText(tool string, input map[string]any) string {
 	}
 	// Claude's own file tools are about a path. An MCP tool's other arguments (a message, a
 	// recipient) matter as much as a path, so it gets its whole input below.
-	// Glob's pattern decides what it lists (`/etc/**`), so it is about its whole input too.
-	if !strings.HasPrefix(tool, "mcp__") && tool != "Glob" {
+	// Glob's and Grep's patterns (and LS's ignore list) decide what they list or return (`/etc/**`, a search for
+	// private keys), so they are about their whole input too.
+	if !strings.HasPrefix(tool, "mcp__") && !wholeInputTools[tool] {
 		for _, k := range []string{"file_path", "notebook_path", "path"} {
 			if p, ok := input[k].(string); ok && p != "" {
 				return tool + " " + p + contentTag(tool, input, k)
@@ -101,9 +106,17 @@ func contentTag(tool string, input map[string]any, pathKey string) string {
 	if err != nil {
 		return " (content not readable)"
 	}
+	// The full digest: a short one could be matched by a second, harmful content made to share it.
 	sum := sha256.Sum256(b)
-	return " (content " + hex.EncodeToString(sum[:6]) + ")"
+	return " (content " + hex.EncodeToString(sum[:]) + ")"
 }
+
+const outsideSandboxTag = " (outside the sandbox)"
+
+var wholeInputTools = map[string]bool{"Glob": true, "Grep": true, "LS": true}
+
+// contentSuffix is the exact tag contentTag adds, at the very end of a file edit's action.
+var contentSuffix = regexp.MustCompile(` \(content [0-9a-f]{64}\)$`)
 
 // ActionHash identifies an action exactly without sending it anywhere.
 func ActionHash(tool, text string) string {
@@ -229,7 +242,8 @@ const (
 // command, a JSON field after the secret) can't be masked without hiding that from the owner.
 // The token may not hold `/` or `.`: a host or a path written next to a key (`evil.example/AKIA...`) would vanish into
 // [secret]. A credential that uses them (base64 with `/`, a JWT) is refused instead.
-var maskableSecretWord = regexp.MustCompile(`^((?:--?)?[A-Za-z_][A-Za-z0-9_.-]*[=:])?(['"]?)([A-Za-z0-9_+=-]+)(['"]?)$`)
+// It may not start with `-` or `+` either: `-i-<key>` or `+<key>` would hide a flag or a forced push.
+var maskableSecretWord = regexp.MustCompile(`^((?:--?)?[A-Za-z_][A-Za-z0-9_.-]*[=:])?(['"]?)([A-Za-z0-9_][A-Za-z0-9_+=-]*)(['"]?)$`)
 
 // maskWord replaces the credential in a word by [secret], keeping a `KEY=` or `--token=` name so the owner sees what
 // is being set. It refuses (false) a word that holds anything besides the credential.
@@ -642,8 +656,15 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 		pp, ok1 := strings.CutPrefix(pattern, tool+" ")
 		tp, ok2 := strings.CutPrefix(text, tool+" ")
 		// A whole-input action (a tool with neither a path nor a URL) is granted exactly, never by prefix.
-		if i := strings.Index(tp, " (content "); i >= 0 && ok1 && !strings.Contains(pp, " (content ") {
-			tp = tp[:i] // a path-prefix grant covers any content under it
+		// A path-prefix grant covers any content under it: drop the edit's own content tag (only that exact
+		// suffix, only on a file edit) before comparing paths.
+		if fileEditTools[tool] && ok1 && ok2 && !contentSuffix.MatchString(pp) {
+			tp = contentSuffix.ReplaceAllString(tp, "")
+		}
+		// A URL is compared as a path below; percent-encoding or backslashes could spell a `..` that only the fetcher
+		// decodes (`/docs/%2e%2e/admin`), so a URL holding them is covered only exactly.
+		if tool == "WebFetch" && strings.ContainsAny(tp, "%\\") {
+			return text == pattern
 		}
 		if ok1 && ok2 && !strings.HasPrefix(tp, "{") && !strings.HasPrefix(pp, "{") {
 			pp = path.Clean(strings.ReplaceAll(strings.TrimSpace(pp), `\`, "/"))
