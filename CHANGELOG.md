@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261222081234] - 2026-12-22
+
 ### Security
 
 - Agents: an owner approval now names exactly what it allows. Approving one web fetch or web search allowed every later one, and approving one call of a connected (MCP) tool allowed it with any arguments; the approval now covers that URL, that search, or that tool with those arguments. A command is never shortened for the owner: one too long to show in full is refused instead of being cut. A word that looks like a secret is shown as `[secret]` with the rest of the command visible; if the secret can't be pinned to a word on its own (it sits next to other text), the command is refused. Characters that are invisible, blank, combine with their neighbour or reorder text are shown as `<U+202E>`-style codes. A Glob approval names its pattern. Approving a file edit (including a Codex patch) no longer covers different content written to that file later (a grant for a folder or file pattern still does). A Grep approval names its search, and approving a command no longer covers running it outside the sandbox. Long runs of blank lines or spaces are shown as a count, so nothing after them is pushed out of view, and text in a command that looks like one of these markers is shown escaped.
