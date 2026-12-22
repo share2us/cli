@@ -220,6 +220,29 @@ func (h *channelHub) abandonTypedFromCaller(session, requestID string, claudePID
 	return h.abandonTyped(session, requestID)
 }
 
+// typedInterruptedReason is what the sender of a typed hop hears when its turn was stopped in its window.
+const typedInterruptedReason = "The turn was stopped in its window before it finished."
+
+// interruptedFromCaller ends a typed hop whose turn Claude's Interrupt hook says was stopped. Like an abandon it
+// never reports success, and it can't touch a channel delivery.
+func (h *channelHub) interruptedFromCaller(session, requestID string, claudePID int) bool {
+	if session == "" || requestID == "" {
+		return false
+	}
+	// Only a hop this daemon holds, in this session and this Claude process, is ended. An unknown one (not yet
+	// restored after a restart, or already let go) gets no OK, so the hook keeps its marker.
+	if h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, claudePID) {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.owner[requestID] != session || h.channel[requestID] {
+		return false
+	}
+	h.endLocked(requestID, typedInterruptedReason)
+	return true
+}
+
 // occupied is called with h.mu held.
 func (h *channelHub) occupied(session string) bool {
 	if len(h.active[session]) != 0 {
@@ -596,6 +619,12 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 			return daemonctl.Response{Err: "caller is not in the claimed Claude session"}, true
 		}
 		return daemonctl.Response{OK: h.abandonTypedFromCaller(req.Args["session"], req.Args["request_id"], pid)}, true
+	case "channel-turn-interrupted":
+		pid := callerPID(req.Args["session"])
+		if pid <= 1 {
+			return daemonctl.Response{Err: "caller is not in the claimed Claude session"}, true
+		}
+		return daemonctl.Response{OK: h.interruptedFromCaller(req.Args["session"], req.Args["request_id"], pid)}, true
 	case "channel-alive":
 		return daemonctl.Response{OK: h.guardedAlive(req.Args["session"])}, true
 	case "channel-ready":

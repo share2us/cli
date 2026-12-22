@@ -41,7 +41,7 @@ func TestStopHookReplyFallsBackToLastAssistantMessage(t *testing.T) {
 
 func TestLaunchSettingsUseTheV2SessionHook(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	_, settings, err := daemon.WriteChannelLaunchConfig("/usr/bin/s2u")
+	_, settings, err := daemon.WriteChannelLaunchConfig("/usr/bin/s2u", false)
 	if err != nil {
 		t.Fatal(err)
 	}

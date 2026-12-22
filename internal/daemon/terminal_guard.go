@@ -42,6 +42,24 @@ func terminalGuardPath(session, kind string) (string, error) {
 }
 
 func writeTerminalGuard(session, kind string, record terminalGuardRecord) error {
+	return writeGuardJSON(session, kind, record)
+}
+
+// readGuardJSON reads one of a session's guard files.
+func readGuardJSON(session, kind string, v any) error {
+	path, err := terminalGuardPath(session, kind)
+	if err != nil {
+		return err
+	}
+	data, err := readFileRetry(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, v)
+}
+
+// writeGuardJSON writes one of a session's guard files atomically.
+func writeGuardJSON(session, kind string, record any) error {
 	path, err := terminalGuardPath(session, kind)
 	if err != nil {
 		return err
@@ -155,10 +173,22 @@ func BeginTypedGuard(session, request string, pid int) error {
 	return beginTypedGuard(session, request, pid, false)
 }
 
+// BeginQueuedTypedGuard is BeginTypedGuard for a hop typed while the window was busy.
+func BeginQueuedTypedGuard(session, request string, pid int) error {
+	return beginTypedGuard(session, request, pid, true)
+}
+
+// errCancelledHopPending: a cancelled hop's marker is still in the window; it is never replaced (see zellij delivery).
+var errCancelledHopPending = errors.New("a cancelled delivered task is still pending in this window")
+
 func beginTypedGuard(session, request string, pid int, queued bool) error {
 	if request == "" || pid <= 1 {
 		return os.ErrInvalid
 	}
+	if other := TypedGuardRequest(session); other != "" && other != request && !SettleCancelledHop(session, pid, false) {
+		return errCancelledHopPending
+	}
+	removeHopFiles(session)
 	return writeTerminalGuard(session, "active", terminalGuardRecord{Session: session, Request: request, PID: pid, Queued: queued})
 }
 
@@ -208,6 +238,9 @@ func TypedGuardPromptID(session string) string {
 	if !ok {
 		return ""
 	}
+	if id := boundPromptID(session, record.Request); id != "" {
+		return id // a Claude window: proven by its hooks (see hop_turn.go)
+	}
 	return record.PromptID
 }
 
@@ -216,6 +249,11 @@ func EndTypedGuard(session, request string) error {
 	record, ok := readTerminalGuard(session, "active")
 	if !ok || record.Request != request || request == "" {
 		return nil
+	}
+	for _, kind := range hopFileKinds(request) {
+		if p, err := terminalGuardPath(session, kind); err == nil {
+			_ = os.Remove(p)
+		}
 	}
 	path, err := terminalGuardPath(session, "active")
 	if err != nil {

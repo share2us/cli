@@ -101,6 +101,13 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if cr, ok := runner.(ClaudeRunner); ok {
 		strict = cr.Strict
 	}
+	if other := TypedGuardRequest(req.TargetSessionID); other != "" && other != req.ID &&
+		!SettleCancelledHop(req.TargetSessionID, session.PID, !parseClaudeScreen(before).Busy) {
+		// A cancelled hop may still be queued there: a new marker would drop its cancel record, and it would then
+		// run under this hop's ordinary guard instead of being refused. Even a forced send waits for it.
+		rt.noteTypedBlock(req.ID, "a cancelled message is still queued in that window")
+		return false
+	}
 	result, aborted, accepted := rt.hub().beginTypedForProcess(req.TargetSessionID, ChannelDelivery{RequestID: req.ID, From: req.SenderDeviceID, Strict: strict}, session.PID)
 	if !accepted && force {
 		// Force send takes the window over: an earlier hop still open there is closed first.
@@ -210,7 +217,11 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		running = "Typed into the open " + req.Tool + " window while it was working: it runs right after the current turn."
 	}
 	if isCancelledErr(client.AgentReportResult(ctx, req.ID, "running", running)) {
-		rt.dropCancelledPaste(req, deps)
+		if !rt.dropCancelledPaste(ctx, req, deps, pane) {
+			// Enter was never pressed here; without its record the text, if sent by hand, is refused as stale.
+			rt.hub().withdraw(req.TargetSessionID, req.ID)
+			_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		}
 		return true
 	}
 	err = z.Enter(ctx, pane.Session, pane.Pane)
@@ -336,6 +347,13 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 			case <-ticker.C:
 				if cancelledBySender(ctx, client, req.ID) {
 					deps.logf("agent-bridge: typed inject %s cancelled while running", req.ID)
+					// Before the daemon lets go: from here on the hop's turn is refused every tool, so a daemon that
+					// no longer knows it (and a marker old enough to look orphaned) can't let one through. Unrecorded,
+					// it keeps holding the hop and tries again next tick.
+					if err := MarkTypedHopCancelled(req.TargetSessionID, req.ID); err != nil {
+						deps.logf("agent-bridge: typed inject %s: cancel not recorded, kept: %v", req.ID, err)
+						continue
+					}
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
 					hop.Status = "cancelled"
 					_ = AppendHop(hop)
@@ -502,9 +520,10 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				if entered {
 					approvals.check(ctx, rt, client, req, pane)
 				}
-				if !entered && cancelledBySender(ctx, client, req.ID) {
-					rt.dropCancelledPaste(req, deps)
-					return
+				if cancelledBySender(ctx, client, req.ID) {
+					if rt.dropCancelledPaste(ctx, req, deps, pane) {
+						return
+					}
 				}
 				screen, err := rt.paneDriver().Dump(ctx, pane.Session, pane.Pane)
 				if err == nil {
@@ -519,8 +538,9 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 						}
 						entered = true
 						if isCancelledErr(client.AgentReportResult(ctx, req.ID, "running", typedDeliveredMsg(req.Tool))) {
-							rt.dropCancelledPaste(req, deps)
-							return
+							if rt.dropCancelledPaste(ctx, req, deps, pane) {
+								return
+							}
 						}
 						if rt.paneDriver().Enter(ctx, pane.Session, pane.Pane) == nil {
 							pressed = true
@@ -557,16 +577,38 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 	}()
 }
 
-// dropCancelledPaste ends a typed hop the sender cancelled before Enter was pressed. The
-// pasted text stays in the input (clearing someone's input box is not ours to do); the
-// owner is told it was not submitted.
-func (rt *Runtime) dropCancelledPaste(req clicore.AgentRequest, deps Deps) {
+// cancelSettle lets a prompt hook already under way finish recording its submit before a cancel decides.
+var cancelSettle = time.Second
+
+// dropCancelledPaste ends a typed hop the sender cancelled while its pasted text waited for Enter (the owner may
+// have pressed it by hand). Marked cancelled first, so from then on the window's prompt hook refuses that text.
+// Never submitted, the marker goes and the text stays in the input (clearing someone's input is not ours to do);
+// submitted, it is in a turn or in Claude's queue, so it is handled as a running hop's cancel. False when the
+// cancel could not be recorded: the hop is kept and the next check tries again.
+func (rt *Runtime) dropCancelledPaste(ctx context.Context, req clicore.AgentRequest, deps Deps, pane resolvedZellijPane) bool {
+	if err := MarkTypedHopCancelled(req.TargetSessionID, req.ID); err != nil {
+		deps.logf("agent-bridge: inject %s: cancel not recorded, kept: %v", req.ID, err)
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return true // the marker and its cancel record stay; the window's hooks handle them
+	case <-time.After(cancelSettle):
+	}
 	rt.hub().withdraw(req.TargetSessionID, req.ID)
+	if TypedGuardSubmittedNow(req.TargetSessionID) {
+		deps.logf("agent-bridge: inject %s cancelled by its sender after it was submitted", req.ID)
+		_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
+			Target: req.TargetSessionID, Mode: "typed", Status: "cancelled"})
+		rt.interruptTypedTurn(ctx, deps, req.TargetSessionID, req.ID, pane.Session, pane.Pane)
+		return true
+	}
 	_ = EndTypedGuard(req.TargetSessionID, req.ID)
 	deps.logf("agent-bridge: inject %s cancelled by its sender before submission", req.ID)
 	rt.notify("Share2Us", "A prompt in your "+req.Tool+" input was cancelled by its sender and was NOT submitted. You can clear it.")
 	_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 		Target: req.TargetSessionID, Mode: "typed", Status: "cancelled"})
+	return true
 }
 
 // inputIsOnlySuggestion tells Claude's Tab-to-accept suggestion from a real draft. They look
