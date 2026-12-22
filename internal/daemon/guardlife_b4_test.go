@@ -230,3 +230,62 @@ func TestExpiredUncertainTurnReportsNothingMore(t *testing.T) {
 	}
 	waitIdle(t, runtime)
 }
+
+// Review round 5 of #204: an uncertain-Enter turn showing an approval dialog at the deadline may be running the task,
+// so it keeps its guard.
+func TestUncertainTurnInADialogKeepsItsGuardPastTheDeadline(t *testing.T) {
+	runtime, c := unverifiedEnter(t, "req-dlg", repeat("Do you want to run this command?\n│ ❯ 1. Yes │", 20000)...)
+	waitForReport(t, &c.fakeAgentClient, "failed", "stays read-only")
+	time.Sleep(50 * time.Millisecond)
+	if active, _ := runtime.hub().guarded("win-1"); !active || TypedGuardRequest("win-1") != "req-dlg" {
+		t.Fatal("the deadline lifted the guard of a turn waiting on a dialog")
+	}
+	runtime.hub().turnEnded("win-1")
+	waitFor(t, func() bool { return TypedGuardRequest("win-1") == "" })
+}
+
+// Review round 5 of #204: a paste Share2Us never submitted, but the owner did (the screen is busy), keeps its guard
+// at the deadline.
+func TestOwnerSubmittedPasteKeepsItsGuardPastTheDeadline(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	fastPolls(t)
+	old, oldHold := unverifiedRecheck, injectHoldPoll
+	unverifiedRecheck, injectHoldPoll = []time.Duration{5 * time.Millisecond}, 5*time.Millisecond
+	t.Cleanup(func() { unverifiedRecheck, injectHoldPoll = old, oldHold })
+	screens := []string{"│ ❯  │", "│ ❯ owner text [Pasted text +3 lines] │"}
+	screens = append(screens, repeat("│ ❯  │\nesc to interrupt", 20000)...)
+	runtime, z, dir := typedRuntime(t, screens...)
+	c := &flipClient{fakeAgentClient: fakeAgentClient{reportNotify: make(chan struct{}, 64)}}
+	created := time.Now().Add(-injectHoldMax + 1500*time.Millisecond).UTC().Format(time.RFC3339)
+	runtime.handleInject(context.Background(), c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-own", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "x", CreatedAt: created}))
+	waitForReport(t, &c.fakeAgentClient, "failed", "stays read-only")
+	if z.enters() != 0 {
+		t.Fatal("Share2Us pressed Enter on someone else's input")
+	}
+	if active, _ := runtime.hub().guarded("win-1"); !active || TypedGuardRequest("win-1") != "req-own" {
+		t.Fatal("the deadline lifted the guard of a turn the owner submitted")
+	}
+	runtime.hub().turnEnded("win-1")
+	waitFor(t, func() bool { return TypedGuardRequest("win-1") == "" })
+}
+
+// Review round 5 of #204: past the deadline, a window that can no longer be read and whose prompt never started a turn
+// ends the hop (quietly), instead of keeping the session read-only for good.
+func TestExpiredUncertainTurnEndsWhenItsWindowIsGone(t *testing.T) {
+	runtime, c := unverifiedEnter(t, "req-gone", repeat("│ ❯  │\nesc to interrupt", 20000)...)
+	waitForReport(t, &c.fakeAgentClient, "failed", "stays read-only")
+	z := runtime.zellij.(*fakeZellij)
+	z.mu.Lock()
+	z.screens = nil // every later read fails
+	z.mu.Unlock()
+	waitFor(t, func() bool { return TypedGuardRequest("win-1") == "" })
+	if active, _ := runtime.hub().guarded("win-1"); active {
+		t.Fatal("still guarded after its window went away")
+	}
+	reports := c.reportsSnapshot()
+	if last := reports[len(reports)-1]; last[0] != "failed" || !strings.Contains(last[1], "stays read-only") {
+		t.Fatalf("reported after the final failure: %v", reports)
+	}
+	waitIdle(t, runtime)
+}

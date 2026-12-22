@@ -121,3 +121,20 @@ func TestCodexTurnPastItsDeadlineStaysGuarded(t *testing.T) {
 		}
 	}
 }
+
+// Review round 5 of #204: a queued Codex prompt that never started a turn ends at the deadline and frees the session.
+func TestCodexPromptThatNeverStartedEndsAtTheDeadline(t *testing.T) {
+	var pid atomic.Int64
+	pid.Store(4242)
+	r := rt()
+	fakeCodexWindow(t, &pid, func(string, string) error { return nil }) // queued, never bound to a turn
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 8)}
+	created := time.Now().Add(-injectHoldMax + 1500*time.Millisecond).UTC().Format(time.RFC3339)
+	req := clicore.AgentRequest{ID: "r-idle", Tool: "codex", TargetSessionID: "cx1", CreatedAt: created}
+	r.runInject(context.Background(), c, &fakeRunner{out: "headless"}, keyedDeps(), req, "x", codexHopPrompt, "laptop", t.TempDir(), 0)
+	waitForReport(t, c, "failed", "in time")
+	waitCodexIdle(t, r)
+	if TypedGuardRequest("cx1") != "" {
+		t.Fatal("a prompt that never started kept the session read-only")
+	}
+}

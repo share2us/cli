@@ -483,6 +483,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		// entered: Enter can no longer be pressed by us. pressed: WE pressed it here (a
 		// cleared input then means the turn ran, not that the owner discarded our text).
 		checks, unclean, entered, pressed, stuckReported, expiredReported := 0, 0, !u.allowEnter, false, false, false
+		stuck := typedStuckWatch{}
 		approvals := approvalWatch{}
 		next := func() time.Duration {
 			if checks < len(recheck) {
@@ -543,12 +544,13 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 					return
 				}
 				screen, err := rt.paneDriver().Dump(ctx, pane.Session, pane.Pane)
-				// stillOurs: text still waits in the input and nothing runs, so an uncertain Enter never submitted it (a
-				// submitted turn empties the input, and while it runs the screen is busy).
+				// stillOurs: the screen proves our text still waits in Claude's idle input (no turn, no dialog), so nothing
+				// ran it. Anything else (a busy or unreadable screen, a dialog, another view) may be the turn running it.
 				stillOurs := false
 				if err == nil {
 					state := parseClaudeScreen(screen)
-					stillOurs = !pressed && !state.Busy && !state.InputEmpty
+					stillOurs = !pressed && claudeUIReady(screen) && !state.Busy && !state.Dialog && !state.InputEmpty &&
+						((u.visible != "" && ourInputExactly(screen, u.visible, false)) || strings.Contains(state.Input, "[Pasted text"))
 					switch {
 					case !entered && u.visible != "" && ourInputExactly(screen, u.visible, checks <= len(recheck)):
 						// Exactly our text and nothing else: safe to submit, once.
@@ -587,7 +589,19 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 						}
 					}
 				}
-				if time.Now().After(deadline) && entered && !stillOurs {
+				if expiredReported {
+					// Past the deadline the hop waits for its turn to end; a closed window, or a prompt that sits idle
+					// and never started a turn, ends it (quietly: the sender already has its final status).
+					if reason := rt.typedStuck(&stuck, req.ID, req.TargetSessionID, screen, err == nil); reason != "" {
+						deps.logf("agent-bridge: typed inject %s ended after its deadline: %s", req.ID, reason)
+						rt.hub().withdraw(req.TargetSessionID, req.ID)
+						_ = EndTypedGuard(req.TargetSessionID, req.ID)
+						_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
+							Target: req.TargetSessionID, Mode: "expired", Status: "failed", Prompt: shown})
+						return
+					}
+				}
+				if time.Now().After(deadline) && !stillOurs {
 					// Enter may have reached the window: the turn may be running the remote task, so it keeps its
 					// guard until it ends (the result above), as on the confirmed path. No status is sent after this.
 					if !expiredReported {

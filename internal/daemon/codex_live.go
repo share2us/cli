@@ -331,6 +331,14 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 				}
 				return
 			}
+			if time.Now().After(deadline) && !expired && TypedGuardPromptID(session) == "" {
+				// The queued prompt never started a turn: nothing runs it, so it ends as before (and frees the session).
+				_ = EndTypedGuard(session, req.ID)
+				hop.Status = "failed"
+				_ = AppendHop(hop)
+				_ = client.AgentReportResult(ctx, req.ID, "failed", "the Codex window didn't finish the task in time")
+				return
+			}
 			if time.Now().After(deadline) && !expired {
 				// The sender is told, but the turn may still be running the task (a cancel the Escape could not
 				// reach, or a long turn): it keeps its guard until the turn ends or the window closes.
