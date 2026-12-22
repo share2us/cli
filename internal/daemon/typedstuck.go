@@ -67,7 +67,7 @@ func typedStuckReason(w *typedStuckWatch, in typedStuckInput, now time.Time) str
 
 // typedStuck applies typedStuckReason to the window screen this tick already read (see approvalWatch).
 func (rt *Runtime) typedStuck(w *typedStuckWatch, requestID, session, screen string, screenOK bool) string {
-	in := typedStuckInput{OwnerPID: rt.hub().ownerPID(requestID), Alive: processAlive, PromptBound: TypedGuardSubmitted(session), ScreenOK: screenOK}
+	in := typedStuckInput{OwnerPID: rt.hub().ownerPID(requestID), Alive: processAlive, PromptBound: TypedGuardSubmittedNow(session), ScreenOK: screenOK}
 	if screenOK {
 		st := parseClaudeScreen(screen)
 		in.Busy, in.Dialog = st.Busy, st.Dialog

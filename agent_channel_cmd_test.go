@@ -453,3 +453,137 @@ func TestUnsubmittedHopIsAbandonedByTheOwnersTurn(t *testing.T) {
 		t.Fatalf("an unsubmitted hop: (%q, %q)", req, abandoned)
 	}
 }
+
+// ageGuardFiles backdates every file under dir (the test's config home) by an hour, so a marker looks orphaned.
+func ageGuardFiles(t *testing.T, dir string) {
+	t.Helper()
+	old := time.Now().Add(-time.Hour)
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			_ = os.Chtimes(p, old, old)
+		}
+		return nil
+	})
+}
+
+func writeLines(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const (
+	ownerEntry = `{"type":"user","promptId":"prompt-owner","message":{"role":"user","content":"owner work"}}`
+	hopEnqueue = `{"type":"queue-operation","operation":"enqueue","content":"` + testHop + `"}`
+	hopRemoved = `{"type":"queue-operation","operation":"remove","reason":"cleared","content":"` + testHop + `"}`
+	hopEntry   = `{"type":"user","promptId":"prompt-hop","message":{"role":"user","content":"` + testHop + `"}}`
+	hopText    = "[Share2Us] from device test, request request-1:\n\nwork"
+)
+
+// A delivered task's text with no live guard for it (an Esc put it back into the input after its hop ended) is
+// refused at its prompt hook: run now, nothing would restrict it.
+func TestStaleHopTextIsRefusedAtSubmit(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	out := runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "p", Prompt: hopText})
+	if !strings.Contains(out, `"decision":"block"`) {
+		t.Fatalf("a stale task's text was let through: %q", out)
+	}
+	if out := runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "p", Prompt: "my own work"}); strings.Contains(out, "block") {
+		t.Fatalf("an owner prompt was refused: %q", out)
+	}
+	_ = daemon.BeginTypedGuard("session-1", "request-1", 123)
+	if out := runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "p", Prompt: hopText}); strings.Contains(out, "block") || !daemon.TypedGuardSubmitted("session-1") {
+		t.Fatalf("the active hop's own submit: %q", out)
+	}
+}
+
+// After a cancel the owner's running turn (already in the transcript) runs as usual, and the marker is never
+// cleared as an orphan while the hop is still queued: when it runs, its turn is refused.
+func TestCancelledQueuedHopKeepsItsMarker(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", home)
+	_ = daemon.BeginQueuedTypedGuard("session-1", "request-1", 123)
+	dir := t.TempDir()
+	transcript := filepath.Join(dir, "transcript.jsonl")
+	writeLines(t, transcript, ownerEntry, hopEnqueue)
+	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner", Prompt: hopText, TranscriptPath: transcript})
+	_ = daemon.MarkTypedHopCancelled("session-1", "request-1")
+	ageGuardFiles(t, home)
+	tool := hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript, CWD: dir,
+		ToolName: "Bash", ToolInput: map[string]any{"command": "echo hi"}}
+	if out := runClaudeHook(t, "pre-tool-use", tool); denied(out) {
+		t.Fatalf("the owner's own turn was refused after the cancel: %q", out)
+	}
+	if daemon.TypedGuardRequest("session-1") != "request-1" {
+		t.Fatal("the cancelled hop's marker went while it was still queued")
+	}
+	runClaudeHook(t, "stop", hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript})
+	if daemon.TypedGuardRequest("session-1") != "request-1" {
+		t.Fatal("the owner turn's Stop dropped the queued cancelled hop")
+	}
+	writeLines(t, transcript, ownerEntry, hopEnqueue, `{"type":"queue-operation","operation":"dequeue"}`, hopEntry)
+	tool.PromptID = "prompt-hop"
+	if out := runClaudeHook(t, "pre-tool-use", tool); !denied(out) || !strings.Contains(out, "cancelled") {
+		t.Fatalf("the cancelled hop ran its tools: %q", out)
+	}
+	// Its own Stop ends it here: the daemon let go of it and was never asked.
+	runClaudeHook(t, "stop", hookInput{SessionID: "session-1", PromptID: "prompt-hop", TranscriptPath: transcript})
+	if daemon.TypedGuardRequest("session-1") != "" {
+		t.Fatal("the cancelled hop's own Stop left its marker")
+	}
+}
+
+func TestCancelledHopThatLeftTheQueueEnds(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	_ = daemon.BeginQueuedTypedGuard("session-1", "request-1", 123)
+	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeLines(t, transcript, ownerEntry, hopEnqueue)
+	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner", Prompt: hopText, TranscriptPath: transcript})
+	_ = daemon.MarkTypedHopCancelled("session-1", "request-1")
+	writeLines(t, transcript, ownerEntry, hopEnqueue, hopRemoved)
+	runClaudeHook(t, "stop", hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript})
+	if daemon.TypedGuardRequest("session-1") != "" {
+		t.Fatal("a cancelled hop out of the queue kept its marker")
+	}
+}
+
+// A hop taken out of Claude's queue unrun (an Esc put it back into the input) is given up by the next turn that
+// ends without it; its text, if sent again later, is refused at submit.
+func TestHopThatLeftTheQueueIsAbandoned(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	_ = daemon.BeginQueuedTypedGuard("session-1", "request-1", 123)
+	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeLines(t, transcript, ownerEntry, hopEnqueue)
+	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner", Prompt: hopText, TranscriptPath: transcript})
+	writeLines(t, transcript, ownerEntry, hopEnqueue, hopRemoved, `{"type":"user","promptId":"prompt-later","message":{"role":"user","content":"other"}}`)
+	if req, abandoned, _ := typedStopRequest(hookInput{SessionID: "session-1", PromptID: "prompt-later", TranscriptPath: transcript}); req != "" || abandoned != "request-1" {
+		t.Fatalf("(%q, %q)", req, abandoned)
+	}
+}
+
+// The hop's own turn ends it even when its prompt hook's record was lost and it ran no tools.
+func TestHopEndsOnItsOwnStopWithoutItsSubmit(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	_ = daemon.BeginTypedGuard("session-1", "request-1", 123)
+	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeLines(t, transcript, ownerEntry, hopEntry)
+	if req, abandoned, _ := typedStopRequest(hookInput{SessionID: "session-1", PromptID: "prompt-hop", TranscriptPath: transcript}); req != "request-1" || abandoned != "" {
+		t.Fatalf("(%q, %q)", req, abandoned)
+	}
+}
+
+// An Esc on a cancelled hop's own turn ends its marker here: the daemon let go of it and is not asked.
+func TestCancelledInterruptEndsLocally(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	_ = daemon.BeginTypedGuard("session-1", "request-1", 123)
+	_ = daemon.MarkTypedHopCancelled("session-1", "request-1")
+	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeLines(t, transcript, ownerEntry, hopEntry)
+	asked := false
+	typedTurnInterrupted(hookInput{SessionID: "session-1", PromptID: "prompt-hop", TranscriptPath: transcript},
+		func(daemonctl.Request) (daemonctl.Response, bool) { asked = true; return daemonctl.Response{}, false })
+	if asked || daemon.TypedGuardRequest("session-1") != "" {
+		t.Fatalf("asked the daemon %v, marker %q", asked, daemon.TypedGuardRequest("session-1"))
+	}
+}

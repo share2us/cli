@@ -5,6 +5,9 @@ package daemon
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -124,6 +127,29 @@ func (b *blockingRunner) Run(ctx context.Context, _, _, _ string) (string, error
 }
 
 // Cancelling a headless run stops the agent process and reports nothing.
+// A cancelled hop that leaves Claude's queue unrun is let go without any Escape (its text, if sent again, is
+// refused at its prompt hook).
+func TestCancelledHopLeavingTheQueueIsLetGo(t *testing.T) {
+	runtime, z, c := startTyped(t, "req-queued")
+	tr := filepath.Join(t.TempDir(), "t.jsonl")
+	hop := `[Share2Us] from device laptop, request req-queued:\n\nwork`
+	write := func(lines ...string) { _ = os.WriteFile(tr, []byte(strings.Join(lines, "\n")+"\n"), 0o600) }
+	owner := `{"type":"user","promptId":"P","message":{"role":"user","content":"owner work"}}`
+	write(owner, `{"type":"queue-operation","operation":"enqueue","content":"`+hop+`"}`)
+	ClaudeHopSubmitted("win-1", "[Share2Us] from device laptop, request req-queued:\n\nwork", tr)
+	c.cancel.Store(true)
+	time.Sleep(60 * time.Millisecond)
+	if TypedGuardRequest("win-1") != "req-queued" {
+		t.Fatal("let go while still queued")
+	}
+	write(owner, `{"type":"queue-operation","operation":"enqueue","content":"`+hop+`"}`,
+		`{"type":"queue-operation","operation":"remove","reason":"cleared","content":"`+hop+`"}`)
+	waitIdle(t, runtime)
+	if TypedGuardRequest("win-1") != "" || escapes(z) != 0 {
+		t.Fatalf("marker %q, escapes %d", TypedGuardRequest("win-1"), escapes(z))
+	}
+}
+
 func TestCancelStopsAHeadlessRun(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	fastPolls(t)

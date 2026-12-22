@@ -57,6 +57,8 @@ func TestTranscriptHopTurn(t *testing.T) {
 		"a half-written last line":             {[]string{ownerTurn("P"), enqueue, `{"type":"user","promptId":"Q","mess`}, "", false},
 		"absorbed, attachment not yet written": {[]string{ownerTurn("P"), enqueue, absorbedHop}, "P", true},
 		"removed from the queue another way":   {[]string{ownerTurn("P"), enqueue, removedHop}, "", true},
+		"an old damaged line":                  {[]string{`{"type":"user","mess`, ownerTurn("P"), hopTurn("Q")}, "Q", true},
+		"a damaged line naming the hop":        {[]string{ownerTurn("P"), `{"type":"user","content":"` + hopText + `"`, hopTurn("Q")}, "", false},
 		"hop entry with no prompt id":          {[]string{ownerTurn("P"), enqueue, dequeue, `{"type":"user","message":{"role":"user","content":"` + hopText + `"}}`}, "", false},
 	} {
 		id, known := TranscriptHopTurn(writeTranscript(t, c.lines...), "req-1")
@@ -67,13 +69,13 @@ func TestTranscriptHopTurn(t *testing.T) {
 	if _, known := TranscriptHopTurn(filepath.Join(t.TempDir(), "missing"), "req-1"); known {
 		t.Error("an unreadable transcript is known")
 	}
-	if tr := transcriptHop(writeTranscript(t, ownerTurn("P"), enqueue, dequeue, hopTurn("Q")), "req-1"); tr.Absorbed {
+	if tr := transcriptHop(writeTranscript(t, ownerTurn("P"), enqueue, dequeue, hopTurn("Q")), "req-1", hopPrompt, ""); tr.Absorbed {
 		t.Error("a hop that ran as its own turn counted as absorbed")
 	}
-	if tr := transcriptHop(writeTranscript(t, ownerTurn("P"), enqueue, absorbedHop), "req-1"); !tr.Absorbed || tr.Turn != "P" {
+	if tr := transcriptHop(writeTranscript(t, ownerTurn("P"), enqueue, absorbedHop), "req-1", hopPrompt, ""); !tr.Absorbed || tr.Turn != "P" {
 		t.Errorf("absorbed: %+v", tr)
 	}
-	if tr := transcriptHop(writeTranscript(t, ownerTurn("P"), toolResult("P"), attached), "req-1"); !tr.Absorbed || tr.Turn != "P" {
+	if tr := transcriptHop(writeTranscript(t, ownerTurn("P"), toolResult("P"), attached), "req-1", hopPrompt, ""); !tr.Absorbed || tr.Turn != "P" {
 		t.Errorf("attached: %+v", tr)
 	}
 	if id, _ := TranscriptHopTurn(writeTranscript(t, ownerTurn("P"), hopTurn("Q")), "req-2"); id != "" {
@@ -89,10 +91,10 @@ func TestQueuedHopEndsOnlyOnProof(t *testing.T) {
 	if TypedGuardSubmitted("s1") {
 		t.Fatal("submitted before its prompt hook")
 	}
-	if !ClaudeHopSubmitted("s1", hopPrompt) || !TypedGuardSubmitted("s1") || TypedGuardPromptID("s1") != "" {
+	if !ClaudeHopSubmitted("s1", hopPrompt, "") || !TypedGuardSubmitted("s1") || TypedGuardPromptID("s1") != "" {
 		t.Fatal("a submit must be recorded without binding a turn")
 	}
-	if ClaudeHopSubmitted("s1", "an owner prompt") {
+	if ClaudeHopSubmitted("s1", "an owner prompt", "") {
 		t.Fatal("an owner prompt counted as the hop's")
 	}
 	waiting := writeTranscript(t, ownerTurn("P"), enqueue)
@@ -118,7 +120,7 @@ func TestQueuedHopEndsOnlyOnProof(t *testing.T) {
 		t.Fatal("an end with no prompt id ended the hop")
 	}
 	// A later prompt quoting the hop's header never replaces the proof.
-	ClaudeHopSubmitted("s1", hopPrompt)
+	ClaudeHopSubmitted("s1", hopPrompt, "")
 	if b := readHopBind("s1", "req-1"); b.PromptID != "Q" || b.Absorbed {
 		t.Fatalf("proof replaced: %+v", b)
 	}
@@ -127,7 +129,7 @@ func TestQueuedHopEndsOnlyOnProof(t *testing.T) {
 func TestAbsorbedHopEndsWithTheOwnersTurn(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	_ = BeginQueuedTypedGuard("s1", "req-1", 123)
-	ClaudeHopSubmitted("s1", hopPrompt)
+	ClaudeHopSubmitted("s1", hopPrompt, "")
 	tr := writeTranscript(t, ownerTurn("P"), toolResult("P"), enqueue, absorbedHop)
 	if end, abs := ClaudeHopEnd("s1", tr, "P"); end != HopEnded || !abs {
 		t.Fatalf("absorbed end: %v %v", end, abs)
@@ -138,22 +140,104 @@ func TestCancelledHopRefusals(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	_ = BeginQueuedTypedGuard("s1", "req-1", 123)
 	waiting := writeTranscript(t, ownerTurn("P"), enqueue)
-	if CancelledHopRefuses("s1", waiting, "P") {
+	if CancelledHopRefuses("s1", waiting, "Q") {
 		t.Fatal("refused before any cancel")
 	}
 	_ = MarkTypedHopCancelled("s1", "req-1")
-	if !CancelledHopRefuses("s1", waiting, "Q") || !CancelledHopRefuses("s1", waiting, "P") {
-		t.Fatal("an unproven turn was not refused right after the cancel")
-	}
-	old := cancelDoubtWindow
-	cancelDoubtWindow = 0
-	defer func() { cancelDoubtWindow = old }()
 	if CancelledHopRefuses("s1", waiting, "P") {
-		t.Fatal("the owner's turn stayed refused after the doubt window")
+		t.Fatal("the owner's running turn (already in the transcript) was refused")
+	}
+	if !CancelledHopRefuses("s1", waiting, "Q") || !CancelledHopRefuses("s1", waiting, "") {
+		t.Fatal("a turn not yet in the transcript (maybe the hop's, just started) was let through")
+	}
+	if !CancelledHopRefuses("s1", filepath.Join(t.TempDir(), "unreadable"), "P") {
+		t.Fatal("an unreadable transcript let a turn through")
 	}
 	running := writeTranscript(t, ownerTurn("P"), enqueue, dequeue, hopTurn("Q"))
 	if !CancelledHopRefuses("s1", running, "Q") || CancelledHopRefuses("s1", running, "R") {
-		t.Fatal("only the proven hop turn is refused after the window")
+		t.Fatal("once proven, only the hop's turn is refused")
+	}
+}
+
+// Claude can merge several queued prompts into one turn: an entry holding more than the hop's own text answers
+// the owner too, so it counts as absorbed and its reply is never sent on.
+func TestMergedQueuedPromptsCountAsAbsorbed(t *testing.T) {
+	merged := `{"type":"user","promptId":"Q","message":{"role":"user","content":"summarise my notes\n` + hopText + `"}}`
+	tr := writeTranscript(t, ownerTurn("P"), enqueue, dequeue, merged)
+	if h := transcriptHop(tr, "req-1", hopPrompt, ""); h.Turn != "Q" || !h.Absorbed {
+		t.Fatalf("merged entry: %+v", h)
+	}
+	if h := transcriptHop(writeTranscript(t, ownerTurn("P"), hopTurn("Q")), "req-1", "", ""); !h.Absorbed {
+		t.Fatal("with the hop's text unknown, its turn's reply was treated as the hop's alone")
+	}
+}
+
+func TestOverlongLinesAreSkippedUnlessTheHops(t *testing.T) {
+	old := maxTranscriptLine
+	maxTranscriptLine = 160
+	defer func() { maxTranscriptLine = old }()
+	big := `{"type":"user","promptId":"P","message":{"role":"user","content":[{"type":"tool_result","content":"` + strings.Repeat("x", 300) + `"}]}}`
+	if id, known := TranscriptHopTurn(writeTranscript(t, ownerTurn("P"), big, hopTurn("Q")), "req-1"); id != "Q" || !known {
+		t.Fatalf("a long tool result stopped the proof: (%q, %v)", id, known)
+	}
+	if _, known := TranscriptHopTurn(writeTranscript(t, ownerTurn("P"), `{"pad":"`+strings.Repeat("y", 200)+`",`+hopTurn("Q")[1:]), "req-1"); known {
+		t.Fatal("an overlong line naming the hop was skipped")
+	}
+}
+
+func TestHopLeavingTheQueueIsTextAgain(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	_ = BeginQueuedTypedGuard("s1", "req-1", 123)
+	tr := writeTranscript(t, ownerTurn("P"), enqueue)
+	ClaudeHopSubmitted("s1", hopPrompt, tr)
+	if !TypedGuardSubmittedNow("s1") || HopLeftQueue("s1") {
+		t.Fatal("a queued hop is submitted")
+	}
+	if err := os.WriteFile(tr, []byte(strings.Join([]string{ownerTurn("P"), enqueue, removedHop}, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The daemon's stuck watch refreshes from the transcript its prompt hook recorded.
+	if TypedGuardSubmittedNow("s1") || !HopLeftQueue("s1") {
+		t.Fatal("a hop taken out of the queue still counts as submitted")
+	}
+	// Sent again: submitted once more, and queued again.
+	ClaudeHopSubmitted("s1", hopPrompt, tr)
+	_ = os.WriteFile(tr, []byte(strings.Join([]string{ownerTurn("P"), enqueue, removedHop, enqueue}, "\n")+"\n"), 0o600)
+	if !TypedGuardSubmittedNow("s1") || HopLeftQueue("s1") {
+		t.Fatal("a hop sent again is not submitted")
+	}
+}
+
+func TestStaleHopPrompt(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if StaleHopPrompt("s1", "plain owner prompt") {
+		t.Fatal("an owner prompt is stale")
+	}
+	if !StaleHopPrompt("s1", hopPrompt) {
+		t.Fatal("a task header with no guard was let through")
+	}
+	_ = BeginTypedGuard("s1", "req-1", 123)
+	if StaleHopPrompt("s1", hopPrompt) {
+		t.Fatal("the active hop's own prompt is stale")
+	}
+	_ = BeginTypedGuard("s1", "req-2", 123)
+	if !StaleHopPrompt("s1", hopPrompt) {
+		t.Fatal("an ended hop's prompt was let through while another hop is active")
+	}
+}
+
+func TestCancelNeverInterruptsAnAbsorbedTurn(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	_ = BeginQueuedTypedGuard("s1", "req-1", 123)
+	ClaudeHopProven("s1", writeTranscript(t, ownerTurn("P"), toolResult("P"), enqueue, absorbedHop))
+	if TypedGuardPromptID("s1") != "P" || typedTurnStarted("s1", "req-1") {
+		t.Fatal("an absorbed hop's turn (the owner's) counted as the hop's own, to be interrupted")
+	}
+	_ = BeginQueuedTypedGuard("s1", "req-2", 123)
+	ClaudeHopSubmitted("s1", strings.ReplaceAll(hopPrompt, "req-1", "req-2"), "")
+	ClaudeHopProven("s1", writeTranscript(t, ownerTurn("P"), enqueue, dequeue, strings.ReplaceAll(hopTurn("Q"), "req-1", "req-2")))
+	if !typedTurnStarted("s1", "req-2") {
+		t.Fatal("a hop running as its own turn is not interrupted")
 	}
 }
 
@@ -162,7 +246,7 @@ func TestHopStateNeverRewritesTheMarker(t *testing.T) {
 	_ = BeginQueuedTypedGuard("s1", "req-1", 123)
 	marker, _ := terminalGuardPath("s1", "active")
 	before, _ := os.ReadFile(marker)
-	ClaudeHopSubmitted("s1", hopPrompt)
+	ClaudeHopSubmitted("s1", hopPrompt, "")
 	_ = MarkTypedHopCancelled("s1", "req-1")
 	ClaudeHopProven("s1", writeTranscript(t, ownerTurn("P"), enqueue, dequeue, hopTurn("Q")))
 	if after, _ := os.ReadFile(marker); string(after) != string(before) {
@@ -274,10 +358,24 @@ func TestTranscriptProofEndsAHopWithoutItsSubmit(t *testing.T) {
 func TestTypedStuckCountsASubmittedHop(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	_ = BeginQueuedTypedGuard("s1", "req-1", 123)
-	ClaudeHopSubmitted("s1", hopPrompt)
+	ClaudeHopSubmitted("s1", hopPrompt, "")
 	rt := &Runtime{}
 	w := typedStuckWatch{idleSince: time.Now().Add(-time.Hour)}
 	if r := rt.typedStuck(&w, "req-1", "s1", "│ ❯  │", true); r != "" {
 		t.Fatalf("a submitted hop was given up: %s", r)
+	}
+}
+
+// A hop Claude took out of its queue unrun is text again: the stuck watch gives it up once the window idles.
+func TestTypedStuckGivesUpAHopThatLeftTheQueue(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	_ = BeginQueuedTypedGuard("s1", "req-1", 123)
+	tr := writeTranscript(t, ownerTurn("P"), enqueue)
+	ClaudeHopSubmitted("s1", hopPrompt, tr)
+	_ = os.WriteFile(tr, []byte(strings.Join([]string{ownerTurn("P"), enqueue, removedHop}, "\n")+"\n"), 0o600)
+	rt := &Runtime{}
+	w := typedStuckWatch{idleSince: time.Now().Add(-time.Hour)}
+	if r := rt.typedStuck(&w, "req-1", "s1", "│ ❯  │", true); r == "" {
+		t.Fatal("a hop out of the queue, in an idle window, was never given up")
 	}
 }
