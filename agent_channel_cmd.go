@@ -231,14 +231,7 @@ func (a app) agentHook(args []string) int {
 		}
 	case "stop":
 		a.proveTerminalHook(in.SessionID)
-		request, abandoned, absorbed := typedStopRequest(in)
-		if endCancelledHop(in.SessionID, request+abandoned) {
-			break
-		}
-		if abandoned != "" {
-			a.abandonTypedTurn(in.SessionID, abandoned)
-		}
-		completeHookTurn(in.SessionID, request, typedStopReply(in, request, absorbed), daemonctl.Call)
+		a.claudeStop(in, daemonctl.Call)
 	case "interrupt":
 		// An Esc (or a denied permission that stops Claude) ended a turn: Claude runs no Stop for it. When that
 		// turn ran the typed hop, the hop is over: its sender is told, and the guard goes with it.
@@ -247,6 +240,21 @@ func (a app) agentHook(args []string) int {
 		a.endTerminalSession(in.SessionID)
 	}
 	return 0
+}
+
+// claudeStop is a Claude turn's Stop: it ends (or abandons) the typed hop it proves over, and finishes any
+// channel hop of this turn.
+func (a app) claudeStop(in hookInput, call daemon.ChannelCaller) {
+	request, abandoned, absorbed := typedStopRequest(in)
+	if endCancelledHop(in.SessionID, request+abandoned) {
+		// Another delivery (a channel hop) may have run in this turn: it still gets its result.
+		completeHookTurn(in.SessionID, "", "", call)
+		return
+	}
+	if abandoned != "" {
+		a.abandonTypedTurn(in.SessionID, abandoned)
+	}
+	completeHookTurn(in.SessionID, request, typedStopReply(in, request, absorbed), call)
 }
 
 // absorbedHopReply is the result of a hop Claude ran inside the owner's own turn.

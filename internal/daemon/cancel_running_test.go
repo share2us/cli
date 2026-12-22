@@ -143,7 +143,7 @@ func TestCancelledHopLeavingTheQueueIsLetGo(t *testing.T) {
 		t.Fatal("let go while still queued")
 	}
 	write(owner, `{"type":"queue-operation","operation":"enqueue","content":"`+hop+`"}`,
-		`{"type":"queue-operation","operation":"remove","reason":"cleared","content":"`+hop+`"}`)
+		`{"type":"queue-operation","operation":"popAll","content":"`+hop+`"}`)
 	waitIdle(t, runtime)
 	if TypedGuardRequest("win-1") != "" || escapes(z) != 0 {
 		t.Fatalf("marker %q, escapes %d", TypedGuardRequest("win-1"), escapes(z))

@@ -101,6 +101,12 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if cr, ok := runner.(ClaudeRunner); ok {
 		strict = cr.Strict
 	}
+	if other := TypedGuardRequest(req.TargetSessionID); other != "" && other != req.ID && TypedHopCancelled(req.TargetSessionID) {
+		// A cancelled hop may still be queued there: a new marker would drop its cancel record, and it would then
+		// run under this hop's ordinary guard instead of being refused. Even a forced send waits for it.
+		rt.noteTypedBlock(req.ID, "a cancelled message is still queued in that window")
+		return false
+	}
 	result, aborted, accepted := rt.hub().beginTypedForProcess(req.TargetSessionID, ChannelDelivery{RequestID: req.ID, From: req.SenderDeviceID, Strict: strict}, session.PID)
 	if !accepted && force {
 		// Force send takes the window over: an earlier hop still open there is closed first.

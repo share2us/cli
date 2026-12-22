@@ -476,7 +476,7 @@ func writeLines(t *testing.T, path string, lines ...string) {
 const (
 	ownerEntry = `{"type":"user","promptId":"prompt-owner","message":{"role":"user","content":"owner work"}}`
 	hopEnqueue = `{"type":"queue-operation","operation":"enqueue","content":"` + testHop + `"}`
-	hopRemoved = `{"type":"queue-operation","operation":"remove","reason":"cleared","content":"` + testHop + `"}`
+	hopRemoved = `{"type":"queue-operation","operation":"popAll","content":"` + testHop + `"}`
 	hopEntry   = `{"type":"user","promptId":"prompt-hop","message":{"role":"user","content":"` + testHop + `"}}`
 	hopText    = "[Share2Us] from device test, request request-1:\n\nwork"
 )
@@ -585,5 +585,26 @@ func TestCancelledInterruptEndsLocally(t *testing.T) {
 		func(daemonctl.Request) (daemonctl.Response, bool) { asked = true; return daemonctl.Response{}, false })
 	if asked || daemon.TypedGuardRequest("session-1") != "" {
 		t.Fatalf("asked the daemon %v, marker %q", asked, daemon.TypedGuardRequest("session-1"))
+	}
+}
+
+// While a cancelled hop is pending, a turn's Stop still finishes a channel delivery that ran in that turn.
+func TestCancelledHopStopStillFinishesAChannelDelivery(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	_ = daemon.BeginQueuedTypedGuard("session-1", "request-1", 123)
+	_ = daemon.MarkTypedHopCancelled("session-1", "request-1")
+	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeLines(t, transcript, ownerEntry, hopEnqueue)
+	var ops []string
+	(app{stdout: &bytes.Buffer{}}).claudeStop(hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript},
+		func(r daemonctl.Request) (daemonctl.Response, bool) {
+			ops = append(ops, r.Op+":"+r.Args["request_id"])
+			return daemonctl.Response{OK: true}, true
+		})
+	if len(ops) != 1 || ops[0] != "channel-turn-ended:" {
+		t.Fatalf("daemon calls %v", ops)
+	}
+	if daemon.TypedGuardRequest("session-1") != "request-1" {
+		t.Fatal("the queued cancelled hop's marker went")
 	}
 }

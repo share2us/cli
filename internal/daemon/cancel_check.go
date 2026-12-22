@@ -88,7 +88,14 @@ func typedTurnStarted(session, request string) bool {
 // work): it is watched and interrupted as soon as it starts. Its marker stays until then, until
 // its turn's own hook ends it, or until it leaves Claude's queue unrun.
 func (rt *Runtime) interruptTypedTurn(ctx context.Context, deps Deps, session, request, zSession, zPane string) {
-	defer func() { _ = EndTypedGuard(session, request) }()
+	// A Claude hop marked cancelled keeps its marker when this watch stops (the daemon stopping, or the deadline):
+	// the window's hooks refuse its turn and end the marker themselves once its turn is over. Without the marker a
+	// still-queued hop would run unguarded, since no prompt hook fires when Claude dequeues it.
+	release := func() {
+		if !TypedHopCancelled(session) {
+			_ = EndTypedGuard(session, request)
+		}
+	}
 	deadline := time.Now().Add(injectHoldMax)
 	t := time.NewTicker(startPoll)
 	defer t.Stop()
@@ -97,7 +104,8 @@ func (rt *Runtime) interruptTypedTurn(ctx context.Context, deps Deps, session, r
 			return // the turn ended or the window closed
 		}
 		if HopLeftQueue(session) {
-			return // it left Claude's queue unrun; its text, if sent again, is refused at its prompt hook
+			_ = EndTypedGuard(session, request) // put back into the input unrun; sent again, it is refused at submit
+			return
 		}
 		if typedTurnStarted(session, request) {
 			if rt.pressEscape(ctx, session, zSession, zPane) {
@@ -105,13 +113,16 @@ func (rt *Runtime) interruptTypedTurn(ctx context.Context, deps Deps, session, r
 			} else {
 				deps.logf("agent-bridge: cancelled hop %s: no way to reach the window of session %s", request, session)
 			}
+			release() // a Claude hop's marker goes when its Interrupt (or a later turn's Stop) proves the turn over
 			return
 		}
 		if time.Now().After(deadline) {
+			release()
 			return
 		}
 		select {
 		case <-ctx.Done():
+			release()
 			return
 		case <-t.C:
 		}

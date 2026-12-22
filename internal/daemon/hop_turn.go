@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -33,8 +34,10 @@ import (
 //   - While a hop is outstanding, every turn in its window is guarded (the daemon's check), the owner's own turn
 //     it waits behind included.
 //   - The hop ends only on proof from the transcript: its own user entry (with its promptId), or the running turn
-//     taking it in (an absorbed_mid_turn remove, or a queued_command attachment), and then a Stop or Interrupt
-//     for that turn. Anything in doubt keeps the guard.
+//     taking it in (an absorbed_mid_turn or delivered_to_agent remove, or a queued_command attachment), and then a
+//     Stop or Interrupt for that turn. Anything in doubt keeps the guard.
+//   - Esc or up-arrow puts queued text back into the input with a "popAll" queue-operation (the only removal
+//     reasons seen in this host's transcripts are absorbed_mid_turn and delivered_to_agent).
 
 // isHopPrompt: text is the delivered prompt of request (its header names the request).
 func isHopPrompt(text, request string) bool {
@@ -46,168 +49,222 @@ type hopTrace struct {
 	Turn     string // the prompt id of the turn that ran it ("" if none has)
 	Absorbed bool   // that turn is not the hop's alone: a running turn took it in, or its entry holds other text too
 	Known    bool   // false when anything is in doubt: callers keep the guard
-	Removed  bool   // its last queue event took it out of Claude's queue unrun
-	TurnSeen bool   // the transcript has an entry of the turn asked about (it isn't a turn yet to start)
+	Removed  bool   // Claude put it back into the input (popAll) and it has not been queued again
 }
 
-// maxTranscriptLine: a longer line (a large tool result) is skipped unless it may be the hop's.
+// hopScan is how far a window's transcript has been read for a hop, so each check reads only what was added
+// (transcripts reach hundreds of MB). It is advisory: a stale copy written over a newer one only means reading a
+// little again.
+type hopScan struct {
+	Session string   `json:"session"`
+	Request string   `json:"request"`
+	Path    string   `json:"path,omitempty"`
+	Offset  int64    `json:"offset,omitempty"`
+	Current string   `json:"current,omitempty"` // the turn of the latest user entry read
+	Removed bool     `json:"removed,omitempty"`
+	Turns   []string `json:"turns,omitempty"` // the latest turns read, newest last
+}
+
+const maxSeenTurns = 64
+
+// maxTranscriptLine: a longer line (a large tool result) is skipped unless it names the hop.
 var maxTranscriptLine = 8 << 20
 
-// transcriptLines calls fn with each complete line of path, and with the final line when it has no newline
-// (final=true). A line over maxTranscriptLine is passed as nil with whether it contains needle.
-func transcriptLines(path, needle string, fn func(line []byte, final, long, hasNeedle bool) bool) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
+var (
+	userEntryField   = []byte(`"type":"user"`)
+	metaEntryField   = []byte(`"isMeta":true`)
+	summaryField     = []byte(`"isCompactSummary":true`)
+	promptIDFieldExp = regexp.MustCompile(`"promptId":"([^"\\]*)"`)
+)
+
+func (st *hopScan) noteTurn(id string) {
+	if id == "" {
+		return
 	}
-	defer f.Close()
-	r := bufio.NewReaderSize(f, 64*1024)
-	for {
-		var line []byte
-		long, has := false, false
-		var tail []byte
-		for {
-			chunk, err := r.ReadSlice('\n')
-			if !long {
-				line = append(line, chunk...)
-				if len(line) > maxTranscriptLine {
-					long, has = true, strings.Contains(string(line), needle)
-					tail, line = append([]byte(nil), line[max(0, len(line)-len(needle)):]...), nil
-				}
-			} else if !has {
-				joined := append(tail, chunk...)
-				has = strings.Contains(string(joined), needle)
-				tail = append([]byte(nil), joined[max(0, len(joined)-len(needle)):]...)
-			}
-			if err == bufio.ErrBufferFull {
-				continue
-			}
-			if err == io.EOF {
-				if len(line) == 0 && !long {
-					return nil
-				}
-				fn(line, true, long, has)
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			break
-		}
-		if !fn(line, false, long, has) {
-			return nil
-		}
+	st.Current = id
+	if n := len(st.Turns); n > 0 && st.Turns[n-1] == id {
+		return
+	}
+	st.Turns = append(st.Turns, id)
+	if len(st.Turns) > maxSeenTurns {
+		st.Turns = st.Turns[len(st.Turns)-maxSeenTurns:]
 	}
 }
 
-// transcriptHop reads what the transcript shows about request's delivered prompt. prompt is the hop's exact text
-// as its prompt hook saw it ("" if unknown): an entry holding anything else (Claude merged queued prompts into
-// one turn) counts as absorbed, so its reply is never sent on. turn, when set, is checked for TurnSeen. Known is
-// false when anything is in doubt: a line that may be the hop's can't be read, the hop's entry has no prompt id,
-// or the turn that absorbed it has none.
-func transcriptHop(path, request, prompt, turn string) hopTrace {
-	if path == "" || request == "" {
-		return hopTrace{}
-	}
-	needle := ", request " + request + ":"
-	var out hopTrace
-	current, removed, doubt, done, badTail := "", false, false, false, false
-	err := transcriptLines(path, needle, func(line []byte, final, long, hasNeedle bool) bool {
-		if long {
-			if hasNeedle {
-				doubt = true
-				return false
-			}
-			return true // a large tool result, not the hop
-		}
-		var entry struct {
-			Type             string `json:"type"`
-			PromptID         string `json:"promptId"`
-			IsMeta           bool   `json:"isMeta"`
-			IsCompactSummary bool   `json:"isCompactSummary"`
-			Message          struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-			Attachment struct {
-				Type   string          `json:"type"`
-				Prompt json.RawMessage `json:"prompt"`
-			} `json:"attachment"`
-			Operation string          `json:"operation"`
-			Reason    string          `json:"reason"`
-			Content   json.RawMessage `json:"content"`
-		}
-		if json.Unmarshal(line, &entry) != nil {
-			if final || strings.Contains(string(line), needle) {
-				doubt = true // a line being written, or the hop's own unreadable: wait
-				return false
-			}
-			badTail = true // an old damaged line that isn't the hop's, unless nothing follows it
+func (st hopScan) seen(id string) bool {
+	for _, t := range st.Turns {
+		if t == id {
 			return true
 		}
-		badTail = false
-		if turn != "" && entry.PromptID == turn {
-			out.TurnSeen = true
-		}
-		switch entry.Type {
-		case "user":
-			if entry.Message.Role != "user" {
-				return true
-			}
-			if text := humanText(entry.Message.Content); !entry.IsMeta && !entry.IsCompactSummary && isHopPrompt(text, request) {
-				if entry.PromptID == "" {
-					doubt = true
-					return false
-				}
-				out.Turn, out.Absorbed, done = entry.PromptID, prompt == "" || strings.TrimSpace(text) != strings.TrimSpace(prompt), true
-				return false
-			}
-			if entry.PromptID != "" {
-				current = entry.PromptID
-			}
-		case "attachment":
-			if entry.Attachment.Type == "queued_command" && isHopPrompt(humanText(entry.Attachment.Prompt), request) {
-				if current == "" {
-					doubt = true
-					return false
-				}
-				out.Turn, out.Absorbed, done = current, true, true
-				return false
-			}
-		case "queue-operation":
-			if !isHopPrompt(humanText(entry.Content), request) {
-				return true
-			}
-			switch {
-			case entry.Operation == "enqueue":
-				removed = false
-			case entry.Operation == "remove" && entry.Reason == "absorbed_mid_turn":
-				// Claude logs the absorb before the attachment that carries the text into the turn.
-				if current == "" {
-					doubt = true
-					return false
-				}
-				out.Turn, out.Absorbed, done = current, true, true
-				return false
-			case entry.Operation == "remove":
-				removed = true
-			}
-		}
-		return true
-	})
-	if err != nil || doubt || (badTail && !done) {
-		return hopTrace{}
 	}
-	out.Known = true
-	if !done {
-		out.Removed = removed
+	return false
+}
+
+// readTranscriptLine reads one line. complete is false for a last line with no newline yet (being written). A line
+// over maxTranscriptLine comes back as nil (long), with whether it contains needle.
+func readTranscriptLine(r *bufio.Reader, needle []byte) (line []byte, n int64, complete, long, has bool, err error) {
+	var tail []byte
+	for {
+		chunk, e := r.ReadSlice('\n')
+		n += int64(len(chunk))
+		if !long {
+			line = append(line, chunk...)
+			if len(line) > maxTranscriptLine {
+				long, has = true, bytes.Contains(line, needle)
+				tail, line = append([]byte(nil), line[max(0, len(line)-len(needle)):]...), nil
+			}
+		} else if !has {
+			joined := append(tail, chunk...)
+			has = bytes.Contains(joined, needle)
+			tail = append([]byte(nil), joined[max(0, len(joined)-len(needle)):]...)
+		}
+		switch {
+		case e == bufio.ErrBufferFull:
+			continue
+		case e == io.EOF:
+			return line, n, false, long, has, nil
+		case e != nil:
+			return nil, n, false, false, false, e
+		}
+		if !long {
+			has = bytes.Contains(line, needle)
+		}
+		return line, n, true, long, has, nil
 	}
-	return out
+}
+
+// scanTranscript continues st over path and returns what the transcript shows about request's delivered prompt,
+// and the state to go on from. prompt is the hop's exact text as its prompt hook saw it ("" if unknown): an entry
+// of the hop's holding anything else (Claude merged queued prompts into one turn) counts as absorbed, so its reply
+// is never sent on. Only lines naming the hop are decoded; the rest only update the current turn. Known is false
+// when anything is in doubt: a line still being written, a line naming the hop that can't be read, the hop's
+// entry with no prompt id, or a turn that took it in with none.
+func scanTranscript(path, request, prompt string, st hopScan) (hopTrace, hopScan) {
+	if path == "" || request == "" {
+		return hopTrace{}, st
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return hopTrace{}, st
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return hopTrace{}, st
+	}
+	if st.Path != path || info.Size() < st.Offset {
+		st = hopScan{Session: st.Session, Request: st.Request, Path: path}
+	}
+	if _, err := f.Seek(st.Offset, io.SeekStart); err != nil {
+		return hopTrace{}, st
+	}
+	needle := []byte(", request " + request + ":")
+	r := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, n, complete, long, has, err := readTranscriptLine(r, needle)
+		if err != nil || (n > 0 && !complete) {
+			return hopTrace{}, st // unreadable, or a line still being written: wait for it
+		}
+		if n == 0 {
+			return hopTrace{Known: true, Removed: st.Removed}, st
+		}
+		switch {
+		case long && has:
+			return hopTrace{}, st // the hop's line, too long to read
+		case long:
+		case !has:
+			if bytes.Contains(line, userEntryField) && !bytes.Contains(line, metaEntryField) && !bytes.Contains(line, summaryField) {
+				if m := promptIDFieldExp.FindSubmatch(line); m != nil {
+					st.noteTurn(string(m[1]))
+				}
+			}
+		default:
+			t, ok := hopLine(line, request, prompt, &st)
+			if !ok {
+				return hopTrace{}, st
+			}
+			if t.Turn != "" {
+				st.Offset += n
+				return t, st
+			}
+		}
+		st.Offset += n
+	}
+}
+
+// hopLine reads a line naming the hop. ok is false when it can't be read safely.
+func hopLine(line []byte, request, prompt string, st *hopScan) (hopTrace, bool) {
+	var entry struct {
+		Type             string `json:"type"`
+		PromptID         string `json:"promptId"`
+		IsMeta           bool   `json:"isMeta"`
+		IsCompactSummary bool   `json:"isCompactSummary"`
+		Message          struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+		Attachment struct {
+			Type   string          `json:"type"`
+			Prompt json.RawMessage `json:"prompt"`
+		} `json:"attachment"`
+		Operation string          `json:"operation"`
+		Reason    string          `json:"reason"`
+		Content   json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(line, &entry) != nil {
+		return hopTrace{}, false
+	}
+	switch entry.Type {
+	case "user":
+		if entry.Message.Role != "user" || entry.IsMeta || entry.IsCompactSummary {
+			return hopTrace{}, true
+		}
+		if text := humanText(entry.Message.Content); isHopPrompt(text, request) {
+			if entry.PromptID == "" {
+				return hopTrace{}, false
+			}
+			merged := prompt != "" && strings.TrimSpace(text) != strings.TrimSpace(prompt)
+			return hopTrace{Turn: entry.PromptID, Absorbed: merged, Known: true}, true
+		}
+		st.noteTurn(entry.PromptID)
+	case "attachment":
+		if entry.Attachment.Type == "queued_command" && isHopPrompt(humanText(entry.Attachment.Prompt), request) {
+			return absorbedBy(st.Current)
+		}
+	case "queue-operation":
+		if !isHopPrompt(humanText(entry.Content), request) {
+			return hopTrace{}, true
+		}
+		switch {
+		case entry.Operation == "enqueue":
+			st.Removed = false
+		case entry.Operation == "popAll":
+			st.Removed = true // Esc or up-arrow put the queued text back into the input
+		case entry.Operation == "remove" && (entry.Reason == "absorbed_mid_turn" || entry.Reason == "delivered_to_agent"):
+			// Taken in by the running turn (logged before the attachment that carries it), or handed to an agent
+			// working inside it. Any other reason is unknown: nothing is concluded from it.
+			return absorbedBy(st.Current)
+		}
+	}
+	return hopTrace{}, true
+}
+
+func absorbedBy(turn string) (hopTrace, bool) {
+	if turn == "" {
+		return hopTrace{}, false
+	}
+	return hopTrace{Turn: turn, Absorbed: true, Known: true}, true
+}
+
+// transcriptHop reads path from the start.
+func transcriptHop(path, request, prompt string) hopTrace {
+	t, _ := scanTranscript(path, request, prompt, hopScan{})
+	return t
 }
 
 // TranscriptHopTurn is the prompt id of the turn that ran request's delivered prompt ("" if none has yet).
 func TranscriptHopTurn(path, request string) (promptID string, known bool) {
-	t := transcriptHop(path, request, "", "")
+	t := transcriptHop(path, request, "")
 	return t.Turn, t.Known
 }
 
@@ -233,19 +290,42 @@ func humanText(raw json.RawMessage) string {
 	return strings.Join(parts, "\n")
 }
 
-// hopBind is what Claude's hooks learned about the active hop. It lives in its own file, keyed by the request,
-// never in the active marker: the daemon may end the hop (or begin the next one) between a hook's read and its
-// write, and a write-back would revive the ended marker or overwrite the new one. A file left for an ended request
+// What the hooks learn about the active hop lives in files of its own, keyed by the request and never in the active
+// marker (a write-back there could revive an ended marker or overwrite the next one). Each has one kind of writer,
+// so no read-modify-write races another: the submit record only the prompt hook writes, the proof is written once
+// (any two provers read the same transcript), and the scan state is advisory. A file left for an ended request
 // names nothing anyone reads.
-type hopBind struct {
+
+// hopSubmit is written by the hop's UserPromptSubmit only.
+type hopSubmit struct {
 	Session    string `json:"session"`
 	Request    string `json:"request"`
-	Submitted  bool   `json:"submitted,omitempty"`  // its UserPromptSubmit fired: it is in a turn or Claude's queue
-	Prompt     string `json:"prompt,omitempty"`     // its exact text, as its prompt hook saw it
-	PromptID   string `json:"prompt_id,omitempty"`  // the turn the transcript proved ran it
-	Absorbed   bool   `json:"absorbed,omitempty"`   // that turn wasn't the hop's alone, so its reply isn't the hop's
-	Left       bool   `json:"left,omitempty"`       // the transcript last showed it taken out of Claude's queue unrun
+	Submitted  bool   `json:"submitted,omitempty"`  // it is in a turn or Claude's queue
+	Prompt     string `json:"prompt,omitempty"`     // its exact text
 	Transcript string `json:"transcript,omitempty"` // the window's transcript, for the daemon's own checks
+}
+
+// hopBind is the proof: the turn the transcript showed running the hop. Written once, never replaced.
+type hopBind struct {
+	Session  string `json:"session"`
+	Request  string `json:"request"`
+	PromptID string `json:"prompt_id,omitempty"`
+	Absorbed bool   `json:"absorbed,omitempty"` // that turn wasn't the hop's alone, so its reply isn't the hop's
+}
+
+func hopKind(prefix, request string) string {
+	h := sha256.Sum256([]byte(request))
+	return prefix + "-" + hex.EncodeToString(h[:8])
+}
+
+func hopBindKind(request string) string   { return hopKind("bind", request) }
+func hopCancelKind(request string) string { return hopKind("cancel", request) }
+func hopSubmitKind(request string) string { return hopKind("sub", request) }
+func hopScanKind(request string) string   { return hopKind("scan", request) }
+
+// hopFileKinds are every per-request file of a hop.
+func hopFileKinds(request string) []string {
+	return []string{hopBindKind(request), hopCancelKind(request), hopSubmitKind(request), hopScanKind(request)}
 }
 
 func readHopBind(session, request string) hopBind {
@@ -258,25 +338,30 @@ func readHopBind(session, request string) hopBind {
 
 func writeHopBind(b hopBind) error { return writeGuardJSON(b.Session, hopBindKind(b.Request), b) }
 
-// hopBindKind names the file holding a request's hook state.
-func hopBindKind(request string) string {
-	h := sha256.Sum256([]byte(request))
-	return "bind-" + hex.EncodeToString(h[:8])
+func readHopSubmit(session, request string) hopSubmit {
+	var b hopSubmit
+	if request == "" || readGuardJSON(session, hopSubmitKind(request), &b) != nil || b.Session != session || b.Request != request {
+		return hopSubmit{Session: session, Request: request}
+	}
+	return b
 }
 
-func hopCancelKind(request string) string {
-	h := sha256.Sum256([]byte(request))
-	return "cancel-" + hex.EncodeToString(h[:8])
+func readHopScan(session, request string) hopScan {
+	var b hopScan
+	if request == "" || readGuardJSON(session, hopScanKind(request), &b) != nil || b.Session != session || b.Request != request {
+		return hopScan{Session: session, Request: request}
+	}
+	return b
 }
 
-// removeHopFiles drops every hook-state and cancel file of session (a new hop begins).
+// removeHopFiles drops every per-request file of session (a new hop begins).
 func removeHopFiles(session string) {
 	path, err := terminalGuardPath(session, "x")
 	if err != nil {
 		return
 	}
 	suffix := strings.TrimPrefix(filepath.Base(path), "x")
-	for _, prefix := range []string{"bind-*", "cancel-*"} {
+	for _, prefix := range []string{"bind-*", "cancel-*", "sub-*", "scan-*"} {
 		matches, _ := filepath.Glob(filepath.Join(filepath.Dir(path), prefix+suffix))
 		for _, m := range matches {
 			_ = os.Remove(m)
@@ -294,7 +379,7 @@ func ClaudeHopSubmitted(session, prompt, transcriptPath string) bool {
 	if !ok || !isHopPrompt(prompt, record.Request) {
 		return false
 	}
-	b := readHopBind(session, record.Request)
+	b := readHopSubmit(session, record.Request)
 	if b.Submitted && b.Prompt != "" && (b.Transcript != "" || transcriptPath == "") {
 		return true
 	}
@@ -305,7 +390,7 @@ func ClaudeHopSubmitted(session, prompt, transcriptPath string) bool {
 	if b.Transcript == "" {
 		b.Transcript = transcriptPath
 	}
-	return writeHopBind(b) == nil
+	return writeGuardJSON(session, hopSubmitKind(record.Request), b) == nil
 }
 
 // StaleHopPrompt: prompt carries a Share2Us delivered-task header that is not the active hop's (one that already
@@ -321,17 +406,20 @@ func StaleHopPrompt(session, prompt string) bool {
 
 var hopHeader = regexp.MustCompile(`\[Share2Us\] from device [^\n]*, request [^\s:]+:`)
 
-// TypedGuardSubmitted: the active hop was submitted (or proven to run), so it is not text sitting unsent.
+// TypedGuardSubmitted: the active hop was submitted (and not since put back into the input), or proven to run, so
+// it is not text sitting unsent.
 func TypedGuardSubmitted(session string) bool {
 	record, ok := readTerminalGuard(session, "active")
 	if !ok {
 		return false
 	}
-	b := readHopBind(session, record.Request)
-	return b.Submitted || b.PromptID != "" || record.PromptID != ""
+	if record.PromptID != "" || readHopBind(session, record.Request).PromptID != "" {
+		return true
+	}
+	return readHopSubmit(session, record.Request).Submitted && !readHopScan(session, record.Request).Removed
 }
 
-// TypedGuardAbsorbed: the turn proven to run the active hop is the owner's, which took it in.
+// TypedGuardAbsorbed: the turn proven to run the active hop is not the hop's alone.
 func TypedGuardAbsorbed(session string) bool {
 	record, ok := readTerminalGuard(session, "active")
 	return ok && readHopBind(session, record.Request).Absorbed
@@ -343,60 +431,59 @@ func TypedGuardQueued(session string) bool {
 	return ok && record.Queued
 }
 
-// ClaudeHopProven returns the turn proven to run the active hop, trying the transcript when none is yet. A proof
-// is written once and never replaced.
-func ClaudeHopProven(session, transcriptPath string) string {
+// hopRefresh reads what was added to the window's transcript (transcriptPath, or the one a hook recorded) and
+// writes a proof once it shows the turn that ran the active hop.
+func hopRefresh(session, transcriptPath string) (request string, b hopBind, t hopTrace, st hopScan) {
 	record, ok := readTerminalGuard(session, "active")
 	if !ok || record.Request == "" {
-		return ""
+		return "", hopBind{}, hopTrace{}, hopScan{}
 	}
-	b := readHopBind(session, record.Request)
+	request = record.Request
+	b = readHopBind(session, request)
+	st = readHopScan(session, request)
 	if b.PromptID != "" {
-		return b.PromptID
+		return request, b, hopTrace{Turn: b.PromptID, Absorbed: b.Absorbed, Known: true}, st
+	}
+	sub := readHopSubmit(session, request)
+	if transcriptPath == "" {
+		transcriptPath = st.Path
 	}
 	if transcriptPath == "" {
-		transcriptPath = b.Transcript
+		transcriptPath = sub.Transcript
 	}
-	t := transcriptHop(transcriptPath, record.Request, b.Prompt, "")
-	if !t.Known {
-		return ""
+	before := st
+	t, st = scanTranscript(transcriptPath, request, sub.Prompt, st)
+	if st.Path != before.Path || st.Offset != before.Offset || st.Removed != before.Removed || st.Current != before.Current {
+		_ = writeGuardJSON(session, hopScanKind(request), st)
 	}
-	changed := false
-	if b.Transcript == "" && transcriptPath != "" {
-		b.Transcript, changed = transcriptPath, true
+	if t.Known && t.Turn != "" {
+		if proof := readHopBind(session, request); proof.PromptID != "" {
+			return request, proof, hopTrace{Turn: proof.PromptID, Absorbed: proof.Absorbed, Known: true}, st
+		}
+		b.PromptID, b.Absorbed = t.Turn, t.Absorbed
+		if writeHopBind(b) != nil {
+			return request, hopBind{Session: session, Request: request}, hopTrace{}, st
+		}
 	}
-	if t.Removed != b.Left {
-		b.Left, changed = t.Removed, true
-	}
-	if t.Removed && b.Submitted {
-		// It left Claude's queue unrun (an Esc put it back into the input, or it was cleared): it is text again,
-		// not a submitted prompt, so the window's stuck watch and the unsent-text rules apply to it once more.
-		b.Submitted, changed = false, true
-	}
-	if t.Turn != "" {
-		b.PromptID, b.Absorbed, b.Left, changed = t.Turn, t.Absorbed, false, true
-	}
-	if changed && (writeHopBind(b) != nil || t.Turn == "") {
-		return ""
-	}
+	return request, b, t, st
+}
+
+// ClaudeHopProven returns the turn proven to run the active hop, trying the transcript when none is yet.
+func ClaudeHopProven(session, transcriptPath string) string {
+	_, b, _, _ := hopRefresh(session, transcriptPath)
 	return b.PromptID
 }
 
-// HopLeftQueue: the active hop was taken out of Claude's queue without running (an Esc put it back into the
-// input, or it was cleared) and has not run since. It refreshes from the transcript a hook recorded.
+// HopLeftQueue: Claude put the active hop back into the input (popAll) and it has not been queued or run since.
+// It refreshes from the transcript a hook recorded.
 func HopLeftQueue(session string) bool {
-	ClaudeHopProven(session, "")
-	record, ok := readTerminalGuard(session, "active")
-	if !ok {
-		return false
-	}
-	b := readHopBind(session, record.Request)
-	return b.Left && b.PromptID == ""
+	request, b, t, _ := hopRefresh(session, "")
+	return request != "" && b.PromptID == "" && t.Known && t.Removed
 }
 
 // TypedGuardSubmittedNow is TypedGuardSubmitted after refreshing from the window's transcript, for the daemon.
 func TypedGuardSubmittedNow(session string) bool {
-	ClaudeHopProven(session, "")
+	hopRefresh(session, "")
 	return TypedGuardSubmitted(session)
 }
 
@@ -463,12 +550,11 @@ func CancelledHopRefuses(session, transcriptPath, promptID string) bool {
 	if _, ok := activeCancel(session); !ok {
 		return false
 	}
-	if bound := ClaudeHopProven(session, transcriptPath); bound != "" {
-		return promptID == "" || promptID == bound
+	_, b, t, st := hopRefresh(session, transcriptPath)
+	if b.PromptID != "" {
+		return promptID == "" || promptID == b.PromptID
 	}
-	record, _ := readTerminalGuard(session, "active")
-	t := transcriptHop(transcriptPath, record.Request, readHopBind(session, record.Request).Prompt, promptID)
-	return promptID == "" || !t.TurnSeen // an unreadable transcript shows no turn
+	return promptID == "" || !t.Known || !st.seen(promptID)
 }
 
 // InterruptHookMinVersion is the first Claude Code with the Interrupt hook (an Esc that ends a turn runs no Stop).

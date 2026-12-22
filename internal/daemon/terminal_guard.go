@@ -178,9 +178,15 @@ func BeginQueuedTypedGuard(session, request string, pid int) error {
 	return beginTypedGuard(session, request, pid, true)
 }
 
+// errCancelledHopPending: a cancelled hop's marker is still in the window; it is never replaced (see zellij delivery).
+var errCancelledHopPending = errors.New("a cancelled delivered task is still pending in this window")
+
 func beginTypedGuard(session, request string, pid int, queued bool) error {
 	if request == "" || pid <= 1 {
 		return os.ErrInvalid
+	}
+	if other := TypedGuardRequest(session); other != "" && other != request && TypedHopCancelled(session) {
+		return errCancelledHopPending
 	}
 	removeHopFiles(session)
 	return writeTerminalGuard(session, "active", terminalGuardRecord{Session: session, Request: request, PID: pid, Queued: queued})
@@ -244,7 +250,7 @@ func EndTypedGuard(session, request string) error {
 	if !ok || record.Request != request || request == "" {
 		return nil
 	}
-	for _, kind := range []string{hopBindKind(request), hopCancelKind(request)} {
+	for _, kind := range hopFileKinds(request) {
 		if p, err := terminalGuardPath(session, kind); err == nil {
 			_ = os.Remove(p)
 		}
