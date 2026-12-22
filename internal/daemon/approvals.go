@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	clicore "github.com/share2us/cli-core"
 	"github.com/share2us/cli-core/daemonctl"
@@ -40,18 +42,81 @@ var (
 	parkedLifetime = 24 * time.Hour
 )
 
-// ActionText is what an approval and a grant are about: a Bash command, or a tool on a path.
+// ActionText is what an approval and a grant are about: a Bash command, a tool on a path, a URL or
+// search, or else the tool with its whole input. A tool's name alone made an approval for one
+// WebFetch (or one message to one recipient) cover every later call of that tool.
 func ActionText(tool string, input map[string]any) string {
 	if cmd, ok := input["command"].(string); ok && tool == "Bash" {
+		// Leaving the sandbox changes what the same command can do, so it is a different action.
+		if off, _ := input["dangerouslyDisableSandbox"].(bool); off {
+			return strings.TrimSpace(cmd) + outsideSandboxTag
+		}
 		return strings.TrimSpace(cmd)
 	}
-	for _, k := range []string{"file_path", "notebook_path", "path"} {
-		if p, ok := input[k].(string); ok && p != "" {
-			return tool + " " + p
+	switch tool {
+	case "WebFetch":
+		// The prompt only says what to take from the page; the URL is what is fetched.
+		if u, ok := input["url"].(string); ok && u != "" {
+			return tool + " " + u
+		}
+	case "WebSearch":
+		if q, ok := input["query"].(string); ok && q != "" && len(input) == 1 {
+			return tool + " " + q
 		}
 	}
-	return tool
+	// Claude's own file tools are about a path. An MCP tool's other arguments (a message, a
+	// recipient) matter as much as a path, so it gets its whole input below.
+	// Glob's and Grep's patterns (and LS's ignore list) decide what they list or return (`/etc/**`, a search for
+	// private keys), so they are about their whole input too.
+	if !strings.HasPrefix(tool, "mcp__") && !wholeInputTools[tool] {
+		for _, k := range []string{"file_path", "notebook_path", "path"} {
+			if p, ok := input[k].(string); ok && p != "" {
+				return tool + " " + p + contentTag(tool, input, k)
+			}
+		}
+	}
+	if len(input) == 0 {
+		return tool
+	}
+	// json.Marshal sorts map keys, so the same input always gives the same text and hash.
+	b, err := json.Marshal(input)
+	if err != nil {
+		return tool + " (input not readable)"
+	}
+	return tool + " " + string(b)
 }
+
+// contentTag binds a file edit's approval to what it writes: `Write /p/run.sh` alone let one approved write cover any
+// later content in that file. The owner can't read the content in an approval, but the approval no longer covers
+// different content. A path-prefix grant (a pattern the owner chose) still covers any content under it.
+func contentTag(tool string, input map[string]any, pathKey string) string {
+	if !fileEditTools[tool] {
+		return ""
+	}
+	rest := make(map[string]any, len(input))
+	for k, v := range input {
+		if k != pathKey {
+			rest[k] = v
+		}
+	}
+	if len(rest) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(rest)
+	if err != nil {
+		return " (content not readable)"
+	}
+	// The full digest: a short one could be matched by a second, harmful content made to share it.
+	sum := sha256.Sum256(b)
+	return " (content " + hex.EncodeToString(sum[:]) + ")"
+}
+
+const outsideSandboxTag = " (outside the sandbox)"
+
+var wholeInputTools = map[string]bool{"Glob": true, "Grep": true, "LS": true}
+
+// contentSuffix is the exact tag contentTag adds, at the very end of a file edit's action.
+var contentSuffix = regexp.MustCompile(` \(content [0-9a-f]{64}\)$`)
 
 // ActionHash identifies an action exactly without sending it anywhere.
 func ActionHash(tool, text string) string {
@@ -59,21 +124,157 @@ func ActionHash(tool, text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// actionDisplay is what the owner is shown: the action, or its program name only when it
-// looks like it carries a secret (the scanner gives no positions, so it isn't partly shown).
-func actionDisplay(text string) string {
-	if res, err := clicore.ScanBytesForSecrets([]byte(text), clicore.SecretScanOptions{}); err == nil && len(res.Findings) > 0 {
-		first := strings.Fields(text)
-		name := "command"
-		if len(first) > 0 {
-			name = first[0]
+// maxActionDisplay is the longest action the owner is asked about (the API cuts what it stores at
+// 2000 characters, and a cut text would be approved by the hash of what the owner never saw).
+const maxActionDisplay = 2000
+
+// actionDisplay is what the owner is shown. It must show the whole action, since the approval and
+// any grant cover exactly that: a word that looks like a secret is replaced by [secret], characters
+// that render invisibly or reorder text are shown as <U+XXXX>, and an action that can't be shown
+// that way (too long, or a secret spread over several words) is not sent for approval at all.
+func actionDisplay(text string) (string, string) {
+	if utf8.RuneCountInString(text) > 2*maxActionDisplay {
+		return "", fmt.Sprintf("it is longer than the %d characters the owner can be shown", maxActionDisplay)
+	}
+	// Text that looks like one of the display's own markers is escaped first, so a literal `<200 spaces>` (a shell
+	// redirect) or `[secret]` can't pass for one.
+	shown := lookalikeMarker.ReplaceAllStringFunc(text, func(m string) string {
+		if m[0] == '<' {
+			return "<U+003C>" + m[1:]
 		}
-		return name + " … (hidden: it looks like it contains a secret)"
+		return "<U+005B>" + m[1:]
+	})
+	if hasSecret(text) {
+		text = shown
+		// The scanner gives no positions, and each scan costs tens of milliseconds, so only the
+		// words long enough to be a credential are checked one by one; a final scan of the whole
+		// text catches whatever that misses, and then nothing is sent.
+		var words []string
+		checked := 0
+		for _, w := range splitWords(text) {
+			if len(w) >= minSecretWord && checked < maxSecretWords && !isSpace(w) {
+				checked++
+				if hasSecret(w) {
+					m, ok := maskWord(w)
+					if !ok {
+						return "", "it contains what looks like a secret next to other text, which the owner could not be shown"
+					}
+					w = m
+				}
+			}
+			words = append(words, w)
+		}
+		shown = strings.Join(words, "")
+		if hasSecret(shown) {
+			return "", "it contains what looks like a secret, and the owner could not be shown the rest of it"
+		}
 	}
-	if r := []rune(text); len(r) > 2000 {
-		return string(r[:2000]) + "…"
+	// Long blank runs can push the rest of a command out of a notification or an email preview: say how long they are.
+	shown = blankLines.ReplaceAllStringFunc(shown, func(m string) string {
+		return fmt.Sprintf("\n<%d blank lines>\n", strings.Count(m, "\n")-1)
+	})
+	shown = blankRun.ReplaceAllStringFunc(shown, func(m string) string {
+		return fmt.Sprintf("<%d spaces>", len(m))
+	})
+	var b strings.Builder
+	for _, r := range shown {
+		switch {
+		case r == '\n' || r == '\t':
+			b.WriteRune(r)
+		case hiddenRune(r):
+			fmt.Fprintf(&b, "<U+%04X>", r)
+		default:
+			b.WriteRune(r)
+		}
 	}
-	return text
+	shown = b.String()
+	if utf8.RuneCountInString(shown) > maxActionDisplay {
+		return "", fmt.Sprintf("it is longer than the %d characters the owner can be shown", maxActionDisplay)
+	}
+	return shown, ""
+}
+
+// hiddenRune: a character that may render as nothing, as blank, as part of its neighbour, or reorder the text around
+// it. Anything not plainly printable is shown by its code.
+func hiddenRune(r rune) bool {
+	if r == ' ' {
+		return false
+	}
+	if r == utf8.RuneError || !unicode.IsPrint(r) || unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf, unicode.Zs, unicode.Zl, unicode.Zp,
+		unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point) {
+		return true
+	}
+	switch r {
+	case 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800, 0x034F, 0x180E:
+		return true
+	}
+	return false
+}
+
+// splitWords splits text into words and the whitespace between them, keeping both, so joining them gives text back.
+func splitWords(text string) []string {
+	var out []string
+	start := 0
+	for i, r := range text {
+		if i == 0 {
+			continue
+		}
+		prev, _ := utf8.DecodeLastRuneInString(text[:i])
+		if unicode.IsSpace(prev) != unicode.IsSpace(r) {
+			out = append(out, text[start:i])
+			start = i
+		}
+	}
+	if start < len(text) {
+		out = append(out, text[start:])
+	}
+	return out
+}
+
+func isSpace(w string) bool {
+	return strings.TrimSpace(w) == ""
+}
+
+var (
+	lookalikeMarker = regexp.MustCompile(`<(?:U\+[0-9A-Fa-f]+|\d+ (?:spaces|blank lines))>|\[secret\]`)
+	blankLines      = regexp.MustCompile(`\n[ \t\r]*(?:\n[ \t\r]*){2,}\n`)
+	blankRun        = regexp.MustCompile(`[ \t]{20,}`)
+)
+
+const (
+	minSecretWord  = 12
+	maxSecretWords = 20
+)
+
+// maskableSecretWord is a word that is a credential and nothing else: an optional `NAME=` / `--name=` / `name:` before a
+// token (quoted or not) of characters a credential uses. A word holding anything else (`;`, `|`, `$`, a second
+// command, a JSON field after the secret) can't be masked without hiding that from the owner.
+// The token may not hold `/` or `.`: a host or a path written next to a key (`evil.example/AKIA...`) would vanish into
+// [secret]. A credential that uses them (base64 with `/`, a JWT) is refused instead.
+// It may not start with `-` or `+` either: `-i-<key>` or `+<key>` would hide a flag or a forced push.
+// Nor `=` or `+`: `--opt=exec=<key>` would hide the `exec=` inside [secret].
+var maskableSecretWord = regexp.MustCompile(`^((?:--?)?[A-Za-z_][A-Za-z0-9_.-]*[=:])?(['"]?)([A-Za-z0-9_][A-Za-z0-9_-]*)(['"]?)$`)
+
+// maskWord replaces the credential in a word by [secret], keeping a `KEY=` or `--token=` name so the owner sees what
+// is being set. It refuses (false) a word that holds anything besides the credential.
+func maskWord(w string) (string, bool) {
+	m := maskableSecretWord.FindStringSubmatch(w)
+	if m == nil || m[2] != m[4] || strings.Contains(m[3], "..") || strings.Contains(m[3], "//") {
+		return "", false
+	}
+	if m[1] != "" && hasSecret(m[1]) {
+		return "", false
+	}
+	return m[1] + m[2] + "[secret]" + m[4], true
+}
+
+// hasSecret fails closed: text the scanner can't read (a NUL byte, invalid UTF-8, an error) counts as a secret.
+func hasSecret(s string) bool {
+	if s == "" {
+		return false
+	}
+	res, err := clicore.ScanBytesForSecrets([]byte(s), clicore.SecretScanOptions{})
+	return err != nil || res.Skipped || res.Truncated || len(res.Findings) > 0
 }
 
 // SelfProtected: refusals no approval can lift (the guard protecting itself and Git).
@@ -278,7 +479,10 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 	}
 	sender := s.senders[requestID]
 	s.mu.Unlock()
-	display := actionDisplay(text)
+	display, why := actionDisplay(text)
+	if why != "" {
+		return jsonResp(map[string]string{"decision": "deny", "error": "not sent to the owner for approval: " + why})
+	}
 	id, url, created, err := ac.CreateApproval(ctx, clicore.ApprovalRequest{
 		AgentID: b.AgentID, SessionID: session, RequestID: requestID, SenderLabel: sender,
 		Tool: tool, DisplayText: display, CommandHash: ActionHash(tool, text), Reason: reason,
@@ -461,7 +665,26 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 	if tool != "Bash" {
 		pp, ok1 := strings.CutPrefix(pattern, tool+" ")
 		tp, ok2 := strings.CutPrefix(text, tool+" ")
-		if ok1 && ok2 {
+		// A whole-input action (a tool with neither a path nor a URL) is granted exactly, never by prefix.
+		// A path-prefix grant covers any content under it: drop the edit's own content tag (only that exact
+		// suffix, only on a file edit) before comparing paths.
+		// A pattern that is itself a content-bound edit covers only that exact edit.
+		if contentSuffix.MatchString(pp) {
+			return text == pattern
+		}
+		if fileEditTools[tool] && ok1 && ok2 {
+			tp = contentSuffix.ReplaceAllString(tp, "")
+		}
+		// A search query is free text, not a path: covered only exactly.
+		if tool == "WebSearch" {
+			return text == pattern
+		}
+		// A URL is compared as a path below; percent-encoding or backslashes could spell a `..` that only the fetcher
+		// decodes (`/docs/%2e%2e/admin`), so a URL holding them is covered only exactly.
+		if tool == "WebFetch" && strings.ContainsAny(tp, "%\\") {
+			return text == pattern
+		}
+		if ok1 && ok2 && !strings.HasPrefix(tp, "{") && !strings.HasPrefix(pp, "{") {
 			pp = path.Clean(strings.ReplaceAll(strings.TrimSpace(pp), `\`, "/"))
 			tp = path.Clean(strings.ReplaceAll(strings.TrimSpace(tp), `\`, "/"))
 			return tp == pp || strings.HasPrefix(tp, strings.TrimRight(pp, "/")+"/")

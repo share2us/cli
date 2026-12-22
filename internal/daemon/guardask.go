@@ -29,6 +29,8 @@ const (
 	guardAskRetry = 5 * time.Minute
 	// guardAskMaxErrors: consecutive failures to read an ask's answer (about 30 minutes of sweeps) before it is dropped.
 	guardAskMaxErrors = 60
+	// guardAskCallTimeout bounds each API call of the sweep.
+	guardAskCallTimeout = 15 * time.Second
 )
 
 // addReleaseAsk records that the owner was asked to release requestID through consent request consentID.
@@ -136,12 +138,14 @@ func guardReleaseText(g GuardInfo, project, sender string, now time.Time) (summa
 	} else {
 		b.WriteString("An agent")
 	}
-	b.WriteString(" has been read-only for " + plainDuration(now.Sub(g.Since)) + " because a request sent to it is not finished. That includes your own prompts there. A request is finished when the agent reports it.")
+	// The text must not change between sweeps: the API answers a repeated ask with the same text with the open
+	// request, so an ask whose answer was lost (a timeout after the server filed it) is found again, not filed twice.
+	b.WriteString(" has been read-only since " + g.Since.UTC().Format("2006-01-02 15:04 UTC") + " because a request sent to it is not finished. That includes your own prompts there. A request is finished when the agent reports it. The agent may still be working on it.")
 	if sender != "" {
 		b.WriteString("\nSent by: " + sender)
 	}
 	b.WriteString("\nRequest: " + g.Request)
-	b.WriteString("\n\nApproving ends this request on the device (its sender is told you released it) and lifts the read-only guard. It does not allow any command.")
+	b.WriteString("\n\nApproving ends this request on the device (its sender is told you released it) and lifts the read-only guard, even if the agent is still working on it. It does not allow any command.")
 	return summary, b.String()
 }
 
@@ -167,6 +171,9 @@ func (rt *Runtime) askGuardRelease(ctx context.Context, g GuardInfo, now time.Ti
 		project = filepath.Base(b.Project)
 	}
 	summary, details := guardReleaseText(g, project, sender, now)
+	// Each call has its own bound: the sweep's whole budget must not go to one slow answer.
+	ctx, cancel := context.WithTimeout(ctx, guardAskCallTimeout)
+	defer cancel()
 	id, _, _, err := cc.RequestConsent(ctx, clicore.ConsentRequest{
 		AgentID: b.AgentID, SessionID: g.Session, SenderLabel: sender,
 		Summary: summary, Details: details, ExpiresMinutes: guardReleaseExpiresMinutes,
@@ -198,7 +205,9 @@ func (rt *Runtime) settleGuardAsks(ctx context.Context, logf func(string, ...any
 			rt.hub().dropReleaseAsk(id)
 			continue
 		}
-		st, err := cc.GetConsent(ctx, id)
+		cctx, cancel := context.WithTimeout(ctx, guardAskCallTimeout)
+		st, err := cc.GetConsent(cctx, id)
+		cancel()
 		if err != nil {
 			if rt.hub().noteAskError(id) >= guardAskMaxErrors {
 				logf("agent-bridge: giving up on the answer to releasing request %s: %v", requestID, err)

@@ -54,7 +54,8 @@ func CodexToolCalls(project, tool string, input map[string]any) ([]CodexToolCall
 			if !filepath.IsAbs(p) {
 				p = filepath.Join(project, p)
 			}
-			calls = append(calls, CodexToolCall{Tool: "Edit", Input: map[string]any{"file_path": filepath.Clean(p)}})
+			// The whole patch goes with each file, so an approval covers this patch, not any later one to the file.
+			calls = append(calls, CodexToolCall{Tool: "Edit", Input: map[string]any{"file_path": filepath.Clean(p), "patch": patch}})
 		}
 		return calls, nil
 	case "spawn_agent":

@@ -122,12 +122,28 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || !insideDir(cwd, path) {
 			return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ")."
 		}
+		// Glob's pattern is matched from its path, but an absolute, home or `..` pattern reaches past it
+		// (`/etc/**`, `../../**`) and lists names outside the project.
+		if tool == "Glob" {
+			pat, _ := input["pattern"].(string)
+			// Braces, extglobs and escapes can spell `..` or `/etc` in ways a plain check misses (`.{.,x}/*`,
+			// `@(..|x)/*`, `\.\./*`), so a pattern using them is refused outright.
+			if strings.ContainsAny(pat, "{}()\\") {
+				return true, "Share2Us: delivered prompts may use only simple Glob patterns (no braces, groups or escapes) inside this project (" + cwd + ")."
+			}
+			if globEscapes.MatchString(pat) || dotDotSegment.MatchString(pat) {
+				return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ")."
+			}
+		}
 		return false, ""
 	case hookFreeTools[tool]:
 		return false, ""
 	}
 	return true, "Share2Us: a delivered prompt may not use " + tool + " without your approval. Use it yourself if you want it."
 }
+
+// globEscapes: a Glob pattern that is absolute, home-relative or on a drive.
+var globEscapes = regexp.MustCompile(`^\s*([/~]|[A-Za-z]:)`)
 
 // HeadlessGitDecision is the non-removable Git boundary for unattended Claude
 // runs. Literal --disallowedTools paths cannot describe symlink aliases or a

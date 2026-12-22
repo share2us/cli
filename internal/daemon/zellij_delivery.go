@@ -468,9 +468,16 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		for {
 			select {
 			case <-aborted:
+				// As on the verified path: the daemon may have ended it (a release, a dead session) with its own
+				// reason, and the typed-guard marker must go with it, or every later tool call stays blocked.
+				msg := rt.hub().takeEndReason(req.ID)
+				if msg == "" {
+					msg = "The typed turn was interrupted by a later owner turn."
+				}
+				_ = EndTypedGuard(req.TargetSessionID, req.ID)
 				_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 					Target: req.TargetSessionID, Mode: "typed", Status: "failed", Prompt: shown})
-				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed turn was interrupted by a later owner turn.")
+				_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
 				return
 			case out := <-result:
 				// The turn ended (submitted by Share2Us below, or by the owner).

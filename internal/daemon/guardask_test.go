@@ -55,8 +55,14 @@ func TestStaleGuardIsFiledAsAConsentThatGrantsNothing(t *testing.T) {
 	if got.RequestID != "" {
 		t.Fatalf("the ask is linked to the held request, so an approval could resume it: %+v", got)
 	}
-	if !strings.Contains(got.Details, "Request: c1") || !strings.Contains(got.Details, "15 minutes") || !strings.Contains(got.Details, "does not allow any command") {
+	if !strings.Contains(got.Details, "Request: c1") || !strings.Contains(got.Details, g.Since.UTC().Format("2006-01-02 15:04 UTC")) || !strings.Contains(got.Details, "does not allow any command") {
 		t.Fatalf("details %q", got.Details)
+	}
+	// A later sweep asks with the same text, so the API finds the open request instead of filing a second one.
+	_, d1 := guardReleaseText(g, "proj", "bob", now)
+	_, d2 := guardReleaseText(g, "proj", "bob", now.Add(20*time.Minute))
+	if d1 != d2 {
+		t.Fatalf("release text changes between sweeps:\n%q\n%q", d1, d2)
 	}
 	if strings.Contains(got.Summary+got.Details, "—") {
 		t.Fatalf("an em dash in UI text: %q", got.Summary)

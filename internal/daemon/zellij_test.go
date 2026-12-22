@@ -68,6 +68,8 @@ func (f *fakeZellij) Dump(context.Context, string, string) (string, error) {
 		defer f.mu.Unlock()
 		return f.live.screen(), nil
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if len(f.screens) == 0 {
 		return "", errors.New("no screen")
 	}

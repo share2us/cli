@@ -222,7 +222,17 @@ func (h *channelHub) abandonTypedFromCaller(session, requestID string, claudePID
 
 // occupied is called with h.mu held.
 func (h *channelHub) occupied(session string) bool {
-	return len(h.queue[session]) != 0 || len(h.active[session]) != 0
+	if len(h.active[session]) != 0 {
+		return true
+	}
+	// A result notice is not a task: one the window never collected (it closed, or its channel
+	// stopped polling) used to keep the session busy for good, so no task could be typed into it.
+	for _, d := range h.queue[session] {
+		if d.Kind != ChannelKindResult {
+			return true
+		}
+	}
+	return false
 }
 
 // abandonAllTyped ends every typed request still open in session and returns their ids
@@ -361,9 +371,28 @@ func (h *channelHub) notice(session string, d ChannelDelivery) bool {
 		return false
 	}
 	d.Kind = ChannelKindResult
-	h.queue[session] = append(h.queue[session], d)
+	// Keep at most maxQueuedNotices uncollected notices per session (the oldest go first; the
+	// results log and the desktop notification still have them).
+	q := h.queue[session]
+	notices := 0
+	for _, x := range q {
+		if x.Kind == ChannelKindResult {
+			notices++
+		}
+	}
+	if notices >= maxQueuedNotices {
+		for i, x := range q {
+			if x.Kind == ChannelKindResult {
+				q = append(q[:i:i], q[i+1:]...)
+				break
+			}
+		}
+	}
+	h.queue[session] = append(q, d)
 	return true
 }
+
+const maxQueuedNotices = 20
 
 // report records the agent's result for a request (the channel's report tool).
 func (h *channelHub) report(requestID, text string) bool {

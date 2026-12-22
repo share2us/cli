@@ -100,7 +100,11 @@ func (a app) agentHook(args []string) int {
 		return 2
 	}
 	var in hookInput
-	if err := json.NewDecoder(io.LimitReader(os.Stdin, 8<<20)).Decode(&in); err != nil || in.SessionID == "" {
+	// UseNumber: a tool's input is re-encoded into the text an approval covers, and a float64 would round a large
+	// integer argument, so two different calls could share one approval.
+	dec := json.NewDecoder(io.LimitReader(os.Stdin, 8<<20))
+	dec.UseNumber()
+	if err := dec.Decode(&in); err != nil || in.SessionID == "" {
 		switch args[0] {
 		case "headless-pre-tool-use", daemon.CodexPreToolUseHook:
 			fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guard could not identify this tool call."))
@@ -326,7 +330,7 @@ func askOwner(in hookInput, reason string, hold time.Duration, call func(daemonc
 	resp, ok := call(daemonctl.Request{Op: "approval-check", Args: map[string]string{
 		"session": in.SessionID, "tool": in.ToolName, "text": text, "reason": ownerReason}})
 	var check struct {
-		Decision, ID, URL, Display string
+		Decision, ID, URL, Display, Error string
 	}
 	if !ok || !resp.OK || json.Unmarshal(resp.Data, &check) != nil {
 		return false, reason, ""
@@ -336,6 +340,9 @@ func askOwner(in hookInput, reason string, hold time.Duration, call func(daemonc
 		return true, "", ""
 	case "pending":
 	default:
+		if strings.HasPrefix(check.Error, "not sent to the owner") {
+			return false, reason + " (" + check.Error + ".)", ""
+		}
 		return false, reason, ""
 	}
 	deadline := time.Now().Add(hold)
