@@ -304,13 +304,6 @@ func safeClaudeInput(screen string) bool {
 	return claudeUIReady(screen) && !s.Busy && !s.Dialog && s.InputEmpty
 }
 
-// queueableClaudeInput: Claude is working but its input is empty and no dialog is open, so
-// a typed prompt is queued for after the current turn (owner, 2026-11-26).
-func queueableClaudeInput(screen string) bool {
-	s := parseClaudeScreen(screen)
-	return claudeUIReady(screen) && s.Busy && !s.Dialog && s.InputEmpty
-}
-
 // typedBlockReason says why the window can't take a typed prompt right now, for the
 // sender's status. The input text is quoted (briefly) so a misread screen is visible.
 func typedBlockReason(screen string) string {
