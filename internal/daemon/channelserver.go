@@ -314,7 +314,10 @@ func (s *ChannelServer) pump(ctx context.Context) {
 // an MCP config that starts this binary as the share2us channel, and settings
 // that add the guardrail hooks. They live beside the bindings and are rewritten
 // on every launch, so a moved or updated binary is picked up.
-func WriteChannelLaunchConfig(exe string) (mcpPath, settingsPath string, err error) {
+//
+// interrupt adds the Interrupt hook (Claude Code 2.1.335 and later): an Esc that ends a turn runs no Stop hook,
+// so without it an interrupted typed turn kept its guard until a later turn.
+func WriteChannelLaunchConfig(exe string, interrupt bool) (mcpPath, settingsPath string, err error) {
 	base, err := userConfigDir()
 	if err != nil {
 		return "", "", err
@@ -343,6 +346,10 @@ func WriteChannelLaunchConfig(exe string) (mcpPath, settingsPath string, err err
 		"SessionEnd": []any{map[string]any{"hooks": []any{
 			map[string]any{"type": "command", "command": claudeHookCommand(exe, "session-end")}}}},
 	}}
+	if interrupt {
+		settings["hooks"].(map[string]any)["Interrupt"] = []any{map[string]any{"hooks": []any{
+			map[string]any{"type": "command", "command": claudeHookCommand(exe, "interrupt")}}}}
+	}
 	mcpPath, settingsPath = filepath.Join(dir, "mcp.json"), filepath.Join(dir, "settings.json")
 	for path, v := range map[string]any{mcpPath: mcp, settingsPath: settings} {
 		b, _ := json.MarshalIndent(v, "", "  ")

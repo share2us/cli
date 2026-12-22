@@ -240,3 +240,124 @@ func TestOwnerPromptRegistersGuardOnlyWhenMissing(t *testing.T) {
 		t.Fatal("owner prompt did not recover missing daemon registration")
 	}
 }
+
+// Claude Code 2.1.354 (checked live 2026-12-22): a prompt typed while a turn runs fires UserPromptSubmit at once
+// with the RUNNING turn's prompt_id. A queued hop bound to it was ended by the owner turn's Stop, and then ran
+// as its own turn with no guard.
+func TestQueuedHopIsNotEndedByTheOwnersTurn(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := daemon.BeginQueuedTypedGuard("session-1", "request-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	hop := `[Share2Us] from device test, request request-1:\n\nwork`
+	dir := t.TempDir()
+	transcript := filepath.Join(dir, "transcript.jsonl")
+	write := func(lines ...string) {
+		t.Helper()
+		if err := os.WriteFile(transcript, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner := `{"type":"user","promptId":"prompt-owner","message":{"role":"user","content":"owner work"}}`
+	enqueue := `{"type":"queue-operation","operation":"enqueue","content":"` + hop + `"}`
+	write(owner, enqueue)
+	previous := os.Stdin
+	defer func() { os.Stdin = previous }()
+	runHook := func(event string, in hookInput) string {
+		t.Helper()
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.NewEncoder(writer).Encode(in); err != nil {
+			t.Fatal(err)
+		}
+		writer.Close()
+		os.Stdin = reader
+		var out bytes.Buffer
+		if code := (app{stdout: &out}).agentHook([]string{event}); code != 0 {
+			t.Fatalf("%s exit = %d", event, code)
+		}
+		reader.Close()
+		return out.String()
+	}
+	runHook("user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner",
+		Prompt: "[Share2Us] from device test, request request-1:\n\nwork", TranscriptPath: transcript})
+	if got := daemon.TypedGuardPromptID("session-1"); got != "" {
+		t.Fatalf("queued hop bound to the owner's turn %q", got)
+	}
+	ownerTool := hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript, CWD: dir,
+		ToolName: "Bash", ToolInput: map[string]any{"command": "echo unsafe"}}
+	if out := runHook("pre-tool-use", ownerTool); strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Fatalf("the owner's own turn was guarded before the hop ran: %q", out)
+	}
+	if req, abandoned := typedStopRequest(hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript}); req != "" || abandoned != "" {
+		t.Fatalf("the owner turn's Stop ended the queued hop: (%q, %q)", req, abandoned)
+	}
+	if typedTurnInterrupted(hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript},
+		func(daemonctl.Request) (daemonctl.Response, bool) { return daemonctl.Response{OK: true}, true }) != "" ||
+		daemon.TypedGuardRequest("session-1") != "request-1" {
+		t.Fatal("stopping the owner's turn ended the queued hop")
+	}
+	// The owner's turn ends; Claude runs the hop as its own turn, with a new prompt id.
+	write(owner, enqueue, `{"type":"queue-operation","operation":"dequeue"}`,
+		`{"type":"user","promptId":"prompt-hop","message":{"role":"user","content":"`+hop+`"}}`)
+	hopTool := ownerTool
+	hopTool.PromptID = "prompt-hop"
+	if out := runHook("pre-tool-use", hopTool); !strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Fatalf("the hop's own turn ran unguarded: %q", out)
+	}
+	if got := daemon.TypedGuardPromptID("session-1"); got != "prompt-hop" {
+		t.Fatalf("hop bound %q", got)
+	}
+	if req, _ := typedStopRequest(hookInput{SessionID: "session-1", PromptID: "prompt-hop", TranscriptPath: transcript}); req != "request-1" {
+		t.Fatalf("the hop's Stop ended %q", req)
+	}
+}
+
+// A hop absorbed into the running turn (Claude hands it over after a tool call) makes the rest of that turn the hop's.
+func TestHopAbsorbedMidTurnGuardsThatTurn(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := daemon.BeginQueuedTypedGuard("session-1", "request-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	hop := `[Share2Us] from device test, request request-1:\n\nwork`
+	dir := t.TempDir()
+	transcript := filepath.Join(dir, "transcript.jsonl")
+	if err := os.WriteFile(transcript, []byte(strings.Join([]string{
+		`{"type":"user","promptId":"prompt-owner","message":{"role":"user","content":"owner work"}}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"` + hop + `"}`,
+		`{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn"}`,
+		`{"type":"user","promptId":"prompt-owner","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]}}`,
+		`{"type":"attachment","attachment":{"type":"queued_command","prompt":"` + hop + `"}}`,
+	}, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if req, _ := typedStopRequest(hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript}); req != "request-1" {
+		t.Fatalf("the turn that ran the hop ended %q", req)
+	}
+	var asked daemonctl.Request
+	if got := typedTurnInterrupted(hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript},
+		func(r daemonctl.Request) (daemonctl.Response, bool) {
+			asked = r
+			return daemonctl.Response{OK: true}, true
+		}); got != "request-1" ||
+		asked.Op != "channel-turn-interrupted" || daemon.TypedGuardRequest("session-1") != "" {
+		t.Fatalf("interrupting the hop's turn: ended %q, asked %+v, marker %q", got, asked, daemon.TypedGuardRequest("session-1"))
+	}
+}
+
+func TestInterruptKeepsTheGuardWithoutTheDaemon(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	if !daemon.BindClaudeTypedPromptID("session-1", "[Share2Us] from device test, request request-1:\n\nwork", "prompt-hop") {
+		t.Fatal("not bound")
+	}
+	typedTurnInterrupted(hookInput{SessionID: "session-1", PromptID: "prompt-hop"},
+		func(daemonctl.Request) (daemonctl.Response, bool) { return daemonctl.Response{}, false })
+	if daemon.TypedGuardRequest("session-1") != "request-1" {
+		t.Fatal("the marker went without the daemon's acknowledgement")
+	}
+}

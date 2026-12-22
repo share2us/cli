@@ -155,6 +155,11 @@ func BeginTypedGuard(session, request string, pid int) error {
 	return beginTypedGuard(session, request, pid, false)
 }
 
+// BeginQueuedTypedGuard is BeginTypedGuard for a hop typed while the window was busy.
+func BeginQueuedTypedGuard(session, request string, pid int) error {
+	return beginTypedGuard(session, request, pid, true)
+}
+
 func beginTypedGuard(session, request string, pid int, queued bool) error {
 	if request == "" || pid <= 1 {
 		return os.ErrInvalid

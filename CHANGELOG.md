@@ -12,6 +12,14 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Security
+
+- Agents: a prompt typed into a Claude window while its owner's turn was still running could run with no guard. Claude Code gives a prompt queued behind a running turn that turn's id, so the owner's turn ending was taken as the delivered task ending, and the task then ran as its own turn with its read-only guard already lifted. A queued task now counts as started only when Claude actually runs it, as its own turn or folded into the running one, and it is guarded from then until that turn ends. Until then the owner's own turn is no longer restricted by it, and cancelling it no longer stops the owner's turn.
+
+### Fixed
+
+- Agents: a delivered task whose turn you stop with Esc in its Claude window now ends at once and its sender is told it was stopped, instead of the window staying read-only until your next turn. This uses Claude Code's Interrupt hook (Claude Code 2.1.335 or later; `s2u claude` adds it only when your version has it).
+
 ## [20261222081234] - 2026-12-22
 
 ### Security

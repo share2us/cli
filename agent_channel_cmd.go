@@ -144,14 +144,14 @@ func (a app) agentHook(args []string) int {
 		if in.PromptID != "" {
 			a.proveTerminalPromptHook(in.SessionID)
 		}
-		_ = daemon.BindTypedPromptID(in.SessionID, in.Prompt, in.PromptID)
+		_ = daemon.BindClaudeTypedPromptID(in.SessionID, in.Prompt, in.PromptID)
 	case "pre-tool-use", daemon.PreToolUseHookV2:
-		if daemon.TypedHopNotStarted(in.SessionID, in.TranscriptPath) {
+		bound := daemon.SyncTypedPromptID(in.SessionID, in.TranscriptPath)
+		if daemon.ClaudeTypedHopNotStarted(in.SessionID, in.TranscriptPath) {
 			return 0 // the owner's own turn; the queued hop hasn't been submitted yet
 		}
 		activeRequest := daemon.TypedGuardRequest(in.SessionID)
 		if activeRequest != "" {
-			bound := daemon.TypedGuardPromptID(in.SessionID)
 			if bound != "" && in.PromptID == "" {
 				fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guarded turn has no prompt identity; tool use is blocked."))
 				return 0
@@ -212,32 +212,63 @@ func (a app) agentHook(args []string) int {
 		}
 	case "stop":
 		a.proveTerminalHook(in.SessionID)
-		request := daemon.TypedGuardRequest(in.SessionID)
-		if request != "" {
-			if bound := daemon.TypedGuardPromptID(in.SessionID); bound != "" {
-				if in.PromptID != bound {
-					if in.PromptID != "" {
-						a.abandonTypedTurn(in.SessionID, request)
-					}
-					request = ""
-				}
-			} else if daemon.TypedHopNotStarted(in.SessionID, in.TranscriptPath) {
-				request = "" // the owner's turn ended; the queued hop runs next
-			} else {
-				matches, known := daemon.TranscriptRequestState(in.TranscriptPath, request)
-				if known && !matches {
-					a.abandonTypedTurn(in.SessionID, request)
-				}
-				if !matches {
-					request = ""
-				}
-			}
+		request, abandoned := typedStopRequest(in)
+		if abandoned != "" {
+			a.abandonTypedTurn(in.SessionID, abandoned)
 		}
 		completeHookTurn(in.SessionID, request, stopHookReply(in, request), daemonctl.Call)
+	case "interrupt":
+		// An Esc (or a denied permission that stops Claude) ended a turn: Claude runs no Stop for it. When that
+		// turn ran the typed hop, the hop is over: its sender is told, and the guard goes with it.
+		typedTurnInterrupted(in, daemonctl.Call)
 	case "session-end":
 		a.endTerminalSession(in.SessionID)
 	}
 	return 0
+}
+
+// typedTurnInterrupted ends the typed hop whose turn the Interrupt hook reports stopped. It returns the request it
+// asked the daemon to end. The marker goes only once the daemon agrees, as for Stop.
+func typedTurnInterrupted(in hookInput, call daemon.ChannelCaller) string {
+	request := daemon.TypedGuardRequest(in.SessionID)
+	if request == "" || in.PromptID == "" || daemon.SyncTypedPromptID(in.SessionID, in.TranscriptPath) != in.PromptID {
+		return "" // the owner's turn (a queued hop runs next), or nothing guarded
+	}
+	resp, ok := call(daemonctl.Request{Op: "channel-turn-interrupted", Args: map[string]string{
+		"session": in.SessionID, "request_id": request}})
+	if ok && resp.OK {
+		_ = daemon.EndTypedGuard(in.SessionID, request)
+	}
+	return request
+}
+
+// typedStopRequest decides what a Stop hook ends: the typed hop whose turn this was (request), or a hop this Stop
+// proves abandoned (a later turn ended while it was bound to another prompt).
+func typedStopRequest(in hookInput) (request, abandoned string) {
+	request = daemon.TypedGuardRequest(in.SessionID)
+	if request == "" {
+		return "", ""
+	}
+	if bound := daemon.SyncTypedPromptID(in.SessionID, in.TranscriptPath); bound != "" {
+		if in.PromptID == bound {
+			return request, ""
+		}
+		if in.PromptID != "" {
+			return "", request
+		}
+		return "", ""
+	}
+	if daemon.ClaudeTypedHopNotStarted(in.SessionID, in.TranscriptPath) {
+		return "", "" // the owner's turn ended; the queued hop runs next
+	}
+	matches, known := daemon.TranscriptRequestState(in.TranscriptPath, request)
+	if matches {
+		return request, ""
+	}
+	if known {
+		return "", request
+	}
+	return "", ""
 }
 
 // Claude may invoke SessionStart before its process appears in `claude agents`.
@@ -486,7 +517,7 @@ func (a app) claude(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail("find this program", err)
 	}
-	mcp, settings, err := daemon.WriteChannelLaunchConfig(exe)
+	mcp, settings, err := daemon.WriteChannelLaunchConfig(exe, daemon.ClaudeHasInterruptHook(ctx))
 	if err != nil {
 		return a.fail("write the channel config", err)
 	}
@@ -545,7 +576,7 @@ func (a app) channelHint(sess daemon.DiscoveredSession) {
 	fmt.Fprintln(a.stdout, "To get them in this window instead, start Claude with Share2Us next time:")
 	fmt.Fprintf(a.stdout, "  s2u claude --resume %s\n", sess.SessionID)
 	if exe, err := os.Executable(); err == nil {
-		if mcp, settings, err := daemon.WriteChannelLaunchConfig(exe); err == nil {
+		if mcp, settings, err := daemon.WriteChannelLaunchConfig(exe, daemon.ClaudeHasInterruptHook(context.Background())); err == nil {
 			fmt.Fprintln(a.stdout, "or, the same with claude itself:")
 			fmt.Fprintf(a.stdout, "  claude %s --resume %s\n", shellJoin(daemon.ClaudeChannelArgs(mcp, settings)), sess.SessionID)
 		}

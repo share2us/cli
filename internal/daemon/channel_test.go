@@ -570,7 +570,7 @@ func TestChannelReadinessRequiresReportAndResetsOnStart(t *testing.T) {
 
 func TestChannelLaunchConfig(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	mcp, settings, err := WriteChannelLaunchConfig("/opt/s2u/share2us")
+	mcp, settings, err := WriteChannelLaunchConfig("/opt/s2u/share2us", false)
 	if err != nil {
 		t.Fatal(err)
 	}
