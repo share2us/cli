@@ -185,7 +185,7 @@ func beginTypedGuard(session, request string, pid int, queued bool) error {
 	if request == "" || pid <= 1 {
 		return os.ErrInvalid
 	}
-	if other := TypedGuardRequest(session); other != "" && other != request && TypedHopCancelled(session) {
+	if other := TypedGuardRequest(session); other != "" && other != request && !SettleCancelledHop(session, pid, false) {
 		return errCancelledHopPending
 	}
 	removeHopFiles(session)

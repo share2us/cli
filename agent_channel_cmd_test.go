@@ -476,7 +476,7 @@ func writeLines(t *testing.T, path string, lines ...string) {
 const (
 	ownerEntry = `{"type":"user","promptId":"prompt-owner","message":{"role":"user","content":"owner work"}}`
 	hopEnqueue = `{"type":"queue-operation","operation":"enqueue","content":"` + testHop + `"}`
-	hopRemoved = `{"type":"queue-operation","operation":"popAll","content":"` + testHop + `"}`
+	hopRemoved = `{"type":"queue-operation","operation":"popAll","timestamp":"2099-01-01T00:00:00Z","content":"` + testHop + `"}`
 	hopEntry   = `{"type":"user","promptId":"prompt-hop","message":{"role":"user","content":"` + testHop + `"}}`
 	hopText    = "[Share2Us] from device test, request request-1:\n\nwork"
 )
@@ -606,5 +606,53 @@ func TestCancelledHopStopStillFinishesAChannelDelivery(t *testing.T) {
 	}
 	if daemon.TypedGuardRequest("session-1") != "request-1" {
 		t.Fatal("the queued cancelled hop's marker went")
+	}
+}
+
+// The owner's own turn is guarded while a hop waits behind it, but its refused commands never reach the hop's
+// sender: only the hop's proven turn reports to it.
+func TestOwnersRefusalsAreNotReportedToTheHop(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if !reportsDenial("session-1", "channel-req", "p") {
+		t.Fatal("no typed hop: a channel hop hears of its refusals")
+	}
+	_ = daemon.BeginQueuedTypedGuard("session-1", "request-1", 123)
+	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeLines(t, transcript, ownerEntry, hopEnqueue)
+	daemon.ClaudeHopProven("session-1", transcript)
+	if reportsDenial("session-1", "request-1", "prompt-owner") || reportsDenial("session-1", "request-1", "") {
+		t.Fatal("the owner's refused command would be sent to the hop's sender")
+	}
+	writeLines(t, transcript, ownerEntry, hopEnqueue, `{"type":"queue-operation","operation":"dequeue"}`, hopEntry)
+	daemon.ClaudeHopProven("session-1", transcript)
+	if !reportsDenial("session-1", "request-1", "prompt-hop") || reportsDenial("session-1", "request-1", "prompt-owner") {
+		t.Fatal("only the hop's own proven turn reports to it")
+	}
+}
+
+func TestCancelledHopTextIsRefusedAtSubmit(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	_ = daemon.BeginTypedGuard("session-1", "request-1", 123)
+	_ = daemon.MarkTypedHopCancelled("session-1", "request-1")
+	out := runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "p", Prompt: hopText})
+	if !strings.Contains(out, `"decision":"block"`) || daemon.TypedGuardSubmitted("session-1") {
+		t.Fatalf("a cancelled hop's text was sent: %q", out)
+	}
+}
+
+// A submitted hop not yet run, in a live Claude, is never cleared as an orphan: dequeued, nothing would guard it.
+func TestQueuedHopIsNeverClearedAsAnOrphan(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", home)
+	_ = daemon.BeginQueuedTypedGuard("session-1", "request-1", os.Getpid())
+	dir := t.TempDir()
+	transcript := filepath.Join(dir, "transcript.jsonl")
+	writeLines(t, transcript, ownerEntry, hopEnqueue)
+	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner", Prompt: hopText, TranscriptPath: transcript})
+	ageGuardFiles(t, home)
+	out := runClaudeHook(t, "pre-tool-use", hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript, CWD: dir,
+		ToolName: "Bash", ToolInput: map[string]any{"command": "echo hi"}})
+	if !denied(out) || daemon.TypedGuardRequest("session-1") != "request-1" {
+		t.Fatalf("a queued hop's marker was cleared as an orphan: %q", out)
 	}
 }

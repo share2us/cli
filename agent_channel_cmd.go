@@ -150,6 +150,10 @@ func (a app) agentHook(args []string) int {
 			fmt.Fprintln(a.stdout, hookBlock(staleHopReason))
 			return 0
 		}
+		if daemon.CancelledHopPrompt(in.SessionID, in.Prompt) {
+			fmt.Fprintln(a.stdout, hookBlock(cancelledHopReason))
+			return 0
+		}
 		_ = daemon.ClaudeHopSubmitted(in.SessionID, in.Prompt, in.TranscriptPath)
 	case "pre-tool-use", daemon.PreToolUseHookV2:
 		// While a typed hop is outstanding every turn here is guarded (the owner's own turn it waits behind
@@ -190,7 +194,7 @@ func (a app) agentHook(args []string) int {
 				if ok {
 					age = daemon.OrphanGuardAgeDaemonUp
 				}
-				if daemon.ClearOrphanTypedGuard(in.SessionID, activeRequest, age) {
+				if !daemon.HopMayStillRun(in.SessionID) && daemon.ClearOrphanTypedGuard(in.SessionID, activeRequest, age) {
 					return 0
 				}
 				fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guarded delivered turn cannot verify its policy; tool use is blocked until the turn ends (a stale guard clears by itself after a few minutes; the owner can also run `"+commandName+" agent release "+activeRequest+"`)."))
@@ -224,9 +228,13 @@ func (a app) agentHook(args []string) int {
 				reason, awaiting = why, url
 			}
 			// The sender must learn its request hit a wall, not just read a vague "done" — and,
-			// when the owner is still deciding, that it continues by itself if allowed.
-			_, _ = daemonctl.Call(daemonctl.Request{Op: "channel-denied", Args: map[string]string{
-				"session": in.SessionID, "what": daemon.DescribeToolUse(in.ToolName, in.ToolInput), "approval": awaiting}})
+			// when the owner is still deciding, that it continues by itself if allowed. Only a turn proven to be
+			// the typed hop's reports to it: the owner's own turn, guarded while a hop waits behind it, never
+			// sends the owner's commands to that hop's sender.
+			if reportsDenial(in.SessionID, g.Request, in.PromptID) {
+				_, _ = daemonctl.Call(daemonctl.Request{Op: "channel-denied", Args: map[string]string{
+					"session": in.SessionID, "what": daemon.DescribeToolUse(in.ToolName, in.ToolInput), "approval": awaiting}})
+			}
 			fmt.Fprintln(a.stdout, hookDeny(reason))
 		}
 	case "stop":
@@ -344,6 +352,16 @@ func endCancelledHop(session, request string) bool {
 
 // staleHopReason is shown when a prompt hook refuses a delivered task's text that has no live guard.
 const staleHopReason = "Share2Us: this is a delivered task's text, and that task is no longer active in this window, so it can't run unguarded. Ask the sender to send it again, or remove the [Share2Us] header to run it as your own prompt."
+
+// reportsDenial: a refused tool call in turn promptID is reported to the request holding the guard. A typed hop's
+// sender hears only of its own proven turn's refusals, never of the owner's turn the hop waits behind.
+func reportsDenial(session, holder, promptID string) bool {
+	typed := daemon.TypedGuardRequest(session)
+	return typed == "" || holder != typed || (promptID != "" && daemon.TypedGuardPromptID(session) == promptID)
+}
+
+// cancelledHopReason is shown when the prompt hook refuses a cancelled delivered task's text.
+const cancelledHopReason = "Share2Us: the sender cancelled this delivered task, so it is not sent. You can clear it from the input."
 
 // hookBlock is a UserPromptSubmit hook's refusal: Claude runs no turn and leaves the text in the input.
 func hookBlock(reason string) string {
