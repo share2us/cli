@@ -14,7 +14,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ### Security
 
-- Agents: a prompt typed into a Claude window while its owner's turn was still running could run with no guard. Claude Code gives a prompt queued behind a running turn that turn's id, so the owner's turn ending was taken as the delivered task ending, and the task then ran as its own turn with its read-only guard already lifted. A queued task now counts as started only when Claude actually runs it, as its own turn or folded into the running one, and it is guarded from then until that turn ends. Until then the owner's own turn is no longer restricted by it, and cancelling it no longer stops the owner's turn. A cancelled task's tools are refused from the moment it is cancelled until its turn ends. When Claude folds a task into the owner's running turn, the sender is told so instead of receiving that turn's reply, which answers the owner's own work.
+- Agents: a prompt typed into a Claude window while its owner's turn was still running could run with no guard. Claude Code gives a prompt queued behind a running turn that turn's id, so the owner's turn ending was taken as the delivered task ending, and the task then ran as its own turn with its read-only guard already lifted. A delivered task now ends only when Claude's transcript shows the turn that ran it, as its own turn or folded into the running one, and that turn ends; until then every turn in that window stays guarded, as before. A cancelled task's tools are refused from the moment it is cancelled until its turn ends. When Claude folds a task into the owner's running turn, the sender is told so instead of receiving that turn's reply, which answers the owner's own work.
 
 ### Fixed
 

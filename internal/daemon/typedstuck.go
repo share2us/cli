@@ -28,7 +28,7 @@ type typedStuckWatch struct {
 type typedStuckInput struct {
 	OwnerPID    int
 	Alive       func(int) bool
-	PromptBound bool // the hook saw the hop's prompt start a turn
+	PromptBound bool // the hook saw the hop's prompt submitted (a turn, or Claude's queue, holds it)
 	ScreenOK    bool // the window's screen could be read
 	Busy        bool
 	Dialog      bool
@@ -67,7 +67,7 @@ func typedStuckReason(w *typedStuckWatch, in typedStuckInput, now time.Time) str
 
 // typedStuck applies typedStuckReason to the window screen this tick already read (see approvalWatch).
 func (rt *Runtime) typedStuck(w *typedStuckWatch, requestID, session, screen string, screenOK bool) string {
-	in := typedStuckInput{OwnerPID: rt.hub().ownerPID(requestID), Alive: processAlive, PromptBound: TypedGuardPromptID(session) != "", ScreenOK: screenOK}
+	in := typedStuckInput{OwnerPID: rt.hub().ownerPID(requestID), Alive: processAlive, PromptBound: TypedGuardSubmitted(session), ScreenOK: screenOK}
 	if screenOK {
 		st := parseClaudeScreen(screen)
 		in.Busy, in.Dialog = st.Busy, st.Dialog

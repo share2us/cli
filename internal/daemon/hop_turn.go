@@ -26,13 +26,13 @@ import (
 //     "queued_command" attachment inside that turn, same prompt id), or it runs as its own turn after the
 //     running one ends: a user entry with a NEW promptId, for which no UserPromptSubmit fires.
 //
-// So a hop's prompt hook can't say on its own whether the turn it names is the hop's. The model here:
+// So nothing a prompt hook says can tell whose turn is running. The rules here:
 //
-//   - Every Claude hook records the prompt ids it sees. When the hop's UserPromptSubmit names an id seen before,
-//     the hop is queued behind that (owner's) turn: tool calls from that id are the owner's, and any other id, or
-//     none, counts as the hop's and is guarded. A new id is the hop's own turn, submitted into an idle window.
-//   - Guarding needs nothing more (it fails closed). Ending the hop needs proof that the ending turn ran it: its
-//     own fresh submit, or the transcript naming that turn (its own entry, or the running turn that absorbed it).
+//   - While a hop is outstanding, every turn in its window is guarded (the daemon's check), the owner's own turn
+//     it waits behind included.
+//   - The hop ends only on proof from the transcript: its own user entry (with its promptId), or the running turn
+//     taking it in (an absorbed_mid_turn remove, or a queued_command attachment), and then a Stop or Interrupt
+//     for that turn. Anything in doubt keeps the guard.
 
 // isHopPrompt: text is the delivered prompt of request (its header names the request).
 func isHopPrompt(text, request string) bool {
@@ -41,9 +41,9 @@ func isHopPrompt(text, request string) bool {
 
 // hopTrace is what a Claude transcript shows about a hop.
 type hopTrace struct {
-	Turn    string // the prompt id of the turn that ran it ("" if none has)
-	Known   bool   // false when anything is in doubt: callers keep the guard
-	Removed bool   // it left Claude's queue without running (and wasn't queued again)
+	Turn     string // the prompt id of the turn that ran it ("" if none has)
+	Absorbed bool   // that turn was a running one that took it in, not its own
+	Known    bool   // false when anything is in doubt: callers keep the guard
 }
 
 // transcriptHop reads what the transcript shows about request's delivered prompt. Known is false when a line
@@ -60,7 +60,7 @@ func transcriptHop(path, request string) hopTrace {
 	defer f.Close()
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 8<<20)
-	current, removed := "", false
+	current := ""
 	for scanner.Scan() {
 		var entry struct {
 			Type             string `json:"type"`
@@ -101,46 +101,28 @@ func transcriptHop(path, request string) hopTrace {
 				if current == "" {
 					return hopTrace{}
 				}
-				return hopTrace{Turn: current, Known: true}
+				return hopTrace{Turn: current, Absorbed: true, Known: true}
 			}
 		case "queue-operation":
-			if !isHopPrompt(humanText(entry.Content), request) {
-				continue
-			}
-			switch entry.Operation {
-			case "enqueue":
-				removed = false
-			case "remove":
-				// Claude logs the absorb before the attachment that carries the text into the turn.
-				if entry.Reason == "absorbed_mid_turn" {
-					if current == "" {
-						return hopTrace{}
-					}
-					return hopTrace{Turn: current, Known: true}
+			// Claude logs the absorb before the attachment that carries the text into the turn.
+			if entry.Operation == "remove" && entry.Reason == "absorbed_mid_turn" && isHopPrompt(humanText(entry.Content), request) {
+				if current == "" {
+					return hopTrace{}
 				}
-				removed = true
+				return hopTrace{Turn: current, Absorbed: true, Known: true}
 			}
 		}
 	}
 	if scanner.Err() != nil {
 		return hopTrace{}
 	}
-	return hopTrace{Known: true, Removed: removed}
+	return hopTrace{Known: true}
 }
 
 // TranscriptHopTurn is the prompt id of the turn that ran request's delivered prompt ("" if none has yet).
 func TranscriptHopTurn(path, request string) (promptID string, known bool) {
 	t := transcriptHop(path, request)
 	return t.Turn, t.Known
-}
-
-// transcriptHasPrompt: some entry of the transcript belongs to the turn promptID (it is running or has run).
-func transcriptHasPrompt(path, promptID string) (has, known bool) {
-	b, err := os.ReadFile(path)
-	if path == "" || promptID == "" || err != nil {
-		return false, false
-	}
-	return strings.Contains(string(b), `"promptId":"`+promptID+`"`), true
 }
 
 // humanText is a message's text: a plain string, or its text blocks (tool results left out).
@@ -172,11 +154,9 @@ func humanText(raw json.RawMessage) string {
 type hopBind struct {
 	Session   string `json:"session"`
 	Request   string `json:"request"`
-	Submitted bool   `json:"submitted,omitempty"`
-	PromptID  string `json:"prompt_id,omitempty"` // the turn proven to run the hop
-	Behind    string `json:"behind,omitempty"`    // the turn running when the hop was submitted (queued behind it)
-	Ambiguous bool   `json:"ambiguous,omitempty"` // couldn't tell whether Behind was the hop's own turn: guard it too
-	Absorbed  bool   `json:"absorbed,omitempty"`  // the turn it was queued behind took it in
+	Submitted bool   `json:"submitted,omitempty"` // its UserPromptSubmit fired: it is in a turn or Claude's queue
+	PromptID  string `json:"prompt_id,omitempty"` // the turn the transcript proved ran it
+	Absorbed  bool   `json:"absorbed,omitempty"`  // that turn was the owner's, which took it in
 }
 
 func readHopBind(session, request string) hopBind {
@@ -215,147 +195,60 @@ func removeHopFiles(session string) {
 	}
 }
 
-// boundPromptID is the turn proven to run the active hop, from Claude's hooks ("" if none yet).
+// boundPromptID is the turn the transcript proved runs the active hop ("" if none yet).
 func boundPromptID(session, request string) string { return readHopBind(session, request).PromptID }
 
-const seenPrompts = 32
-
-// RecordClaudePrompt notes a prompt id a Claude hook saw in session.
-func RecordClaudePrompt(session, promptID string) {
-	if session == "" || promptID == "" {
-		return
-	}
-	var seen struct {
-		Session string   `json:"session"`
-		IDs     []string `json:"ids"`
-	}
-	if readGuardJSON(session, "seen", &seen) != nil || seen.Session != session {
-		seen.IDs = nil
-	}
-	for _, id := range seen.IDs {
-		if id == promptID {
-			return
-		}
-	}
-	seen.Session = session
-	seen.IDs = append(seen.IDs, promptID)
-	if len(seen.IDs) > seenPrompts {
-		seen.IDs = seen.IDs[len(seen.IDs)-seenPrompts:]
-	}
-	_ = writeGuardJSON(session, "seen", seen)
-}
-
-// StartClaudePrompts runs at SessionStart: from here on every prompt id in the window is recorded, so an empty
-// record means "none seen yet", not "unknown". What was already recorded is kept (a /clear restarts the session
-// in the same window).
-func StartClaudePrompts(session string) {
-	if session == "" {
-		return
-	}
-	var seen struct {
-		Session string `json:"session"`
-	}
-	if readGuardJSON(session, "seen", &seen) == nil && seen.Session == session {
-		return
-	}
-	_ = writeGuardJSON(session, "seen", struct {
-		Session string   `json:"session"`
-		IDs     []string `json:"ids"`
-	}{Session: session, IDs: []string{}})
-}
-
-func claudePromptSeen(session, promptID string) (seen, ok bool) {
-	var s struct {
-		Session string   `json:"session"`
-		IDs     []string `json:"ids"`
-	}
-	if readGuardJSON(session, "seen", &s) != nil || s.Session != session {
-		return false, false
-	}
-	for _, id := range s.IDs {
-		if id == promptID {
-			return true, true
-		}
-	}
-	return false, true
-}
-
-// ClaudeHopSubmitted is UserPromptSubmit for the active hop's prompt, run BEFORE RecordClaudePrompt. An id an
-// earlier hook saw is the turn the hop was queued behind; a new one is the hop's own. If neither our record nor
-// the transcript can say, the id is guarded and nothing it does ends the hop.
-func ClaudeHopSubmitted(session, transcriptPath, prompt, promptID string) bool {
+// ClaudeHopSubmitted is UserPromptSubmit for the active hop's prompt: it is now in a turn or in Claude's queue. It
+// binds no prompt id (the one this hook carries may be the owner's running turn), and never touches a proof.
+func ClaudeHopSubmitted(session, prompt string) bool {
 	record, ok := readTerminalGuard(session, "active")
 	if !ok || !isHopPrompt(prompt, record.Request) {
 		return false
 	}
-	b := hopBind{Session: session, Request: record.Request, Submitted: true}
-	if promptID == "" {
-		b.Ambiguous = true
-	} else {
-		seen, known := claudePromptSeen(session, promptID)
-		if !known {
-			seen, known = transcriptHasPrompt(transcriptPath, promptID)
-		}
-		switch {
-		case !known:
-			b.Behind, b.Ambiguous = promptID, true
-		case seen:
-			b.Behind = promptID
-		default:
-			b.PromptID = promptID
-		}
+	b := readHopBind(session, record.Request)
+	if b.Submitted {
+		return true
 	}
+	b.Submitted = true
 	return writeHopBind(b) == nil
 }
 
-// HopRole is what a Claude tool call is, for the active hop.
-type HopRole int
-
-const (
-	HopNone         HopRole = iota // no typed hop in this session
-	HopNotSubmitted                // its text was typed but never submitted
-	HopOwnerTurn                   // the owner's turn it is queued behind (or one after it left the queue unrun)
-	HopTurn                        // the hop's turn, or one that can't be told from it: guarded
-	HopLaterTurn                   // a turn other than the one proven to run it
-)
-
-// ClaudeHopRole classifies a tool call by its prompt id.
-func ClaudeHopRole(session, transcriptPath, promptID string) HopRole {
+// TypedGuardSubmitted: the active hop was submitted (or proven to run), so it is not text sitting unsent.
+func TypedGuardSubmitted(session string) bool {
 	record, ok := readTerminalGuard(session, "active")
-	if !ok || record.Request == "" {
-		return HopNone
+	if !ok {
+		return false
 	}
 	b := readHopBind(session, record.Request)
-	if !b.Submitted {
-		return HopNotSubmitted
-	}
-	if b.PromptID == "" {
-		b = proveFromTranscript(b, transcriptPath)
-	}
-	if b.PromptID != "" {
-		if promptID == "" || promptID == b.PromptID {
-			return HopTurn
-		}
-		return HopLaterTurn
-	}
-	if promptID != "" && promptID == b.Behind && !b.Ambiguous {
-		return HopOwnerTurn
-	}
-	if promptID != "" && promptID != b.Behind && transcriptHop(transcriptPath, b.Request).Removed {
-		return HopOwnerTurn // the hop left the queue without running: this later turn is the owner's own
-	}
-	return HopTurn
+	return b.Submitted || b.PromptID != "" || record.PromptID != ""
 }
 
-// proveFromTranscript binds the hop's turn once the transcript names it.
-func proveFromTranscript(b hopBind, transcriptPath string) hopBind {
-	t := transcriptHop(transcriptPath, b.Request)
-	if !t.Known || t.Turn == "" {
-		return b
+// TypedGuardQueued: the active hop was typed while Claude was busy.
+func TypedGuardQueued(session string) bool {
+	record, ok := readTerminalGuard(session, "active")
+	return ok && record.Queued
+}
+
+// ClaudeHopProven returns the turn proven to run the active hop, trying the transcript when none is yet. A proof
+// is written once and never replaced.
+func ClaudeHopProven(session, transcriptPath string) string {
+	record, ok := readTerminalGuard(session, "active")
+	if !ok || record.Request == "" {
+		return ""
 	}
-	b.PromptID, b.Absorbed = t.Turn, t.Turn == b.Behind
-	_ = writeHopBind(b)
-	return b
+	b := readHopBind(session, record.Request)
+	if b.PromptID != "" {
+		return b.PromptID
+	}
+	t := transcriptHop(transcriptPath, record.Request)
+	if !t.Known || t.Turn == "" {
+		return ""
+	}
+	b.PromptID, b.Absorbed = t.Turn, t.Absorbed
+	if writeHopBind(b) != nil {
+		return ""
+	}
+	return b.PromptID
 }
 
 // HopEnd is what a Claude turn ending (Stop or Interrupt) means for the active hop.
@@ -364,48 +257,70 @@ type HopEnd int
 const (
 	HopKeep    HopEnd = iota // not proven over: keep the guard
 	HopEnded                 // this turn ran the hop
-	HopAbandon               // proven never to finish: the hop ran in another turn, or left the queue unrun
+	HopAbandon               // the hop ran in another turn, which ended without a Stop, and now a later one ended
 )
 
 // ClaudeHopEnd decides what the end of turn promptID means. absorbed: the hop ran inside the owner's turn, so
 // that turn's reply is the owner's, not the hop's.
 func ClaudeHopEnd(session, transcriptPath, promptID string) (end HopEnd, absorbed bool) {
-	record, ok := readTerminalGuard(session, "active")
-	if !ok || record.Request == "" || promptID == "" {
+	if promptID == "" {
 		return HopKeep, false
 	}
-	// Only proof ends it: the hop's own submit, or the transcript (which may show it ran even if its prompt hook
-	// was missed).
-	b := readHopBind(session, record.Request)
-	if b.PromptID == "" {
-		b = proveFromTranscript(b, transcriptPath)
+	bound := ClaudeHopProven(session, transcriptPath)
+	if bound == "" {
+		return HopKeep, false
 	}
-	if b.PromptID != "" {
-		if promptID == b.PromptID {
-			return HopEnded, b.Absorbed
-		}
-		return HopAbandon, false
+	record, _ := readTerminalGuard(session, "active")
+	if promptID == bound {
+		return HopEnded, readHopBind(session, record.Request).Absorbed
 	}
-	if t := transcriptHop(transcriptPath, b.Request); t.Known && t.Removed {
-		return HopAbandon, false
-	}
-	return HopKeep, false
+	return HopAbandon, false
 }
 
-// MarkTypedHopCancelled records that request's sender cancelled it, before the daemon lets go of it: its turn's
-// tools are refused from then on, whatever the daemon answers.
+// cancelDoubtWindow: after a cancel, a turn that isn't proven to be the hop's is refused for this long anyway (its
+// own first tool call can come before its transcript entry). After that only the proven turn is.
+var cancelDoubtWindow = 10 * time.Minute
+
+type hopCancel struct {
+	Session string    `json:"session"`
+	Request string    `json:"request"`
+	At      time.Time `json:"at"`
+}
+
+// MarkTypedHopCancelled records that request's sender cancelled it, before the daemon lets go of it.
 func MarkTypedHopCancelled(session, request string) error {
-	return writeGuardJSON(session, hopCancelKind(request), hopBind{Session: session, Request: request})
+	return writeGuardJSON(session, hopCancelKind(request), hopCancel{Session: session, Request: request, At: time.Now()})
 }
 
 // TypedHopCancelled: the active hop's sender cancelled it.
 func TypedHopCancelled(session string) bool {
+	_, ok := activeCancel(session)
+	return ok
+}
+
+func activeCancel(session string) (hopCancel, bool) {
 	record, ok := readTerminalGuard(session, "active")
 	if !ok || record.Request == "" {
+		return hopCancel{}, false
+	}
+	var c hopCancel
+	if readGuardJSON(session, hopCancelKind(record.Request), &c) != nil || c.Request != record.Request || c.Session != session {
+		return hopCancel{}, false
+	}
+	return c, true
+}
+
+// CancelledHopRefuses: a tool call in turn promptID belongs to a cancelled hop and is refused, whatever the daemon
+// (which let go of the hop) says. The proven turn always is; any turn is for cancelDoubtWindow after the cancel.
+func CancelledHopRefuses(session, transcriptPath, promptID string) bool {
+	c, ok := activeCancel(session)
+	if !ok {
 		return false
 	}
-	var b hopBind
-	return readGuardJSON(session, hopCancelKind(record.Request), &b) == nil && b.Request == record.Request
+	if bound := ClaudeHopProven(session, transcriptPath); bound != "" {
+		return promptID == "" || promptID == bound
+	}
+	return time.Since(c.At) < cancelDoubtWindow
 }
 
 // InterruptHookMinVersion is the first Claude Code with the Interrupt hook (an Esc that ends a turn runs no Stop).

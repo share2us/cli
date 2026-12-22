@@ -129,7 +129,6 @@ func (a app) agentHook(args []string) int {
 	}
 	switch args[0] {
 	case "session-start", daemon.SessionStartHookV2:
-		daemon.StartClaudePrompts(in.SessionID)
 		daemon.RecordWindowControl(in.SessionID)
 		a.proveTerminalHook(in.SessionID)
 		a.followFolderAgent(in.SessionID)
@@ -145,16 +144,13 @@ func (a app) agentHook(args []string) int {
 		if in.PromptID != "" {
 			a.proveTerminalPromptHook(in.SessionID)
 		}
-		_ = daemon.ClaudeHopSubmitted(in.SessionID, in.TranscriptPath, in.Prompt, in.PromptID)
-		daemon.RecordClaudePrompt(in.SessionID, in.PromptID)
+		_ = daemon.ClaudeHopSubmitted(in.SessionID, in.Prompt)
 	case "pre-tool-use", daemon.PreToolUseHookV2:
-		daemon.RecordClaudePrompt(in.SessionID, in.PromptID)
-		role := daemon.ClaudeHopRole(in.SessionID, in.TranscriptPath, in.PromptID)
-		if role == daemon.HopOwnerTurn {
-			return 0 // the owner's own turn; the queued hop hasn't run yet
-		}
+		// While a typed hop is outstanding every turn here is guarded (the owner's own turn it waits behind
+		// included): no hook can tell whose turn is running until the transcript proves it.
+		_ = daemon.ClaudeHopProven(in.SessionID, in.TranscriptPath)
 		activeRequest := daemon.TypedGuardRequest(in.SessionID)
-		if role == daemon.HopTurn && daemon.TypedHopCancelled(in.SessionID) {
+		if daemon.CancelledHopRefuses(in.SessionID, in.TranscriptPath, in.PromptID) {
 			fmt.Fprintln(a.stdout, hookDeny("Share2Us: the sender cancelled this delivered task, so its tools are blocked until the turn ends."))
 			return 0
 		}
@@ -220,14 +216,12 @@ func (a app) agentHook(args []string) int {
 		}
 	case "stop":
 		a.proveTerminalHook(in.SessionID)
-		daemon.RecordClaudePrompt(in.SessionID, in.PromptID)
 		request, abandoned, absorbed := typedStopRequest(in)
 		if abandoned != "" {
 			a.abandonTypedTurn(in.SessionID, abandoned)
 		}
 		completeHookTurn(in.SessionID, request, typedStopReply(in, request, absorbed), daemonctl.Call)
 	case "interrupt":
-		daemon.RecordClaudePrompt(in.SessionID, in.PromptID)
 		// An Esc (or a denied permission that stops Claude) ended a turn: Claude runs no Stop for it. When that
 		// turn ran the typed hop, the hop is over: its sender is told, and the guard goes with it.
 		typedTurnInterrupted(in, daemonctl.Call)
@@ -274,15 +268,15 @@ func typedStopRequest(in hookInput) (request, abandoned string, absorbed bool) {
 	if request == "" {
 		return "", "", false
 	}
-	if daemon.ClaudeHopRole(in.SessionID, in.TranscriptPath, in.PromptID) == daemon.HopNotSubmitted {
-		// Typed but never submitted (its text was cleared, or never sent): a turn that ends without it being the
-		// last human prompt proves it won't run, as before.
+	if !daemon.TypedGuardQueued(in.SessionID) && !daemon.TypedGuardSubmitted(in.SessionID) {
+		// Typed into an idle window and never submitted (its text was cleared, or never sent): a turn that ends
+		// without it being the last human prompt proves it won't run, as before. A hop typed behind a running turn
+		// never takes this path: that turn can end between its paste and its Enter.
 		matches, known := daemon.TranscriptRequestState(in.TranscriptPath, request)
-		if matches {
-			return request, "", false
-		}
-		if known {
-			return "", request, false
+		if known && !matches {
+			if t, tknown := daemon.TranscriptHopTurn(in.TranscriptPath, request); tknown && t == "" {
+				return "", request, false
+			}
 		}
 		return "", "", false
 	}

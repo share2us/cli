@@ -175,18 +175,20 @@ func TestSubmitBindsPromptAndStopWaitsForDaemonAck(t *testing.T) {
 		}
 		reader.Close()
 	}
-	daemon.StartClaudePrompts("session-1") // the window's SessionStart
 	runHook("user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-remote",
 		Prompt: "[Share2Us] from device test, request request-1:\n\nwork"})
-	if got := daemon.TypedGuardPromptID("session-1"); got != "prompt-remote" {
-		t.Fatalf("submitted prompt id = %q", got)
+	if !daemon.TypedGuardSubmitted("session-1") || daemon.TypedGuardPromptID("session-1") != "" {
+		t.Fatal("a submit must be recorded without binding a turn (its id may be the owner's)")
 	}
 	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
-	if err := os.WriteFile(transcript, []byte(`{"type":"user","message":{"role":"user","content":"[Share2Us] from device test, request request-1:\n\nwork"}}`+"\n"+
+	if err := os.WriteFile(transcript, []byte(`{"type":"user","promptId":"prompt-remote","message":{"role":"user","content":"[Share2Us] from device test, request request-1:\n\nwork"}}`+"\n"+
 		`{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"summary"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runHook("stop", hookInput{SessionID: "session-1", PromptID: "prompt-remote", TranscriptPath: transcript})
+	if daemon.TypedGuardPromptID("session-1") != "prompt-remote" {
+		t.Fatal("the transcript did not prove the hop's turn")
+	}
 	if got := daemon.TypedGuardRequest("session-1"); got != "request-1" {
 		t.Fatalf("unacknowledged Stop dropped marker: %q", got)
 	}
@@ -286,18 +288,17 @@ func TestQueuedHopIsNotEndedByTheOwnersTurn(t *testing.T) {
 	}
 	owner := `{"type":"user","promptId":"prompt-owner","message":{"role":"user","content":"owner work"}}`
 	enqueue := `{"type":"queue-operation","operation":"enqueue","content":"` + testHop + `"}`
-	write(owner)
-	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner", Prompt: "owner work", TranscriptPath: transcript})
 	write(owner, enqueue)
 	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner",
 		Prompt: "[Share2Us] from device test, request request-1:\n\nwork", TranscriptPath: transcript})
 	if got := daemon.TypedGuardPromptID("session-1"); got != "" {
 		t.Fatalf("queued hop bound to the owner's turn %q", got)
 	}
-	ownerTool := hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript, CWD: dir,
+	// Every turn is guarded while the hop is outstanding, the owner's own included (no daemon here: denied).
+	tool := hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript, CWD: dir,
 		ToolName: "Bash", ToolInput: map[string]any{"command": "echo unsafe"}}
-	if out := runClaudeHook(t, "pre-tool-use", ownerTool); denied(out) {
-		t.Fatalf("the owner's own turn was guarded before the hop ran: %q", out)
+	if out := runClaudeHook(t, "pre-tool-use", tool); !denied(out) {
+		t.Fatalf("a turn ran unguarded while the hop was outstanding: %q", out)
 	}
 	if req, abandoned, _ := typedStopRequest(hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript}); req != "" || abandoned != "" {
 		t.Fatalf("the owner turn's Stop ended the queued hop: (%q, %q)", req, abandoned)
@@ -307,34 +308,27 @@ func TestQueuedHopIsNotEndedByTheOwnersTurn(t *testing.T) {
 		daemon.TypedGuardRequest("session-1") != "request-1" {
 		t.Fatal("stopping the owner's turn ended the queued hop")
 	}
-	// The owner's turn ends; Claude runs the hop as its own turn. Its first tool call may come before the
-	// transcript shows the hop's entry: a new id is guarded anyway.
-	hopTool := ownerTool
-	hopTool.PromptID = "prompt-hop"
-	if out := runClaudeHook(t, "pre-tool-use", hopTool); !denied(out) {
+	tool.PromptID = "prompt-hop"
+	if out := runClaudeHook(t, "pre-tool-use", tool); !denied(out) {
 		t.Fatalf("the hop's own turn ran unguarded before its entry was written: %q", out)
 	}
 	write(owner, enqueue, `{"type":"queue-operation","operation":"dequeue"}`,
 		`{"type":"user","promptId":"prompt-hop","message":{"role":"user","content":"`+testHop+`"}}`)
-	if out := runClaudeHook(t, "pre-tool-use", hopTool); !denied(out) {
-		t.Fatalf("the hop's own turn ran unguarded: %q", out)
+	if out := runClaudeHook(t, "pre-tool-use", tool); !denied(out) || daemon.TypedGuardPromptID("session-1") != "prompt-hop" {
+		t.Fatalf("the hop's own turn: %q, bound %q", out, daemon.TypedGuardPromptID("session-1"))
 	}
-	if got := daemon.TypedGuardPromptID("session-1"); got != "prompt-hop" {
-		t.Fatalf("hop bound %q", got)
-	}
-	if req, _, _ := typedStopRequest(hookInput{SessionID: "session-1", PromptID: "prompt-hop", TranscriptPath: transcript}); req != "request-1" {
-		t.Fatalf("the hop's Stop ended %q", req)
+	if req, _, abs := typedStopRequest(hookInput{SessionID: "session-1", PromptID: "prompt-hop", TranscriptPath: transcript}); req != "request-1" || abs {
+		t.Fatalf("the hop's Stop ended %q (absorbed %v)", req, abs)
 	}
 }
 
-// The owner submitted just before the hop's Enter, so the record isn't marked queued: what decides is that the
-// prompt hook named a turn already seen. Its end never ends the hop, even with the transcript unreadable.
+// The owner submitted just before the hop's Enter, so the record isn't marked queued and the prompt hook names the
+// owner's turn. Its end never ends the hop, even with the transcript unreadable.
 func TestHopSubmittedBehindAnUnmarkedTurnIsKept(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
 		t.Fatal(err)
 	}
-	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner", Prompt: "owner work"})
 	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner",
 		Prompt: "[Share2Us] from device test, request request-1:\n\nwork"})
 	in := hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: filepath.Join(t.TempDir(), "unreadable")}
@@ -344,16 +338,41 @@ func TestHopSubmittedBehindAnUnmarkedTurnIsKept(t *testing.T) {
 	if typedTurnInterrupted(in, func(daemonctl.Request) (daemonctl.Response, bool) { return daemonctl.Response{OK: true}, true }) != "" {
 		t.Fatal("stopping the owner's turn ended the hop")
 	}
+	// Readable too: the hop sits in Claude's queue behind the owner's turn, whose prompt is the last human one.
+	in.TranscriptPath = filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(in.TranscriptPath, []byte(strings.Join([]string{
+		`{"type":"user","promptId":"prompt-owner","message":{"role":"user","content":"owner work"}}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"` + testHop + `"}`,
+	}, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if req, abandoned, _ := typedStopRequest(in); req != "" || abandoned != "" {
+		t.Fatalf("the owner turn's Stop gave up a submitted hop: (%q, %q)", req, abandoned)
+	}
 }
 
-// A hop absorbed into the running turn makes the rest of that turn the hop's; its reply is the owner's and is
-// never sent on.
-func TestHopAbsorbedMidTurnGuardsThatTurnAndKeepsItsReply(t *testing.T) {
+// A hop pasted behind a running turn and not yet entered: that turn ending must not abandon it (its Enter may
+// still come).
+func TestQueuedHopNotYetEnteredIsKept(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	if err := daemon.BeginQueuedTypedGuard("session-1", "request-1", 123); err != nil {
 		t.Fatal(err)
 	}
-	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner", Prompt: "owner work"})
+	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"type":"user","promptId":"prompt-owner","message":{"role":"user","content":"owner work"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if req, abandoned, _ := typedStopRequest(hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript}); req != "" || abandoned != "" {
+		t.Fatalf("(%q, %q)", req, abandoned)
+	}
+}
+
+// A hop absorbed into the running turn ends with that turn; its reply is the owner's and is never sent on.
+func TestHopAbsorbedMidTurnEndsWithThatTurn(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := daemon.BeginQueuedTypedGuard("session-1", "request-1", 123); err != nil {
+		t.Fatal(err)
+	}
 	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner",
 		Prompt: "[Share2Us] from device test, request request-1:\n\nwork"})
 	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
@@ -363,10 +382,6 @@ func TestHopAbsorbedMidTurnGuardsThatTurnAndKeepsItsReply(t *testing.T) {
 		`{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"` + testHop + `"}`,
 	}, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
-	}
-	if out := runClaudeHook(t, "pre-tool-use", hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript,
-		CWD: t.TempDir(), ToolName: "Bash", ToolInput: map[string]any{"command": "echo unsafe"}}); !denied(out) {
-		t.Fatalf("the turn that took the hop in ran unguarded: %q", out)
 	}
 	req, _, absorbed := typedStopRequest(hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript})
 	if req != "request-1" || !absorbed {
@@ -390,18 +405,12 @@ func TestCancelledHopIsRefusedItsTools(t *testing.T) {
 	if err := daemon.BeginQueuedTypedGuard("session-1", "request-1", 123); err != nil {
 		t.Fatal(err)
 	}
-	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner", Prompt: "owner work"})
-	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner",
-		Prompt: "[Share2Us] from device test, request request-1:\n\nwork"})
 	if err := daemon.MarkTypedHopCancelled("session-1", "request-1"); err != nil {
 		t.Fatal(err)
 	}
-	tool := hookInput{SessionID: "session-1", PromptID: "prompt-owner", CWD: t.TempDir(), ToolName: "Bash", ToolInput: map[string]any{"command": "echo x"}}
-	if out := runClaudeHook(t, "pre-tool-use", tool); denied(out) {
-		t.Fatal("the owner's own turn was refused for a cancelled queued hop")
-	}
-	tool.PromptID = "prompt-hop"
-	if out := runClaudeHook(t, "pre-tool-use", tool); !denied(out) || !strings.Contains(out, "cancelled") {
+	out := runClaudeHook(t, "pre-tool-use", hookInput{SessionID: "session-1", PromptID: "prompt-hop", CWD: t.TempDir(),
+		ToolName: "Bash", ToolInput: map[string]any{"command": "echo x"}})
+	if !denied(out) || !strings.Contains(out, "cancelled") {
 		t.Fatalf("the cancelled hop's turn was not refused: %q", out)
 	}
 }
@@ -411,13 +420,9 @@ func TestInterruptKeepsTheGuardWithoutTheDaemon(t *testing.T) {
 	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
 		t.Fatal(err)
 	}
-	daemon.RecordClaudePrompt("session-1", "earlier")
-	runClaudeHook(t, "user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-hop",
-		Prompt: "[Share2Us] from device test, request request-1:\n\nwork"})
-	if daemon.TypedGuardPromptID("session-1") != "prompt-hop" {
-		t.Fatal("a hop submitted into an idle window was not bound")
-	}
-	typedTurnInterrupted(hookInput{SessionID: "session-1", PromptID: "prompt-hop"},
+	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
+	_ = os.WriteFile(transcript, []byte(`{"type":"user","promptId":"prompt-hop","message":{"role":"user","content":"`+testHop+`"}}`+"\n"), 0o600)
+	typedTurnInterrupted(hookInput{SessionID: "session-1", PromptID: "prompt-hop", TranscriptPath: transcript},
 		func(daemonctl.Request) (daemonctl.Response, bool) { return daemonctl.Response{}, false })
 	if daemon.TypedGuardRequest("session-1") != "request-1" {
 		t.Fatal("the marker went without the daemon's acknowledgement")
