@@ -334,7 +334,9 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 			case <-deadline.C:
 				// The sender is told now, but the turn may still be running the remote task: it keeps its guard until
 				// it ends (its Stop hook, a later owner turn, a release or a dead session), never lifted by the clock.
+				// No status is sent after this one.
 				expired = true
+				approvals.quiet = true
 				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+". It stays read-only in that window until the turn ends.")
 			case <-ticker.C:
 				if !cancelled && cancelledBySender(ctx, client, req.ID) {
@@ -357,7 +359,9 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 					_ = EndTypedGuard(req.TargetSessionID, req.ID)
 					hop.Status = "failed"
 					_ = AppendHop(hop)
-					_ = client.AgentReportResult(ctx, req.ID, "failed", reason)
+					if !expired {
+						_ = client.AgentReportResult(ctx, req.ID, "failed", reason)
+					}
 					return
 				}
 			case <-ctx.Done():
@@ -394,6 +398,8 @@ var approvalPoll = 5 * time.Second
 // approvalWatch tracks Claude's "Do you want to ...?" dialog during a typed turn.
 type approvalWatch struct {
 	showing, seen bool
+	// quiet: the request already has its final status (reported failed past its deadline); only watch the screen.
+	quiet bool
 	// The screen this tick read, shared with the stuck-hop watch so a tick dumps the window once.
 	screen   string
 	screenOK bool
@@ -406,6 +412,10 @@ func (w *approvalWatch) check(ctx context.Context, rt *Runtime, client AgentClie
 		return
 	}
 	dialog := parseClaudeScreen(screen).Dialog
+	if w.quiet {
+		w.showing = dialog
+		return
+	}
 	switch {
 	case dialog && !w.showing:
 		w.showing, w.seen = true, true
@@ -533,8 +543,12 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 					return
 				}
 				screen, err := rt.paneDriver().Dump(ctx, pane.Session, pane.Pane)
+				// stillOurs: text still waits in the input and nothing runs, so an uncertain Enter never submitted it (a
+				// submitted turn empties the input, and while it runs the screen is busy).
+				stillOurs := false
 				if err == nil {
 					state := parseClaudeScreen(screen)
+					stillOurs = !pressed && !state.Busy && !state.InputEmpty
 					switch {
 					case !entered && u.visible != "" && ourInputExactly(screen, u.visible, checks <= len(recheck)):
 						// Exactly our text and nothing else: safe to submit, once.
@@ -555,32 +569,41 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 					case !pressed && !state.Busy && state.InputEmpty:
 						// The owner cleared the unsubmitted text (or, after an uncertain
 						// Enter, nothing is pending). Release the guard and return to the
-						// ordinary wait/retry path.
+						// ordinary wait/retry path, unless it was already reported failed.
 						rt.hub().withdraw(req.TargetSessionID, req.ID)
 						_ = EndTypedGuard(req.TargetSessionID, req.ID)
+						if expiredReported {
+							_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
+								Target: req.TargetSessionID, Mode: "expired", Status: "failed", Prompt: shown})
+							return
+						}
 						rt.holdInject(ctx, client, runner, deps, req, shown, prompt, senderName, cwd)
 						return
 					case !entered && !state.Busy && !state.InputEmpty:
 						unclean++
-						if unclean >= stuckAfterChecks && !stuckReported {
+						if unclean >= stuckAfterChecks && !stuckReported && !expiredReported {
 							stuckReported = true
 							_ = client.AgentReportResult(ctx, req.ID, "waiting", "Stuck: input not clean. The Claude input holds other text, so Share2Us will not submit it. Clear it or submit it in that window.")
 						}
 					}
 				}
-				if time.Now().After(deadline) && entered {
+				if time.Now().After(deadline) && entered && !stillOurs {
 					// Enter may have reached the window: the turn may be running the remote task, so it keeps its
-					// guard until it ends (the result above), as on the confirmed path.
+					// guard until it ends (the result above), as on the confirmed path. No status is sent after this.
 					if !expiredReported {
 						expiredReported = true
+						approvals.quiet = true
 						_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+". It stays read-only in that window until the turn ends.")
 					}
 				} else if time.Now().After(deadline) {
+					// Never submitted (text still waits in the input and nothing runs): it ends as before.
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
 					_ = EndTypedGuard(req.TargetSessionID, req.ID)
 					_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 						Target: req.TargetSessionID, Mode: "expired", Status: "failed", Prompt: shown})
-					_ = client.AgentReportResult(ctx, req.ID, "failed", "The Claude input was not submitted or cleared within "+injectHoldMax.String()+".")
+					if !expiredReported {
+						_ = client.AgentReportResult(ctx, req.ID, "failed", "The Claude input was not submitted or cleared within "+injectHoldMax.String()+".")
+					}
 					return
 				}
 				timer.Reset(next())

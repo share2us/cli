@@ -271,6 +271,7 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 		}
 		deadline := requestDeadline(req)
 		cancelled := false // cancelled by its sender, but the Escape did not reach the window
+		expired := false   // past its deadline and reported failed, but the turn may still run
 		t := time.NewTicker(codexLivePoll)
 		defer t.Stop()
 		for {
@@ -278,6 +279,11 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 			case <-ctx.Done():
 				return
 			case reply := <-done:
+				if expired {
+					hop.Status = "failed"
+					_ = AppendHop(hop)
+					return
+				}
 				if strings.TrimSpace(reply) == "" {
 					// The turn ended with no readable answer: not a "done".
 					hop.Status = "failed"
@@ -316,19 +322,20 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 				rt.notify("Share2Us", cancelledButRunningNote(req.Tool))
 				continue
 			}
-			fail := ""
-			switch {
-			case CodexLiveReady(session) != pid:
-				fail = "the Codex window was closed before it answered"
-			case time.Now().After(deadline):
-				fail = "the Codex window didn't finish the task in time"
-			}
-			if fail != "" {
+			if CodexLiveReady(session) != pid {
 				_ = EndTypedGuard(session, req.ID)
 				hop.Status = "failed"
 				_ = AppendHop(hop)
-				_ = client.AgentReportResult(ctx, req.ID, "failed", fail)
+				if !expired {
+					_ = client.AgentReportResult(ctx, req.ID, "failed", "the Codex window was closed before it answered")
+				}
 				return
+			}
+			if time.Now().After(deadline) && !expired {
+				// The sender is told, but the turn may still be running the task (a cancel the Escape could not
+				// reach, or a long turn): it keeps its guard until the turn ends or the window closes.
+				expired = true
+				_ = client.AgentReportResult(ctx, req.ID, "failed", "the Codex window didn't finish the task in time. It stays read-only in that window until the turn ends.")
 			}
 		}
 	}()

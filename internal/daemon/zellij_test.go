@@ -35,6 +35,8 @@ type fakeZellij struct {
 	closed       []string
 	// escErr makes the Esc key fail (a window Share2Us can't reach to interrupt).
 	escErr error
+	// enterErr makes Enter report an error (send-keys failed, or seemed to).
+	enterErr error
 }
 
 // liveInput is a tiny model of Claude's input box for tests that depend on what the daemon
@@ -70,6 +72,8 @@ func (f *fakeZellij) Dump(context.Context, string, string) (string, error) {
 		defer f.mu.Unlock()
 		return f.live.screen(), nil
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if len(f.screens) == 0 {
 		return "", errors.New("no screen")
 	}
@@ -98,6 +102,9 @@ func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {
 func (f *fakeZellij) Enter(context.Context, string, string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.enterErr != nil {
+		return f.enterErr
+	}
 	if f.live != nil {
 		f.live.text = "" // submitted (queued behind the turn when busy)
 	}

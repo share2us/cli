@@ -86,3 +86,38 @@ func TestCodexLiveFallsBackOrFails(t *testing.T) {
 		t.Fatalf("a closed window didn't fail the hop: %v", c.reports)
 	}
 }
+
+// Review round 4 of #204: a Codex turn past its deadline is reported failed but keeps its guard until the turn ends.
+func TestCodexTurnPastItsDeadlineStaysGuarded(t *testing.T) {
+	var pid atomic.Int64
+	pid.Store(4242)
+	r := rt()
+	bound := make(chan struct{})
+	fakeCodexWindow(t, &pid, func(session, msg string) error {
+		go func() {
+			BindTypedPromptID(session, msg, "turn-1")
+			close(bound)
+		}()
+		return nil
+	})
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 8)}
+	created := time.Now().Add(-injectHoldMax + 1500*time.Millisecond).UTC().Format(time.RFC3339)
+	req := clicore.AgentRequest{ID: "r-late", Tool: "codex", TargetSessionID: "cx1", CreatedAt: created}
+	r.runInject(context.Background(), c, &fakeRunner{out: "headless"}, keyedDeps(), req, "x", codexHopPrompt, "laptop", t.TempDir(), 0)
+	<-bound
+	waitForReport(t, c, "failed", "in time")
+	time.Sleep(60 * time.Millisecond)
+	if TypedGuardRequest("cx1") != "r-late" {
+		t.Fatal("the deadline lifted the guard of a turn that still runs")
+	}
+	r.codexTurnFinished("cx1", "turn-1", "late answer")
+	waitCodexIdle(t, r)
+	if TypedGuardRequest("cx1") != "" {
+		t.Fatal("the guard outlived the turn")
+	}
+	for _, rep := range c.reportsSnapshot() {
+		if rep[0] == "done" {
+			t.Fatalf("an expired turn was reported done: %v", c.reportsSnapshot())
+		}
+	}
+}

@@ -138,25 +138,95 @@ func TestTypedTaskPastItsDeadlineDropsTheTypedGuard(t *testing.T) {
 	fastPolls(t)
 	screens := []string{"│ ❯  │", "│ ❯ [Pasted text #1 +3 lines] │"}
 	for i := 0; i < 2000; i++ {
-		screens = append(screens, "· Working… (esc to interrupt)\n│ ❯  │")
+		screens = append(screens, "│ ❯  │\nesc to interrupt")
 	}
-	runtime, _, dir := typedRuntime(t, screens...)
+	runtime, z, dir := typedRuntime(t, screens...)
 	c := &flipClient{fakeAgentClient: fakeAgentClient{reportNotify: make(chan struct{}, 8)}}
 	created := time.Now().Add(-injectHoldMax + 1500*time.Millisecond).UTC().Format(time.RFC3339)
 	runtime.handleInject(context.Background(), c, typedRunner(dir), keyedDeps(),
 		signedReq(t, clicore.AgentRequest{ID: "req-late", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "x", CreatedAt: created}))
 	waitForReport(t, &c.fakeAgentClient, "running", "")
 	waitForReport(t, &c.fakeAgentClient, "failed", "did not finish")
+	// The turn now asks its owner to approve a step: no "running" status after the final "failed".
+	z.mu.Lock()
+	z.screens = repeat(claudeFixture("Do you want to run this command?\n│ ❯ 1. Yes │"), 2000)
+	z.mu.Unlock()
 	// Still working on the remote task: the guard stays until the turn ends.
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(80 * time.Millisecond)
 	if active, _ := runtime.hub().guarded("win-1"); !active || TypedGuardRequest("win-1") != "req-late" {
 		t.Fatal("guard lifted by the deadline while the turn still runs")
 	}
 	runtime.hub().turnEnded("win-1")
 	waitFor(t, func() bool { return TypedGuardRequest("win-1") == "" })
-	for _, r := range c.reportsSnapshot() {
-		if r[0] == "done" {
-			t.Fatalf("an expired turn was reported done: %v", r)
+	reports := c.reportsSnapshot()
+	if last := reports[len(reports)-1]; last[0] != "failed" {
+		t.Fatalf("reported after the final failure: %v", reports)
+	}
+}
+
+// unverifiedEnter delivers a typed hop whose Enter reports an error (so it may or may not have reached the window),
+// created so that its deadline passes in about a second. screens follow the paste.
+func unverifiedEnter(t *testing.T, id string, after ...string) (*Runtime, *flipClient) {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	fastPolls(t)
+	old := unverifiedRecheck
+	unverifiedRecheck = []time.Duration{5 * time.Millisecond}
+	oldHold := injectHoldPoll
+	injectHoldPoll = 5 * time.Millisecond
+	t.Cleanup(func() { unverifiedRecheck, injectHoldPoll = old, oldHold })
+	screens := append([]string{"│ ❯  │", "│ ❯ [Pasted text #1 +3 lines] │"}, after...)
+	runtime, z, dir := typedRuntime(t, screens...)
+	z.enterErr = errors.New("send-keys: broken pipe")
+	c := &flipClient{fakeAgentClient: fakeAgentClient{reportNotify: make(chan struct{}, 64)}}
+	created := time.Now().Add(-injectHoldMax + 1500*time.Millisecond).UTC().Format(time.RFC3339)
+	runtime.handleInject(context.Background(), c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: id, Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "x", CreatedAt: created}))
+	return runtime, c
+}
+
+func repeat(s string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = s
+	}
+	return out
+}
+
+// Review round 4 of #204: an uncertain Enter whose text still waits in the input at the deadline never ran: it ends
+// (guard lifted, "not submitted"), instead of staying read-only for good.
+func TestUnsubmittedPasteEndsAtTheDeadline(t *testing.T) {
+	runtime, c := unverifiedEnter(t, "req-unsub", repeat("│ ❯ [Pasted text #1 +3 lines] │", 5000)...)
+	waitForReport(t, &c.fakeAgentClient, "failed", "not submitted or cleared")
+	waitFor(t, func() bool { return TypedGuardRequest("win-1") == "" })
+	if active, _ := runtime.hub().guarded("win-1"); active {
+		t.Fatal("an unsubmitted paste kept the session guarded")
+	}
+}
+
+// Review round 4 of #204: once an uncertain turn is reported failed past its deadline, nothing else is reported, and
+// a cleared input ends it instead of queueing the task again.
+func TestExpiredUncertainTurnReportsNothingMore(t *testing.T) {
+	runtime, c := unverifiedEnter(t, "req-exp", repeat("│ ❯  │\nesc to interrupt", 20000)...)
+	waitForReport(t, &c.fakeAgentClient, "failed", "stays read-only")
+	// The turn ends and the input is empty.
+	z := runtime.zellij.(*fakeZellij)
+	z.mu.Lock()
+	z.screens = repeat(claudeFixture("│ ❯  │"), 5000)
+	z.mu.Unlock()
+	waitFor(t, func() bool { return TypedGuardRequest("win-1") == "" })
+	time.Sleep(50 * time.Millisecond)
+	reports := c.reportsSnapshot()
+	for i, r := range reports {
+		if r[0] == "failed" {
+			if rest := reports[i+1:]; len(rest) != 0 {
+				t.Fatalf("reported after the final failure: %v", rest)
+			}
+			break
 		}
 	}
+	if active, _ := runtime.hub().guarded("win-1"); active {
+		t.Fatal("still guarded after the input cleared")
+	}
+	waitIdle(t, runtime)
 }
