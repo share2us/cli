@@ -336,6 +336,9 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 			case <-ticker.C:
 				if cancelledBySender(ctx, client, req.ID) {
 					deps.logf("agent-bridge: typed inject %s cancelled while running", req.ID)
+					// Before the daemon lets go: from here on the hop's turn is refused every tool, so a daemon that
+					// no longer knows it (and a marker old enough to look orphaned) can't let one through.
+					_ = MarkTypedHopCancelled(req.TargetSessionID, req.ID)
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
 					hop.Status = "cancelled"
 					_ = AppendHop(hop)

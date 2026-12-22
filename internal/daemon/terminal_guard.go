@@ -42,6 +42,24 @@ func terminalGuardPath(session, kind string) (string, error) {
 }
 
 func writeTerminalGuard(session, kind string, record terminalGuardRecord) error {
+	return writeGuardJSON(session, kind, record)
+}
+
+// readGuardJSON reads one of a session's guard files.
+func readGuardJSON(session, kind string, v any) error {
+	path, err := terminalGuardPath(session, kind)
+	if err != nil {
+		return err
+	}
+	data, err := readFileRetry(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, v)
+}
+
+// writeGuardJSON writes one of a session's guard files atomically.
+func writeGuardJSON(session, kind string, record any) error {
 	path, err := terminalGuardPath(session, kind)
 	if err != nil {
 		return err
@@ -164,7 +182,7 @@ func beginTypedGuard(session, request string, pid int, queued bool) error {
 	if request == "" || pid <= 1 {
 		return os.ErrInvalid
 	}
-	removeHopBindings(session)
+	removeHopFiles(session)
 	return writeTerminalGuard(session, "active", terminalGuardRecord{Session: session, Request: request, PID: pid, Queued: queued})
 }
 
@@ -214,8 +232,8 @@ func TypedGuardPromptID(session string) string {
 	if !ok {
 		return ""
 	}
-	if id := transcriptBinding(session, record.Request); id != "" {
-		return id // what the transcript showed wins over the prompt hook's binding
+	if id := boundPromptID(session, record.Request); id != "" {
+		return id // a Claude window: proven by its hooks (see hop_turn.go)
 	}
 	return record.PromptID
 }
@@ -226,8 +244,10 @@ func EndTypedGuard(session, request string) error {
 	if !ok || record.Request != request || request == "" {
 		return nil
 	}
-	if p, err := terminalGuardPath(session, hopBindKind(request)); err == nil {
-		_ = os.Remove(p)
+	for _, kind := range []string{hopBindKind(request), hopCancelKind(request)} {
+		if p, err := terminalGuardPath(session, kind); err == nil {
+			_ = os.Remove(p)
+		}
 	}
 	path, err := terminalGuardPath(session, "active")
 	if err != nil {

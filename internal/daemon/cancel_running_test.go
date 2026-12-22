@@ -88,6 +88,10 @@ func TestCancelOfAQueuedHopWaitsForItsOwnTurn(t *testing.T) {
 	if n := escapes(z); n != 0 {
 		t.Fatalf("pressed Escape during the owner's turn (%d)", n)
 	}
+	// While it waits, the window's hooks refuse the hop's tools whatever the daemon (which let go) answers.
+	if !TypedHopCancelled("win-1") {
+		t.Fatal("the cancelled hop was not marked for the window's hooks")
+	}
 	if !BindTypedPromptID("win-1", "[Share2Us] from device laptop, request req-queued: ...", "prompt-2") {
 		t.Fatal("could not bind the prompt")
 	}

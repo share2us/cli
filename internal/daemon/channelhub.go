@@ -224,18 +224,20 @@ func (h *channelHub) abandonTypedFromCaller(session, requestID string, claudePID
 const typedInterruptedReason = "The turn was stopped in its window before it finished."
 
 // interruptedFromCaller ends a typed hop whose turn Claude's Interrupt hook says was stopped. Like an abandon it
-// never reports success, and it can't touch a channel delivery; an already-ended hop answers OK.
+// never reports success, and it can't touch a channel delivery.
 func (h *channelHub) interruptedFromCaller(session, requestID string, claudePID int) bool {
 	if session == "" || requestID == "" {
 		return false
 	}
-	if h.requestSession(requestID) == session && !h.requestOwnedByProcess(requestID, claudePID) {
+	// Only a hop this daemon holds, in this session and this Claude process, is ended. An unknown one (not yet
+	// restored after a restart, or already let go) gets no OK, so the hook keeps its marker.
+	if h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, claudePID) {
 		return false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.owner[requestID] != session || h.channel[requestID] {
-		return true
+		return false
 	}
 	h.endLocked(requestID, typedInterruptedReason)
 	return true
