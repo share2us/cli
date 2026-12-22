@@ -164,6 +164,7 @@ func beginTypedGuard(session, request string, pid int, queued bool) error {
 	if request == "" || pid <= 1 {
 		return os.ErrInvalid
 	}
+	removeHopBindings(session)
 	return writeTerminalGuard(session, "active", terminalGuardRecord{Session: session, Request: request, PID: pid, Queued: queued})
 }
 
@@ -213,6 +214,9 @@ func TypedGuardPromptID(session string) string {
 	if !ok {
 		return ""
 	}
+	if id := transcriptBinding(session, record.Request); id != "" {
+		return id // what the transcript showed wins over the prompt hook's binding
+	}
 	return record.PromptID
 }
 
@@ -221,6 +225,9 @@ func EndTypedGuard(session, request string) error {
 	record, ok := readTerminalGuard(session, "active")
 	if !ok || record.Request != request || request == "" {
 		return nil
+	}
+	if p, err := terminalGuardPath(session, hopBindKind(request)); err == nil {
+		_ = os.Remove(p)
 	}
 	path, err := terminalGuardPath(session, "active")
 	if err != nil {

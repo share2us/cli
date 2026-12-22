@@ -21,10 +21,12 @@ func toolResult(id string) string {
 }
 
 const (
-	enqueue  = `{"type":"queue-operation","operation":"enqueue","content":"` + hopText + `"}`
-	dequeue  = `{"type":"queue-operation","operation":"dequeue"}`
-	absorbed = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"` + hopText + `"}`
-	attached = `{"type":"attachment","attachment":{"type":"queued_command","prompt":"` + hopText + `","commandMode":"prompt"}}`
+	enqueue     = `{"type":"queue-operation","operation":"enqueue","content":"` + hopText + `"}`
+	dequeue     = `{"type":"queue-operation","operation":"dequeue"}`
+	absorbed    = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"` + hopText + `"}`
+	absorbedHop = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"` + hopText + `"}`
+	removedHop  = `{"type":"queue-operation","operation":"remove","reason":"cleared","content":"` + hopText + `"}`
+	attached    = `{"type":"attachment","attachment":{"type":"queued_command","prompt":"` + hopText + `","commandMode":"prompt"}}`
 )
 
 func hopTurn(id string) string {
@@ -46,12 +48,15 @@ func TestTranscriptHopTurn(t *testing.T) {
 		id    string
 		known bool
 	}{
-		"queued, not run":           {[]string{ownerTurn("P"), enqueue}, "", true},
-		"queued, then its own turn": {[]string{ownerTurn("P"), enqueue, dequeue, hopTurn("Q")}, "Q", true},
-		"absorbed into the running": {[]string{ownerTurn("P"), toolResult("P"), enqueue, absorbed, toolResult("P"), attached}, "P", true},
-		"typed into an idle window": {[]string{ownerTurn("P"), hopTurn("Q")}, "Q", true},
-		"absorbed, turn unknown":    {[]string{enqueue, absorbed, attached}, "", false},
-		"a half-written last line":  {[]string{ownerTurn("P"), enqueue, `{"type":"user","promptId":"Q","mess`}, "", true},
+		"queued, not run":                      {[]string{ownerTurn("P"), enqueue}, "", true},
+		"queued, then its own turn":            {[]string{ownerTurn("P"), enqueue, dequeue, hopTurn("Q")}, "Q", true},
+		"absorbed into the running":            {[]string{ownerTurn("P"), toolResult("P"), enqueue, absorbed, toolResult("P"), attached}, "P", true},
+		"typed into an idle window":            {[]string{ownerTurn("P"), hopTurn("Q")}, "Q", true},
+		"absorbed, turn unknown":               {[]string{enqueue, absorbed, attached}, "", false},
+		"a half-written last line":             {[]string{ownerTurn("P"), enqueue, `{"type":"user","promptId":"Q","mess`}, "", false},
+		"absorbed, attachment not yet written": {[]string{ownerTurn("P"), enqueue, absorbedHop}, "P", true},
+		"removed from the queue another way":   {[]string{ownerTurn("P"), enqueue, removedHop}, "", false},
+		"hop entry with no prompt id":          {[]string{ownerTurn("P"), enqueue, dequeue, `{"type":"user","message":{"role":"user","content":"` + hopText + `"}}`}, "", false},
 	} {
 		id, known := TranscriptHopTurn(writeTranscript(t, c.lines...), "req-1")
 		if id != c.id || known != c.known {
@@ -150,3 +155,40 @@ func TestLaunchConfigAddsInterruptHookOnlyWhenAsked(t *testing.T) {
 		}
 	}
 }
+
+// The transcript binding lives in its own file: a hook that read the marker before the daemon ended the hop (or
+// began the next) must not write the old marker back.
+func TestTranscriptBindingNeverRewritesTheMarker(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := BeginQueuedTypedGuard("s1", "req-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	marker, _ := terminalGuardPath("s1", "active")
+	before, _ := os.ReadFile(marker)
+	running := writeTranscript(t, ownerTurn("P"), enqueue, dequeue, hopTurn("Q"))
+	if got := SyncTypedPromptID("s1", running); got != "Q" || TypedGuardPromptID("s1") != "Q" {
+		t.Fatalf("bound %q", got)
+	}
+	if after, _ := os.ReadFile(marker); string(after) != string(before) {
+		t.Fatalf("the marker was rewritten: %s", after)
+	}
+	if err := EndTypedGuard("s1", "req-1"); err != nil {
+		t.Fatal(err)
+	}
+	if SyncTypedPromptID("s1", running) != "" || TypedGuardRequest("s1") != "" {
+		t.Fatal("an ended hop came back")
+	}
+	// A binding written for req-1 after it ended never applies to the next hop.
+	_ = writeTerminalGuard("s1", hopBindKind("req-1"), terminalGuardRecord{Session: "s1", Request: "req-1", PromptID: "Q"})
+	if err := BeginTypedGuard("s1", "req-2", 123); err != nil {
+		t.Fatal(err)
+	}
+	if got := TypedGuardPromptID("s1"); got != "" {
+		t.Fatalf("the next hop inherited %q", got)
+	}
+	if stale, _ := terminalGuardPath("s1", hopBindKind("req-1")); fileExists(stale) {
+		t.Fatal("the ended hop's binding was left behind")
+	}
+}
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }

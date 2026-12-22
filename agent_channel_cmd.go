@@ -231,8 +231,9 @@ func (a app) agentHook(args []string) int {
 // asked the daemon to end. The marker goes only once the daemon agrees, as for Stop.
 func typedTurnInterrupted(in hookInput, call daemon.ChannelCaller) string {
 	request := daemon.TypedGuardRequest(in.SessionID)
-	if request == "" || in.PromptID == "" || daemon.SyncTypedPromptID(in.SessionID, in.TranscriptPath) != in.PromptID {
-		return "" // the owner's turn (a queued hop runs next), or nothing guarded
+	if request == "" || in.PromptID == "" || daemon.TypedHopHasNotRun(in.SessionID, in.TranscriptPath) ||
+		daemon.SyncTypedPromptID(in.SessionID, in.TranscriptPath) != in.PromptID {
+		return "" // the owner's turn (the hop hasn't run yet), or nothing guarded
 	}
 	resp, ok := call(daemonctl.Request{Op: "channel-turn-interrupted", Args: map[string]string{
 		"session": in.SessionID, "request_id": request}})
@@ -249,6 +250,11 @@ func typedStopRequest(in hookInput) (request, abandoned string) {
 	if request == "" {
 		return "", ""
 	}
+	// A turn that ends before the hop has run is never the hop's, even when the prompt hook bound its id (the
+	// owner submitted just before the hop's Enter, and Claude queued the hop behind that turn).
+	if daemon.TypedHopHasNotRun(in.SessionID, in.TranscriptPath) {
+		return "", ""
+	}
 	if bound := daemon.SyncTypedPromptID(in.SessionID, in.TranscriptPath); bound != "" {
 		if in.PromptID == bound {
 			return request, ""
@@ -258,14 +264,13 @@ func typedStopRequest(in hookInput) (request, abandoned string) {
 		}
 		return "", ""
 	}
-	if daemon.ClaudeTypedHopNotStarted(in.SessionID, in.TranscriptPath) {
-		return "", "" // the owner's turn ended; the queued hop runs next
-	}
 	matches, known := daemon.TranscriptRequestState(in.TranscriptPath, request)
 	if matches {
 		return request, ""
 	}
-	if known {
+	// Abandoned only when the transcript can also say which turn ran the hop: an absorbed hop with no known
+	// turn finished inside a turn whose last human prompt is the owner's, and must not be reported as failed.
+	if known && daemon.TypedHopTurnKnown(in.SessionID, in.TranscriptPath) {
 		return "", request
 	}
 	return "", ""

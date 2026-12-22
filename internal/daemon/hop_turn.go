@@ -6,9 +6,12 @@ package daemon
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -33,8 +36,10 @@ func isHopPrompt(text, request string) bool {
 }
 
 // TranscriptHopTurn is the prompt id of the turn running request's delivered prompt: the turn it started, or the
-// turn that absorbed it. "" with known=true: it hasn't run yet (at most it is queued). known=false: the
-// transcript can't be read, or the turn that absorbed it has no id; callers keep what they had.
+// turn that absorbed it. "" with known=true: it hasn't run yet (at most it is queued). known=false when anything
+// is in doubt, and callers then keep the guard: the transcript can't be read, a line in it doesn't parse (it may
+// be the hop's, half written), the hop's entry carries no prompt id, the turn that absorbed it has none, or the
+// hop left Claude's queue some other way.
 func TranscriptHopTurn(path, request string) (promptID string, known bool) {
 	if path == "" || request == "" {
 		return "", false
@@ -61,16 +66,22 @@ func TranscriptHopTurn(path, request string) (promptID string, known bool) {
 				Type   string          `json:"type"`
 				Prompt json.RawMessage `json:"prompt"`
 			} `json:"attachment"`
+			Operation string          `json:"operation"`
+			Reason    string          `json:"reason"`
+			Content   json.RawMessage `json:"content"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &entry) != nil {
-			continue // a line being written; the next hook reads it whole
+			return "", false
 		}
 		switch entry.Type {
 		case "user":
 			if entry.Message.Role != "user" {
 				continue
 			}
-			if !entry.IsMeta && !entry.IsCompactSummary && entry.PromptID != "" && isHopPrompt(humanText(entry.Message.Content), request) {
+			if !entry.IsMeta && !entry.IsCompactSummary && isHopPrompt(humanText(entry.Message.Content), request) {
+				if entry.PromptID == "" {
+					return "", false
+				}
 				return entry.PromptID, true
 			}
 			if entry.PromptID != "" {
@@ -79,6 +90,15 @@ func TranscriptHopTurn(path, request string) (promptID string, known bool) {
 		case "attachment":
 			if entry.Attachment.Type == "queued_command" && isHopPrompt(humanText(entry.Attachment.Prompt), request) {
 				if current == "" {
+					return "", false
+				}
+				return current, true
+			}
+		case "queue-operation":
+			// Claude logs the absorb before the attachment that carries the text into the turn: from that line on,
+			// the running turn is the hop's.
+			if entry.Operation == "remove" && isHopPrompt(humanText(entry.Content), request) {
+				if entry.Reason != "absorbed_mid_turn" || current == "" {
 					return "", false
 				}
 				return current, true
@@ -126,26 +146,62 @@ func BindClaudeTypedPromptID(session, prompt, promptID string) bool {
 
 // SyncTypedPromptID binds (or corrects) the active typed hop's prompt id from a Claude transcript, and returns
 // the bound id. The transcript names the turn that really runs the hop, so it wins over an earlier binding.
+//
+// The binding is written to its own file, keyed by the request, never back into the active marker: the daemon
+// may end the hop (or begin the next one) between this hook's read and its write, and a write-back would revive
+// the ended marker or overwrite the new one. A binding left for an ended request names nothing anyone reads.
 func SyncTypedPromptID(session, transcriptPath string) string {
 	record, ok := readTerminalGuard(session, "active")
 	if !ok || record.Request == "" {
 		return ""
 	}
+	bound := TypedGuardPromptID(session)
 	id, known := TranscriptHopTurn(transcriptPath, record.Request)
-	if known && id != "" && id != record.PromptID {
-		record.PromptID = id
-		if writeTerminalGuard(session, "active", record) != nil {
-			return ""
+	if known && id != "" && id != bound {
+		if writeTerminalGuard(session, hopBindKind(record.Request), terminalGuardRecord{Session: session, Request: record.Request, PromptID: id}) != nil {
+			return bound
 		}
+		return id
 	}
-	return record.PromptID
+	return bound
+}
+
+// hopBindKind names the file holding a request's transcript binding.
+func hopBindKind(request string) string {
+	h := sha256.Sum256([]byte(request))
+	return "bind-" + hex.EncodeToString(h[:8])
+}
+
+// transcriptBinding is the prompt id SyncTypedPromptID found for request.
+func transcriptBinding(session, request string) string {
+	if request == "" {
+		return ""
+	}
+	b, ok := readTerminalGuard(session, hopBindKind(request))
+	if !ok || b.Request != request {
+		return ""
+	}
+	return b.PromptID
+}
+
+// removeHopBindings drops every transcript binding of session (a new hop begins, or the session ends).
+func removeHopBindings(session string) {
+	path, err := terminalGuardPath(session, "bind-x")
+	if err != nil {
+		return
+	}
+	suffix := strings.TrimPrefix(filepath.Base(path), "bind-x")
+	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "bind-*"+suffix))
+	for _, m := range matches {
+		_ = os.Remove(m)
+	}
 }
 
 // ClaudeTypedHopNotStarted: a hop typed while Claude was busy hasn't run yet, so the turn running now is the
 // owner's. Only a readable transcript that shows no turn running it says so (an enqueue entry is not a start).
 func ClaudeTypedHopNotStarted(session, transcriptPath string) bool {
 	record, ok := readTerminalGuard(session, "active")
-	if !ok || !record.Queued || record.PromptID != "" || record.Request == "" {
+	if !ok || !record.Queued || record.Request == "" || TypedGuardPromptID(session) != "" {
 		return false
 	}
 	id, known := TranscriptHopTurn(transcriptPath, record.Request)
@@ -184,4 +240,26 @@ func versionAtLeast(out string, min [3]int) bool {
 		}
 	}
 	return true
+}
+
+// TypedHopHasNotRun: the transcript proves the active hop hasn't run in any turn yet (it was typed, at most
+// queued). No turn ending now can be the hop's, whatever id an earlier hook bound.
+func TypedHopHasNotRun(session, transcriptPath string) bool {
+	record, ok := readTerminalGuard(session, "active")
+	if !ok || record.Request == "" {
+		return false
+	}
+	id, known := TranscriptHopTurn(transcriptPath, record.Request)
+	return known && id == ""
+}
+
+// TypedHopTurnKnown: the transcript can say which turn runs the hop (or that none has yet). When it can't, a
+// Stop must not conclude the hop was abandoned.
+func TypedHopTurnKnown(session, transcriptPath string) bool {
+	record, ok := readTerminalGuard(session, "active")
+	if !ok || record.Request == "" {
+		return false
+	}
+	_, known := TranscriptHopTurn(transcriptPath, record.Request)
+	return known
 }

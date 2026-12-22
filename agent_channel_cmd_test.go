@@ -361,3 +361,51 @@ func TestInterruptKeepsTheGuardWithoutTheDaemon(t *testing.T) {
 		t.Fatal("the marker went without the daemon's acknowledgement")
 	}
 }
+
+// The owner submitted just before the hop's Enter: the hop wasn't marked queued, so the prompt hook bound the
+// owner's turn. That turn's Stop or Interrupt must not end the hop while the transcript shows it hasn't run.
+func TestHopBoundToTheOwnersTurnIsNotEndedBeforeItRuns(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	if !daemon.BindClaudeTypedPromptID("session-1", "[Share2Us] from device test, request request-1:\n\nwork", "prompt-owner") {
+		t.Fatal("not bound")
+	}
+	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(transcript, []byte(strings.Join([]string{
+		`{"type":"user","promptId":"prompt-owner","message":{"role":"user","content":"owner work"}}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"[Share2Us] from device test, request request-1:\n\nwork"}`,
+	}, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in := hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript}
+	if req, abandoned := typedStopRequest(in); req != "" || abandoned != "" {
+		t.Fatalf("the owner turn's Stop ended the hop: (%q, %q)", req, abandoned)
+	}
+	if typedTurnInterrupted(in, func(daemonctl.Request) (daemonctl.Response, bool) { return daemonctl.Response{OK: true}, true }) != "" ||
+		daemon.TypedGuardRequest("session-1") != "request-1" {
+		t.Fatal("stopping the owner's turn ended the hop")
+	}
+}
+
+// An absorbed hop whose turn has no known id finished inside the owner's turn: its Stop must not report it failed.
+func TestAbsorbedHopWithNoKnownTurnIsNotAbandoned(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := daemon.BeginQueuedTypedGuard("session-1", "request-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	hop := `[Share2Us] from device test, request request-1:\n\nwork`
+	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(transcript, []byte(strings.Join([]string{
+		`{"type":"user","message":{"role":"user","content":"owner work"}}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"` + hop + `"}`,
+		`{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"` + hop + `"}`,
+		`{"type":"attachment","attachment":{"type":"queued_command","prompt":"` + hop + `"}}`,
+	}, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, abandoned := typedStopRequest(hookInput{SessionID: "session-1", PromptID: "prompt-owner", TranscriptPath: transcript}); abandoned != "" {
+		t.Fatal("a hop that ran was reported abandoned")
+	}
+}
