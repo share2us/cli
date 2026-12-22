@@ -270,8 +270,6 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 			hop.Waited = waited.Round(time.Second).String()
 		}
 		deadline := requestDeadline(req)
-		cancelled := false // cancelled by its sender, but the Escape did not reach the window
-		expired := false   // past its deadline and reported failed, but the turn may still run
 		t := time.NewTicker(codexLivePoll)
 		defer t.Stop()
 		for {
@@ -279,11 +277,6 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 			case <-ctx.Done():
 				return
 			case reply := <-done:
-				if expired {
-					hop.Status = "failed"
-					_ = AppendHop(hop)
-					return
-				}
 				if strings.TrimSpace(reply) == "" {
 					// The turn ended with no readable answer: not a "done".
 					hop.Status = "failed"
@@ -292,9 +285,6 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 					return
 				}
 				hop.Status = "done"
-				if cancelled {
-					hop.Status = "cancelled"
-				}
 				_ = AppendHop(hop)
 				if len(reply) > maxReportedResult {
 					reply = reply[:maxReportedResult]
@@ -303,47 +293,33 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 				return
 			case <-t.C:
 			}
-			if !cancelled && cancelledBySender(ctx, client, req.ID) {
+			if cancelledBySender(ctx, client, req.ID) {
 				// Interrupted with Escape in its zellij pane, read from the Codex process (a
 				// window outside zellij can't be reached: its turn finishes, and the server
 				// refuses the reply).
 				deps.logf("agent-bridge: codex inject %s cancelled while running", req.ID)
+				hop.Status = "cancelled"
+				_ = AppendHop(hop)
 				zs, zp := "", ""
 				if pane := ProcessZellijPane(pid); pane != nil {
 					zs, zp = pane.Session, pane.Pane
 				}
-				if rt.interruptTypedTurn(ctx, deps, session, req.ID, zs, zp) {
-					hop.Status = "cancelled"
-					_ = AppendHop(hop)
-					return
-				}
-				// Still running: keep it guarded and wait for its turn to end.
-				cancelled = true
-				rt.notify("Share2Us", cancelledButRunningNote(req.Tool))
-				continue
+				rt.interruptTypedTurn(ctx, deps, session, req.ID, zs, zp)
+				return
 			}
-			if CodexLiveReady(session) != pid {
+			fail := ""
+			switch {
+			case CodexLiveReady(session) != pid:
+				fail = "the Codex window was closed before it answered"
+			case time.Now().After(deadline):
+				fail = "the Codex window didn't finish the task in time"
+			}
+			if fail != "" {
 				_ = EndTypedGuard(session, req.ID)
 				hop.Status = "failed"
 				_ = AppendHop(hop)
-				if !expired {
-					_ = client.AgentReportResult(ctx, req.ID, "failed", "the Codex window was closed before it answered")
-				}
+				_ = client.AgentReportResult(ctx, req.ID, "failed", fail)
 				return
-			}
-			if time.Now().After(deadline) && !expired && TypedGuardPromptID(session) == "" {
-				// The queued prompt never started a turn: nothing runs it, so it ends as before (and frees the session).
-				_ = EndTypedGuard(session, req.ID)
-				hop.Status = "failed"
-				_ = AppendHop(hop)
-				_ = client.AgentReportResult(ctx, req.ID, "failed", "the Codex window didn't finish the task in time")
-				return
-			}
-			if time.Now().After(deadline) && !expired {
-				// The sender is told, but the turn may still be running the task (a cancel the Escape could not
-				// reach, or a long turn): it keeps its guard until the turn ends or the window closes.
-				expired = true
-				_ = client.AgentReportResult(ctx, req.ID, "failed", "the Codex window didn't finish the task in time. It stays read-only in that window until the turn ends.")
 			}
 		}
 	}()

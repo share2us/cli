@@ -136,8 +136,16 @@ func actionDisplay(text string) (string, string) {
 	if utf8.RuneCountInString(text) > 2*maxActionDisplay {
 		return "", fmt.Sprintf("it is longer than the %d characters the owner can be shown", maxActionDisplay)
 	}
-	shown := text
+	// Text that looks like one of the display's own markers is escaped first, so a literal `<200 spaces>` (a shell
+	// redirect) or `[secret]` can't pass for one.
+	shown := lookalikeMarker.ReplaceAllStringFunc(text, func(m string) string {
+		if m[0] == '<' {
+			return "<U+003C>" + m[1:]
+		}
+		return "<U+005B>" + m[1:]
+	})
 	if hasSecret(text) {
+		text = shown
 		// The scanner gives no positions, and each scan costs tens of milliseconds, so only the
 		// words long enough to be a credential are checked one by one; a final scan of the whole
 		// text catches whatever that misses, and then nothing is sent.
@@ -228,8 +236,9 @@ func isSpace(w string) bool {
 }
 
 var (
-	blankLines = regexp.MustCompile(`\n[ \t\r]*(?:\n[ \t\r]*){2,}\n`)
-	blankRun   = regexp.MustCompile(`[ \t]{20,}`)
+	lookalikeMarker = regexp.MustCompile(`<(?:U\+[0-9A-Fa-f]+|\d+ (?:spaces|blank lines))>|\[secret\]`)
+	blankLines      = regexp.MustCompile(`\n[ \t\r]*(?:\n[ \t\r]*){2,}\n`)
+	blankRun        = regexp.MustCompile(`[ \t]{20,}`)
 )
 
 const (

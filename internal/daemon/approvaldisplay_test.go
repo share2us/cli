@@ -354,3 +354,18 @@ func TestRoundFourGrantAndMaskGaps(t *testing.T) {
 		t.Fatalf("exec= hidden inside the mask: %q", got)
 	}
 }
+
+// Review round 6 of #204: literal text shaped like a display marker is escaped.
+func TestLiteralMarkersAreEscaped(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"sh <200 spaces>":    "sh <U+003C>200 spaces>",
+		"echo <U+202E>":      "echo <U+003C>U+202E>",
+		"echo [secret] x":    "echo <U+005B>secret] x",
+		"cat < in.txt":       "cat < in.txt",
+		"ls <2 blank lines>": "ls <U+003C>2 blank lines>",
+	} {
+		if got, why := actionDisplay(cmd); why != "" || got != want {
+			t.Errorf("%q shown as %q (%s), want %q", cmd, got, why, want)
+		}
+	}
+}

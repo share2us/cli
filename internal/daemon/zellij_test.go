@@ -33,10 +33,6 @@ type fakeZellij struct {
 	// newPaneForce makes NewCommandPane answer with this pane id instead of the new one's.
 	newPaneForce string
 	closed       []string
-	// escErr makes the Esc key fail (a window Share2Us can't reach to interrupt).
-	escErr error
-	// enterErr makes Enter report an error (send-keys failed, or seemed to).
-	enterErr error
 }
 
 // liveInput is a tiny model of Claude's input box for tests that depend on what the daemon
@@ -102,9 +98,6 @@ func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {
 func (f *fakeZellij) Enter(context.Context, string, string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.enterErr != nil {
-		return f.enterErr
-	}
 	if f.live != nil {
 		f.live.text = "" // submitted (queued behind the turn when busy)
 	}
@@ -120,9 +113,6 @@ func (f *fakeZellij) enters() int {
 func (f *fakeZellij) Key(_ context.Context, _, _, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if key == "Esc" && f.escErr != nil {
-		return f.escErr
-	}
 	f.keys = append(f.keys, key)
 	if f.live != nil {
 		switch key {

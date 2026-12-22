@@ -85,49 +85,30 @@ func typedTurnStarted(session, request string) bool {
 // Claude Code and Codex interrupt a turn (two would open Claude's rewind menu). A hop still
 // queued behind the owner's own turn is never interrupted early (that would stop the owner's
 // work): it is watched and interrupted as soon as it starts.
-//
-// It reports whether the hop is over: interrupted, or its turn ended. When the Escape could not
-// reach the window, or the hop had not started when watching stopped, it may still run, so its
-// typed guard is kept (the caller keeps the request guarded) and false is returned.
-func (rt *Runtime) interruptTypedTurn(ctx context.Context, deps Deps, session, request, zSession, zPane string) bool {
-	keep := false
-	defer func() {
-		if !keep {
-			_ = EndTypedGuard(session, request)
-		}
-	}()
+func (rt *Runtime) interruptTypedTurn(ctx context.Context, deps Deps, session, request, zSession, zPane string) {
+	defer func() { _ = EndTypedGuard(session, request) }()
 	deadline := time.Now().Add(injectHoldMax)
 	t := time.NewTicker(startPoll)
 	defer t.Stop()
 	for {
 		if TypedGuardRequest(session) != request {
-			return true // the turn ended or the window closed
+			return // the turn ended or the window closed
 		}
 		if typedTurnStarted(session, request) {
 			if rt.pressEscape(ctx, session, zSession, zPane) {
 				deps.logf("agent-bridge: interrupted cancelled hop %s in session %s", request, session)
-				return true
+			} else {
+				deps.logf("agent-bridge: cancelled hop %s: no way to reach the window of session %s", request, session)
 			}
-			deps.logf("agent-bridge: cancelled hop %s: no way to reach the window of session %s; it stays guarded until its turn ends", request, session)
-			keep = true
-			return false
+			return
 		}
-		// Not started yet, and we stop watching (the daemon is stopping, or the hold ran out): the prompt may still be
-		// submitted later, so it stays guarded (the orphan check clears a marker nobody holds any more).
 		if time.Now().After(deadline) {
-			keep = true
-			return false
+			return
 		}
 		select {
 		case <-ctx.Done():
-			keep = true
-			return false
+			return
 		case <-t.C:
 		}
 	}
-}
-
-// cancelledButRunningNote is what the owner is told when a cancelled task could not be interrupted.
-func cancelledButRunningNote(tool string) string {
-	return "A task in your " + tool + " window was cancelled by its sender, but Share2Us could not interrupt it. It stays read-only until that turn ends; press Esc there to stop it."
 }
