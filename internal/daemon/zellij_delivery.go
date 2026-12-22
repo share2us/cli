@@ -181,7 +181,29 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		return false
 	}
 	rt.notify("Share2Us", fmt.Sprintf("A prompt reached your open %s input (%d/%d typed deliveries this hour)", req.Tool, count, typedDeliveryCap))
-	if !waitForPastedClaudeInput(ctx, z, pane, visible) {
+	verified, turnStarted := waitForPastedClaudeInput(ctx, z, pane, visible)
+	if !verified && turnStarted {
+		// A turn started between the idle check and Enter (the owner sent something meanwhile). Enter now would
+		// queue the hop behind that turn, and the guard would take the owner's turn for the hop's. Take the paste
+		// back out, put the owner's draft back, and wait for the window to be idle again.
+		if clearClaudeInput(ctx, z, pane) {
+			if stash != "" {
+				rt.putBackDraft(ctx, z, pane, req, stash)
+			}
+			rt.hub().withdraw(req.TargetSessionID, req.ID)
+			_ = EndTypedGuard(req.TargetSessionID, req.ID)
+			rt.hopNotStarted(deps, req, newly) // nothing reached Claude: it waits again
+			rt.noteTypedBlock(req.ID, "a turn started in that window just as it was typed; it is typed again once that turn ends")
+			return false
+		}
+		// The paste can't be taken back out: the running turn is the owner's until Claude submits the hop, so the
+		// guard is marked queued (TypedHopNotStarted) rather than applied to the owner's turn.
+		_ = beginTypedGuard(req.TargetSessionID, req.ID, session.PID, true)
+		if stash != "" {
+			rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and couldn't be put back. It is saved in "+draftStashPath(req.TargetSessionID)+".")
+		}
+	}
+	if !verified {
 		// Something changed after the empty-input check. Never press Enter and
 		// keep the guard active: the pasted remote text may still be submitted
 		// manually, and it must not run with the window's unrestricted policy.
@@ -261,24 +283,29 @@ func safeTerminalText(s string) (string, bool) {
 // only the first visible prefix, before Claude folds it into one [Pasted text]
 // marker. Give that render transition a short bound. Any unrelated owner text,
 // dialog, busy state, dump failure, or timeout still fails closed without Enter.
-func waitForPastedClaudeInput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, visible string) bool {
+//
+// turnStarted reports a turn that started since the first look while the input still holds just our paste: Enter
+// then would queue the hop behind that turn, so the caller takes the paste back out.
+func waitForPastedClaudeInput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, visible string) (verified, turnStarted bool) {
 	deadline := time.Now().Add(pasteVerifyWindow)
 	want := withoutWhitespace(visible)
 	for {
 		after, err := z.Dump(ctx, pane.Session, pane.Pane)
 		if err != nil {
-			return false
+			return false, false
 		}
 		state := parseClaudeScreen(after)
-		// A turn that started since the first look (the owner sent something meanwhile): Enter now would queue
-		// the hop behind it. Not verified, so the re-check watch presses Enter only once the window is idle.
-		if !state.Busy && pastedClaudeInput(after, visible) {
-			return true
-		}
 		got := withoutWhitespace(state.Input)
 		transitioning := state.InputEmpty || (got != "" && strings.HasPrefix(want, got))
+		ours := pastedClaudeInput(after, visible)
+		if state.Busy && !state.Dialog && (ours || transitioning) {
+			return false, true // only our text (or part of it) is in the input
+		}
+		if ours {
+			return true, false
+		}
 		if state.Busy || state.Dialog || !transitioning || !time.Now().Before(deadline) {
-			return false
+			return false, false
 		}
 		timer := time.NewTimer(pasteVerifyPoll)
 		select {
@@ -287,7 +314,7 @@ func waitForPastedClaudeInput(ctx context.Context, z zellijDriver, pane resolved
 			if !timer.Stop() {
 				<-timer.C
 			}
-			return false
+			return false, false
 		}
 	}
 }

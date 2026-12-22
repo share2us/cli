@@ -260,7 +260,7 @@ func TestPasteVerificationAllowsWrappedIntermediatePrefix(t *testing.T) {
 		claudeFixture("────────────────────────\n❯ [Share2Us] from device live-test, request\n  live-one-word:\n\n  ok\n────────────────────────"),
 	}}
 	pane := resolvedZellijPane{Session: "test", Pane: "1"}
-	if !waitForPastedClaudeInput(t.Context(), z, pane, visible) {
+	if ok, _ := waitForPastedClaudeInput(t.Context(), z, pane, visible); !ok {
 		t.Fatal("terminal wrapping made a valid intermediate paste fail verification")
 	}
 }

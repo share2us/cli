@@ -338,7 +338,7 @@ func TestLiveZellijOneWordPaste(t *testing.T) {
 	if err := z.Paste(t.Context(), session, paneID, visible); err != nil {
 		t.Fatal(err)
 	}
-	if !waitForPastedClaudeInput(t.Context(), z, pane, visible) {
+	if ok, _ := waitForPastedClaudeInput(t.Context(), z, pane, visible); !ok {
 		after, _ := z.Dump(t.Context(), session, paneID)
 		got := parseClaudeScreen(after)
 		t.Fatalf("one-word prompt was not verified in the real input: %+v normalized=%q want=%q", got, withoutWhitespace(got.Input), withoutWhitespace(visible))

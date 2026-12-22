@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -42,31 +43,49 @@ func TestBusyWindowIsNeverTypedInto(t *testing.T) {
 	}
 }
 
-// A turn that starts between the first look and Enter (the owner sent something meanwhile): Enter waits until
-// the window is idle again, so the hop never joins Claude's queue behind that turn.
-func TestTurnStartedBeforeEnterHoldsEnter(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	runtime, z, dir := typedRuntime(t)
-	z.live = &liveInput{}
-	z.onPaste = func() { z.mu.Lock(); z.live.busy = true; z.mu.Unlock() }
-	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
-		signedReq(t, clicore.AgentRequest{ID: "req-race", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
-	time.Sleep(300 * time.Millisecond)
-	if z.enters() != 0 {
-		t.Fatalf("Enter pressed while a turn ran (%d)", z.enters())
-	}
-	z.mu.Lock()
-	z.live.busy = false
-	z.mu.Unlock()
-	deadline := time.Now().Add(5 * time.Second)
-	for z.enters() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if z.enters() != 1 {
-		t.Fatalf("enter=%d, want one once idle", z.enters())
+// A turn that starts between the first look and Enter (the owner sent something meanwhile): the paste is taken
+// back out and the hop waits, so it never joins Claude's queue behind that turn or runs under the owner's turn's
+// guard. Once the window is idle it is typed again and sent once. A set-aside draft is put back each time.
+func TestTurnStartedBeforeEnterTakesThePasteBack(t *testing.T) {
+	for _, draft := range []string{"", "my half-written draft"} {
+		t.Run(fmt.Sprintf("draft=%q", draft), func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			oldP, oldS := injectHoldPoll, draftStaleAfter
+			injectHoldPoll, draftStaleAfter = time.Millisecond, 0
+			t.Cleanup(func() { injectHoldPoll, draftStaleAfter = oldP, oldS })
+			runtime, z, dir := typedRuntime(t)
+			z.live = &liveInput{text: draft}
+			first := true
+			z.onPaste = func() {
+				z.mu.Lock()
+				defer z.mu.Unlock()
+				if first && z.live.text != draft { // our prompt landed: a turn starts right then
+					first, z.live.busy = false, true
+				}
+			}
+			c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+				signedReq(t, clicore.AgentRequest{ID: "req-race", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+			waitForReport(t, c, "waiting", "a turn started in that window just as it was typed")
+			z.mu.Lock()
+			text, enters := z.live.text, z.entered
+			z.mu.Unlock()
+			if enters != 0 || text != draft {
+				t.Fatalf("after the turn started: enters %d, input %q, want 0 and the draft %q", enters, text, draft)
+			}
+			if TypedGuardRequest("win-1") == "req-race" {
+				t.Fatal("the hop's guard stayed on the owner's turn")
+			}
+			z.mu.Lock()
+			z.live.busy = false // the owner's turn ends
+			z.mu.Unlock()
+			waitForReport(t, c, "running", "Delivered")
+			if z.enters() != 1 {
+				t.Fatalf("enter=%d, want one once idle", z.enters())
+			}
+		})
 	}
 }
 
