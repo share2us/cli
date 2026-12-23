@@ -33,6 +33,7 @@ import (
 	"io"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -138,7 +139,7 @@ var ErrClosed = errors.New("the hosted session has ended")
 type Session struct {
 	cfg     Config
 	cmd     *exec.Cmd
-	stdin   io.WriteCloser
+	out     *writer
 	done    chan struct{}
 	ctx     context.Context
 	stop    context.CancelFunc
@@ -147,15 +148,17 @@ type Session struct {
 	mu        sync.Mutex
 	sessionID string
 	queue     []Turn
-	// current is the prompt written to the agent and not yet completed. At most one is
+	// current is the prompt written to the agent and not yet ended. At most one is
 	// outstanding, and it is written only while the agent is idle.
 	current    *Turn
 	curStarted bool    // its lifecycle "started" (or, without lifecycle events, its init) was seen
 	curInit    bool    // its own init was seen
-	curResult  *header // the result that answered it, waiting for its "completed"
+	curResult  *header // the result that answered it, waiting for its lifecycle end
 	curGuarded bool    // whether the guard applied when that result came
+	curEnded   string  // its lifecycle end state, when it came before the result
 	// agent is a turn the agent started by itself and is running.
-	agent *Turn
+	agent        *Turn
+	agentInitSeq uint64 // the seq of the init that started it
 	// busy is true between one of the agent's inits and its result.
 	busy bool
 	// lifecycle is true once the agent has sent a command_lifecycle event.
@@ -180,8 +183,8 @@ type Session struct {
 	history  []Event
 	subs     map[*Subscription]struct{}
 	controls map[string]chan controlReply
-	// writeMu orders writes to the agent. Lock order: mu, then writeMu.
-	writeMu sync.Mutex
+	// asks are the agent's control requests being answered, by request id.
+	asks map[string]context.CancelFunc
 }
 
 type task struct {
@@ -225,16 +228,23 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 		stop()
 		return nil, fmt.Errorf("start %s: %w", cfg.Command, err)
 	}
-	s := &Session{
-		cfg: cfg, cmd: cmd, stdin: stdin, done: make(chan struct{}), ctx: runCtx, stop: stop,
+	s := newSession(cfg, runCtx, stop)
+	s.cmd = cmd
+	s.out = newWriter(stdin, stop)
+	go s.read(stdout)
+	return s, nil
+}
+
+func newSession(cfg Config, ctx context.Context, stop context.CancelFunc) *Session {
+	return &Session{
+		cfg: cfg, done: make(chan struct{}), ctx: ctx, stop: stop,
 		results:   newResultQueue(cfg.OnResult),
 		sessionID: cfg.SessionID,
 		subs:      map[*Subscription]struct{}{},
 		controls:  map[string]chan controlReply{},
+		asks:      map[string]context.CancelFunc{},
 		tasks:     map[string]task{},
 	}
-	go s.read(stdout)
-	return s, nil
 }
 
 // SessionID is the agent's session id, known after the first turn starts (or the one
@@ -255,21 +265,26 @@ func (s *Session) Err() error {
 	return s.exitErr
 }
 
+// ErrEmptyPrompt is returned for a prompt with nothing in it.
+var ErrEmptyPrompt = errors.New("the prompt is empty")
+
 // Enqueue adds a turn at the end of the queue and returns it with its id. It is sent
-// to the agent as soon as the agent is idle and the turns before it have completed.
+// to the agent as soon as the agent is idle and the turns before it have ended.
 func (s *Session) Enqueue(owner Owner, prompt string) (Turn, error) {
+	if strings.TrimSpace(prompt) == "" {
+		return Turn{}, ErrEmptyPrompt
+	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closedLocked() {
-		s.mu.Unlock()
 		return Turn{}, ErrClosed
 	}
 	s.nextTurn++
 	t := Turn{ID: "t" + strconv.FormatUint(s.nextTurn, 10), UUID: newUUID(), Owner: owner, Prompt: prompt,
 		Queued: time.Now().UTC()}
 	s.queue = append(s.queue, t)
-	send := s.dispatchLocked()
-	s.mu.Unlock()
-	return t, send()
+	s.dispatchLocked()
+	return t, nil
 }
 
 // Withdraw removes a queued turn that has not been sent. It reports false when the turn
@@ -287,7 +302,7 @@ func (s *Session) Withdraw(turnID string) bool {
 }
 
 // Current is the running turn, if any: the one the agent started by itself, or else
-// the prompt sent to it.
+// the prompt sent to it once the agent has started on it.
 func (s *Session) Current() (Turn, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -311,9 +326,9 @@ func (s *Session) runningLocked() *Turn {
 
 // Guard is the running turn and whether the read-only guard applies to it. It fails
 // closed: a turn is guarded when its owner is, when the prompt sent is a guarded one,
-// when a guarded turn's task is still open (its notification could be taken into this
-// turn), or when such a task has just finished. With no turn running it reports the
-// guard the next agent-started turn would get.
+// when a guarded turn's background task is still open (its notification could be taken
+// into this turn), or when such a task has just finished. With no turn running it
+// reports the guard the next agent-started turn would get.
 func (s *Session) Guard() (Turn, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -341,7 +356,7 @@ func (s *Session) guardOwnerLocked() (Owner, bool) {
 		return *s.woken, true
 	}
 	for _, tk := range s.tasks {
-		if tk.owner.Guarded() {
+		if tk.owner.Guarded() && (tk.background || s.busy) {
 			return tk.owner, true
 		}
 	}
@@ -371,10 +386,9 @@ func (s *Session) Queued() []Turn {
 // Interrupt stops the running turn. It returns once the agent has acknowledged the
 // request; the turn's result follows. It reports false when no turn was running.
 //
-// The request is written before any later prompt can be: the running turn is chosen
-// and the write slot taken under the same lock, so a turn that ends meanwhile cannot
-// be followed by the next prompt ahead of the interrupt, which then finds Claude idle
-// and does nothing.
+// The request is queued for writing under the same lock that chooses the turn and
+// sends prompts, so a turn that ends meanwhile cannot be followed by the next prompt
+// ahead of the interrupt, which then finds Claude idle and does nothing.
 func (s *Session) Interrupt(ctx context.Context) (bool, error) {
 	s.mu.Lock()
 	t := s.runningLocked()
@@ -383,78 +397,62 @@ func (s *Session) Interrupt(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	s.interrupted = t.ID
-	id, ch := s.registerControlLocked()
-	s.writeMu.Lock()
-	s.mu.Unlock()
-	err := s.writeHeld(map[string]any{"type": "control_request", "request_id": id,
-		"request": map[string]any{"subtype": "interrupt"}})
-	s.writeMu.Unlock()
-	if err != nil {
-		s.dropControl(id)
-		return true, err
-	}
-	_, err = s.awaitControl(ctx, id, ch)
-	return true, err
-}
-
-type controlReply struct {
-	Subtype  string          `json:"subtype"`
-	Response json.RawMessage `json:"response"`
-	Error    string          `json:"error"`
-}
-
-func (s *Session) registerControlLocked() (string, chan controlReply) {
 	s.nextCtl++
 	id := "s2u-" + strconv.FormatUint(s.nextCtl, 10)
 	ch := make(chan controlReply, 1)
 	s.controls[id] = ch
-	return id, ch
-}
-
-func (s *Session) dropControl(id string) {
-	s.mu.Lock()
-	delete(s.controls, id)
+	s.out.send(map[string]any{"type": "control_request", "request_id": id,
+		"request": map[string]any{"subtype": "interrupt"}})
 	s.mu.Unlock()
-}
-
-func (s *Session) awaitControl(ctx context.Context, id string, ch chan controlReply) (json.RawMessage, error) {
-	defer s.dropControl(id)
+	defer func() {
+		s.mu.Lock()
+		delete(s.controls, id)
+		s.mu.Unlock()
+	}()
 	select {
 	case r := <-ch:
 		if r.Subtype == "error" {
 			if r.Error == "" {
 				r.Error = "refused"
 			}
-			return nil, fmt.Errorf("the agent refused the request: %s", r.Error)
+			return true, fmt.Errorf("the agent refused to interrupt: %s", r.Error)
 		}
-		return r.Response, nil
+		return true, nil
 	case <-s.done:
-		return nil, ErrClosed
+		return true, ErrClosed
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return true, ctx.Err()
 	}
 }
 
-// answerControl replies to a control request the agent sent.
-func (s *Session) answerControl(id, subtype string, request json.RawMessage) {
+// answerControl replies to a control request the agent sent, unless the agent has
+// withdrawn it meanwhile.
+func (s *Session) answerControl(ctx context.Context, id, subtype string, request json.RawMessage) {
 	var resp map[string]any
 	if s.cfg.OnControl == nil {
 		resp = map[string]any{"subtype": "error", "request_id": id,
 			"error": "this Share2Us host does not answer " + subtype + " requests"}
-	} else if v, err := s.cfg.OnControl(s.ctx, subtype, request); err != nil {
+	} else if v, err := s.cfg.OnControl(ctx, subtype, request); err != nil {
 		resp = map[string]any{"subtype": "error", "request_id": id, "error": err.Error()}
 	} else {
 		resp = map[string]any{"subtype": "success", "request_id": id, "response": v}
 	}
-	_ = s.write(map[string]any{"type": "control_response", "response": resp})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cancel, open := s.asks[id]
+	if !open {
+		return // withdrawn (control_cancel_request) or the session ended
+	}
+	delete(s.asks, id)
+	cancel()
+	s.out.send(map[string]any{"type": "control_response", "response": resp})
 }
 
-// Close ends the session: stdin is closed so the agent finishes, and the process is
-// killed if it has not exited after grace.
+// Close ends the session: stdin is closed once queued lines are written, and the
+// process is killed if it has not exited after grace. It takes no lock, so it works
+// even when the agent has stopped reading.
 func (s *Session) Close(grace time.Duration) error {
-	s.writeMu.Lock()
-	_ = s.stdin.Close()
-	s.writeMu.Unlock()
+	s.out.closeInput()
 	select {
 	case <-s.done:
 	case <-time.After(grace):
@@ -473,64 +471,21 @@ func (s *Session) closedLocked() bool {
 	}
 }
 
-// dispatchLocked makes the next queued turn the outstanding one when the agent is idle
-// and none is outstanding, and returns the write that sends it, to be called after s.mu
-// is released: a large prompt must not hold the lock the output reader needs. If the
-// write fails the process is going away, and its exit ends the turn.
-func (s *Session) dispatchLocked() func() error {
+// dispatchLocked sends the next queued turn when the agent is idle and no prompt is
+// outstanding. The write itself happens on the writer goroutine.
+func (s *Session) dispatchLocked() {
 	if s.current != nil || s.agent != nil || s.busy || len(s.queue) == 0 || s.closedLocked() {
-		return func() error { return nil }
+		return
 	}
 	t := s.queue[0]
 	s.queue = s.queue[1:]
 	t.Started = time.Now().UTC()
 	s.current = &t
-	s.curStarted, s.curInit, s.curResult = false, false, nil
+	s.curStarted, s.curInit, s.curResult, s.curEnded = false, false, nil, ""
 	owner := t.Owner
 	s.last = &owner
-	msg := map[string]any{"type": "user", "uuid": t.UUID,
-		"message": map[string]any{"role": "user", "content": t.Prompt}}
-	return func() error { return s.write(msg) }
-}
-
-func (s *Session) write(v any) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.writeHeld(v)
-}
-
-// writeHeld writes one line; the caller holds writeMu.
-func (s *Session) writeHeld(v any) error {
-	line, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	if _, err := s.stdin.Write(append(line, '\n')); err != nil {
-		return fmt.Errorf("write to the hosted session: %w", err)
-	}
-	return nil
-}
-
-type header struct {
-	Type        string `json:"type"`
-	Subtype     string `json:"subtype"`
-	SessionID   string `json:"session_id"`
-	IsError     bool   `json:"is_error"`
-	Result      string `json:"result"`
-	TaskID      string `json:"task_id"`
-	CommandUUID string `json:"command_uuid"`
-	State       string `json:"state"`
-	RequestID   string `json:"request_id"`
-	Request     struct {
-		Subtype string `json:"subtype"`
-	} `json:"request"`
-	Response struct {
-		controlReply
-		RequestID string `json:"request_id"`
-	} `json:"response"`
-	Tasks []struct {
-		TaskID string `json:"task_id"`
-	} `json:"tasks"`
+	s.out.send(map[string]any{"type": "user", "uuid": t.UUID,
+		"message": map[string]any{"role": "user", "content": t.Prompt}})
 }
 
 func (s *Session) read(stdout io.Reader) {
@@ -538,11 +493,9 @@ func (s *Session) read(stdout io.Reader) {
 	sc.Buffer(make([]byte, 0, 64*1024), s.cfg.MaxLine)
 	for sc.Scan() {
 		line := append([]byte(nil), sc.Bytes()...)
-		var h header
-		if json.Unmarshal(line, &h) != nil || h.Type == "" {
-			continue // not a stream-json event (a stray log line)
-		}
-		s.handle(h, line)
+		if h, ok := parseHeader(line); ok {
+			s.handle(h, line)
+		} // else not a stream-json event (a stray log line)
 	}
 	readErr := sc.Err()
 	if readErr != nil {
@@ -556,33 +509,39 @@ func (s *Session) read(stdout io.Reader) {
 	case err == nil:
 		err = ErrClosed
 	}
+	s.ended(err)
+}
+
+// ended finishes every turn and subscription once the process has exited.
+func (s *Session) ended(err error) {
 	s.mu.Lock()
 	s.exitErr = err
-	var ended []Result
 	now := time.Now().UTC()
 	for _, t := range []*Turn{s.agent, s.current} {
 		if t != nil {
 			done := *t
 			done.Finished = now
-			ended = append(ended, Result{Turn: done, Subtype: "exited", IsError: true,
+			s.results.push(Result{Turn: done, Subtype: "exited", IsError: true,
 				Text: "the agent process exited: " + err.Error(), SessionID: s.sessionID,
 				Interrupted: s.interrupted == t.ID, Guarded: s.guardedLocked()})
 		}
 	}
 	for _, t := range s.queue {
-		ended = append(ended, Result{Turn: t, Subtype: "exited", IsError: true,
+		s.results.push(Result{Turn: t, Subtype: "exited", IsError: true,
 			Text: "the agent process exited before this prompt was sent: " + err.Error(), SessionID: s.sessionID,
 			Guarded: t.Owner.Guarded()})
 	}
 	s.agent, s.current, s.queue = nil, nil, nil
+	for id, cancel := range s.asks {
+		cancel()
+		delete(s.asks, id)
+	}
 	subs := s.subs
 	s.subs = map[*Subscription]struct{}{}
-	for _, r := range ended {
-		s.results.push(r)
-	}
 	close(s.done)
 	s.mu.Unlock()
 	s.results.close()
+	s.out.closeInput()
 	for sub := range subs {
 		sub.close()
 	}
@@ -591,31 +550,35 @@ func (s *Session) read(stdout io.Reader) {
 
 func (s *Session) handle(h header, line []byte) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if h.SessionID != "" {
 		s.sessionID = h.SessionID
 	}
 	switch h.Type {
 	case "control_response":
-		if ch, ok := s.controls[h.Response.RequestID]; ok {
-			ch <- h.Response.controlReply
-		}
-		s.mu.Unlock()
-		return
-	case "control_request":
-		go s.answerControl(h.RequestID, h.Request.Subtype, line)
-	case "command_lifecycle":
-		s.lifecycle = true
-		if s.current != nil && h.CommandUUID == s.current.UUID {
-			switch h.State {
-			case "queued":
-			case "started":
-				s.curStarted = true
+		if ch, ok := s.controls[h.ReplyID]; ok {
+			delete(s.controls, h.ReplyID) // a second response for the id is ignored
+			select {
+			case ch <- h.Reply:
 			default:
-				// completed, cancelled (after an interrupt), or a state this version does
-				// not know: the prompt is over either way.
-				s.finishCurrentLocked()
 			}
 		}
+		return
+	case "control_request":
+		if h.RequestID != "" {
+			if _, dup := s.asks[h.RequestID]; !dup {
+				ctx, cancel := context.WithCancel(s.ctx)
+				s.asks[h.RequestID] = cancel
+				go s.answerControl(ctx, h.RequestID, h.ReqSubtype, json.RawMessage(line))
+			}
+		}
+	case "control_cancel_request":
+		if cancel, ok := s.asks[h.RequestID]; ok {
+			delete(s.asks, h.RequestID)
+			cancel()
+		}
+	case "command_lifecycle":
+		s.lifecycleLocked(h)
 	case "system":
 		s.systemLocked(h)
 	}
@@ -638,9 +601,34 @@ func (s *Session) handle(h header, line []byte) {
 	if h.Type == "result" {
 		s.resultLocked(h)
 	}
-	send := s.dispatchLocked()
-	s.mu.Unlock()
-	_ = send() // a failed write surfaces as the process exiting
+	s.dispatchLocked()
+}
+
+func (s *Session) lifecycleLocked(h header) {
+	s.lifecycle = true
+	if s.current == nil || h.CommandUUID != s.current.UUID {
+		return
+	}
+	switch h.State {
+	case "queued":
+	case "started":
+		s.curStarted = true
+		if s.agent != nil && !s.curInit && s.agentInitSeq == s.seq {
+			// The init just before was this prompt's, sent ahead of its "started": not a
+			// turn the agent started by itself.
+			s.agent = nil
+			s.curInit = true
+		}
+	default:
+		// completed, cancelled (after an interrupt), or a state this version does not
+		// know: the prompt is over. Its result comes first (Claude Code 2.1.357); if it
+		// has not come and a turn is still running, wait for that turn's result.
+		if s.curResult == nil && s.busy {
+			s.curEnded = h.State
+			return
+		}
+		s.finishCurrentLocked(h.State)
+	}
 }
 
 func (s *Session) systemLocked(h header) {
@@ -656,32 +644,29 @@ func (s *Session) systemLocked(h header) {
 		if s.agent == nil {
 			// A turn the agent started by itself. It runs under the guard of the task
 			// whose end woke it, else of the last prompt sent.
-			inherit := s.last
-			if s.woken != nil {
-				inherit = s.woken
-			}
-			s.nextTurn++
-			now := time.Now().UTC()
-			s.agent = &Turn{ID: "t" + strconv.FormatUint(s.nextTurn, 10),
-				Owner: Owner{Kind: OwnerAgent, Inherited: inherit}, Queued: now, Started: now}
+			s.agent = s.agentTurnLocked()
+			s.agentInitSeq = s.seq + 1
 		}
 	case "task_started":
 		if h.TaskID != "" {
 			o, _ := s.guardOwnerLocked()
-			s.tasks[h.TaskID] = task{owner: o, background: s.tasks[h.TaskID].background}
+			s.tasks[h.TaskID] = task{owner: o, background: h.IsBackgrounded || s.tasks[h.TaskID].background}
 		}
 	case "task_notification":
 		s.taskEndedLocked(h.TaskID)
 	case "background_tasks_changed":
+		if !h.tasksSet {
+			return
+		}
 		open := map[string]bool{}
-		for _, t := range h.Tasks {
-			open[t.TaskID] = true
-			if tk, ok := s.tasks[t.TaskID]; ok {
+		for _, id := range h.Tasks {
+			open[id] = true
+			if tk, ok := s.tasks[id]; ok {
 				tk.background = true
-				s.tasks[t.TaskID] = tk
-			} else if t.TaskID != "" {
+				s.tasks[id] = tk
+			} else {
 				o, _ := s.guardOwnerLocked()
-				s.tasks[t.TaskID] = task{owner: o, background: true}
+				s.tasks[id] = task{owner: o, background: true}
 			}
 		}
 		for id, tk := range s.tasks {
@@ -692,13 +677,27 @@ func (s *Session) systemLocked(h header) {
 	}
 }
 
+func (s *Session) agentTurnLocked() *Turn {
+	inherit := s.last
+	if s.woken != nil {
+		inherit = s.woken
+	}
+	s.nextTurn++
+	now := time.Now().UTC()
+	return &Turn{ID: "t" + strconv.FormatUint(s.nextTurn, 10), Owner: Owner{Kind: OwnerAgent, Inherited: inherit},
+		Queued: now, Started: now}
+}
+
+// taskEndedLocked forgets an ended task. Only a background task (or one that ends
+// while the agent is idle) wakes the agent: a foreground tool ending inside its own
+// turn wakes nothing.
 func (s *Session) taskEndedLocked(id string) {
 	tk, ok := s.tasks[id]
 	if !ok {
 		return
 	}
 	delete(s.tasks, id)
-	if tk.owner.Guarded() {
+	if tk.owner.Guarded() && (tk.background || !s.busy) {
 		o := tk.owner
 		s.woken, s.wokenSeq = &o, s.seq+1 // the seq this event gets
 	}
@@ -706,18 +705,17 @@ func (s *Session) taskEndedLocked(id string) {
 
 func (s *Session) resultLocked(h header) {
 	s.busy = false
+	// A task still open when its turn ends runs in the background from now on.
+	for id, tk := range s.tasks {
+		tk.background = true
+		s.tasks[id] = tk
+	}
 	ours := s.current != nil && s.curStarted
 	if s.agent != nil || !ours {
 		// The agent's own turn ended (or a result no prompt explains: treated the same).
 		t := s.agent
 		if t == nil {
-			inherit := s.last
-			if s.woken != nil {
-				inherit = s.woken
-			}
-			s.nextTurn++
-			t = &Turn{ID: "t" + strconv.FormatUint(s.nextTurn, 10), Owner: Owner{Kind: OwnerAgent, Inherited: inherit},
-				Queued: time.Now().UTC(), Started: time.Now().UTC()}
+			t = s.agentTurnLocked()
 		}
 		s.endLocked(*t, h, s.guardedLocked())
 		s.agent = nil
@@ -725,27 +723,36 @@ func (s *Session) resultLocked(h header) {
 	if ours {
 		hh := h
 		s.curResult, s.curGuarded = &hh, s.guardedLocked()
-		if !s.lifecycle {
-			s.finishCurrentLocked()
+		if !s.lifecycle || s.curEnded != "" {
+			s.finishCurrentLocked(s.curEnded)
 		}
+	} else if s.current != nil && s.curEnded != "" {
+		// The prompt ended (cancelled while queued) during the agent's own turn.
+		s.finishCurrentLocked(s.curEnded)
 	}
 	if s.woken != nil && s.turnSeq >= s.wokenSeq {
 		s.woken = nil
 	}
 }
 
-// finishCurrentLocked ends the outstanding prompt with the result that answered it.
-func (s *Session) finishCurrentLocked() {
+// finishCurrentLocked ends the outstanding prompt with the result that answered it, or,
+// when none did, with its lifecycle end state.
+func (s *Session) finishCurrentLocked(state string) {
 	if s.current == nil {
 		return
 	}
-	h := header{Subtype: "success"}
 	guarded := s.guardedLocked()
+	var h header
 	if s.curResult != nil {
 		h, guarded = *s.curResult, guarded || s.curGuarded
+	} else {
+		if state == "" {
+			state = "completed"
+		}
+		h = header{Subtype: state, IsError: state != "completed"}
 	}
 	s.endLocked(*s.current, h, guarded)
-	s.current, s.curResult = nil, nil
+	s.current, s.curResult, s.curEnded = nil, nil, ""
 	s.curStarted, s.curInit = false, false
 }
 
@@ -802,62 +809,6 @@ func (sub *Subscription) offer(ev Event) bool {
 }
 
 func (sub *Subscription) close() { sub.once.Do(func() { close(sub.ch) }) }
-
-// resultQueue hands results to OnResult in order, on its own goroutine, so a callback
-// that calls back into the session cannot stall the output reader.
-type resultQueue struct {
-	mu     sync.Mutex
-	items  []Result
-	closed bool
-	wake   chan struct{}
-}
-
-func newResultQueue(fn func(Result)) *resultQueue {
-	q := &resultQueue{wake: make(chan struct{}, 1)}
-	go func() {
-		for range q.wake {
-			for {
-				q.mu.Lock()
-				if len(q.items) == 0 {
-					closed := q.closed
-					q.mu.Unlock()
-					if closed {
-						return
-					}
-					break
-				}
-				r := q.items[0]
-				q.items = q.items[1:]
-				q.mu.Unlock()
-				if fn != nil {
-					fn(r)
-				}
-			}
-		}
-	}()
-	return q
-}
-
-func (q *resultQueue) push(r Result) {
-	q.mu.Lock()
-	q.items = append(q.items, r)
-	q.mu.Unlock()
-	q.signal()
-}
-
-func (q *resultQueue) close() {
-	q.mu.Lock()
-	q.closed = true
-	q.mu.Unlock()
-	q.signal()
-}
-
-func (q *resultQueue) signal() {
-	select {
-	case q.wake <- struct{}{}:
-	default:
-	}
-}
 
 func newUUID() string {
 	var b [16]byte

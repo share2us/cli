@@ -28,6 +28,10 @@ import (
 //	ASK      the agent asks the host can_use_tool and reports the answer
 //	BIG      the agent writes one 2 MiB line
 //	MIDTURN  the agent reports any prompt it was sent while the turn ran
+//	FG       a foreground tool starts and ends inside the turn
+//	DUP      as SLOW, and the interrupt is answered twice
+//	CANCEL   the agent asks can_use_tool, withdraws it, and reports any answer to it
+//	STALL    the agent stops reading its input after this turn
 func TestMain(m *testing.M) {
 	if os.Getenv("S2U_FAKE_AGENT") == "1" {
 		fakeAgent()
@@ -118,10 +122,35 @@ func fakeAgent() {
 		if strings.Contains(prompt, "EXIT") {
 			os.Exit(3)
 		}
+		if strings.Contains(prompt, "FG") {
+			emit(map[string]any{"type": "system", "subtype": "task_started", "task_id": "fg1", "is_backgrounded": false})
+			emit(map[string]any{"type": "system", "subtype": "task_notification", "task_id": "fg1", "status": "completed"})
+		}
+		cancelNote := ""
+		if strings.Contains(prompt, "CANCEL") {
+			emit(map[string]any{"type": "control_request", "request_id": "c2",
+				"request": map[string]any{"subtype": "can_use_tool", "tool_name": "Bash"}})
+			time.Sleep(100 * time.Millisecond)
+			emit(map[string]any{"type": "control_cancel_request", "request_id": "c2"})
+			deadline := time.After(400 * time.Millisecond)
+		watch:
+			for {
+				select {
+				case c := <-lines:
+					if c["type"] == "control_response" {
+						cancelNote = " | answered after the cancel"
+						continue
+					}
+					pending = append(pending, c)
+				case <-deadline:
+					break watch
+				}
+			}
+		}
 		if strings.Contains(prompt, "BIG") {
 			emit(map[string]any{"type": "assistant", "pad": strings.Repeat("x", 2<<20)})
 		}
-		text := "done: " + prompt
+		text := "done: " + prompt + cancelNote
 		if strings.Contains(prompt, "AUTO") || strings.Contains(prompt, "LOST") || strings.Contains(prompt, "FOLD") {
 			emit(map[string]any{"type": "system", "subtype": "background_tasks_changed",
 				"tasks": []any{map[string]any{"task_id": "bg1"}}})
@@ -141,9 +170,10 @@ func fakeAgent() {
 			}
 		}
 		interrupted := false
-		if strings.Contains(prompt, "SLOW") || strings.Contains(prompt, "STUBBORN") || strings.Contains(prompt, "MIDTURN") {
+		if strings.Contains(prompt, "SLOW") || strings.Contains(prompt, "STUBBORN") || strings.Contains(prompt, "MIDTURN") ||
+			strings.Contains(prompt, "DUP") {
 			deadline := time.After(200 * time.Millisecond)
-			if strings.Contains(prompt, "SLOW") {
+			if strings.Contains(prompt, "SLOW") || strings.Contains(prompt, "DUP") {
 				deadline = nil
 			}
 			var midturn []string
@@ -160,6 +190,10 @@ func fakeAgent() {
 							break wait
 						}
 						interruptReply(c, true)
+						if strings.Contains(prompt, "DUP") {
+							interruptReply(c, true)
+							interruptReply(c, true)
+						}
 						interrupted = true
 						break wait
 					}
@@ -236,6 +270,9 @@ func fakeAgent() {
 			lifecycle(u, "started")
 			emit(map[string]any{"type": "result", "subtype": "success", "is_error": false, "result": "folded"})
 			lifecycle(u, "completed")
+		}
+		if strings.Contains(prompt, "STALL") {
+			select {} // never reads again; killed by Close
 		}
 		if strings.Contains(prompt, "LOST") {
 			time.Sleep(100 * time.Millisecond)
@@ -510,12 +547,12 @@ func TestRecordedClaudeStreamParses(t *testing.T) {
 	}
 	var kinds []string
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		var h header
-		if err := json.Unmarshal([]byte(line), &h); err != nil {
-			t.Fatal(err)
+		h, ok := parseHeader([]byte(line))
+		if !ok {
+			t.Fatalf("unparsed: %s", line)
 		}
 		if h.Type == "system" && h.Subtype == "init" || h.Type == "result" || h.Type == "control_response" {
-			kinds = append(kinds, h.Type+"/"+h.Subtype+h.Response.RequestID)
+			kinds = append(kinds, h.Type+"/"+h.Subtype+h.ReplyID)
 		}
 	}
 	want := "system/init result/success system/init control_response/int-1 result/error_during_execution"
@@ -667,6 +704,190 @@ func TestForgetBackgroundLiftsAStuckGuard(t *testing.T) {
 	s.ForgetBackground()
 	if _, guarded := s.Guard(); guarded {
 		t.Fatal("guard still on after ForgetBackground")
+	}
+}
+
+func TestAForegroundToolInATaskTurnDoesNotGuardTheNextTurn(t *testing.T) {
+	s, r := start(t, Config{})
+	s.Enqueue(Owner{Kind: OwnerTask, RequestID: "req-9"}, "FG")
+	if res := r.next(t); !res.Guarded {
+		t.Fatalf("task turn %+v", res)
+	}
+	if _, guarded := s.Guard(); guarded {
+		t.Fatal("guarded while idle after a foreground tool")
+	}
+	if res := r.next2(t, s, owner, "next"); res.Guarded {
+		t.Fatalf("owner turn after a task's foreground tool is guarded: %+v", res)
+	}
+}
+
+// next2 queues a prompt and returns its result.
+func (r *results) next2(t *testing.T, s *Session, o Owner, prompt string) Result {
+	t.Helper()
+	turn, err := s.Enqueue(o, prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if res := r.next(t); res.Turn.ID == turn.ID {
+			return res
+		}
+	}
+}
+
+func TestAStuckAgentCanStillBeInspectedAndClosed(t *testing.T) {
+	s, r := start(t, Config{})
+	s.Enqueue(owner, "STALL")
+	// Far more than a pipe holds: its write blocks for good once the agent stops reading.
+	s.Enqueue(owner, strings.Repeat("y", 4<<20))
+	r.next(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.Guard()
+		s.Current()
+		s.Interrupt(context.Background()) // nothing runs: returns at once
+		s.Close(300 * time.Millisecond)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the session hung on an agent that stopped reading")
+	}
+	<-s.Done()
+}
+
+func TestADuplicateControlResponseIsIgnored(t *testing.T) {
+	s, r := start(t, Config{})
+	s.Enqueue(owner, "DUP")
+	waitFor(t, func() bool { _, ok := s.Current(); return ok })
+	if ok, err := s.Interrupt(context.Background()); !ok || err != nil {
+		t.Fatalf("interrupt %v %v", ok, err)
+	}
+	r.next(t)
+	if res := r.next2(t, s, owner, "after"); res.Text != "done: after" {
+		t.Fatalf("session stalled after duplicate responses: %+v", res)
+	}
+}
+
+func TestAWithdrawnControlRequestIsNotAnswered(t *testing.T) {
+	released := make(chan struct{})
+	s, r := start(t, Config{OnControl: func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
+		<-ctx.Done() // the owner has not decided; the agent withdraws the question
+		close(released)
+		return map[string]any{"behavior": "allow"}, nil
+	}})
+	s.Enqueue(owner, "CANCEL")
+	res := r.next(t)
+	if strings.Contains(res.Text, "answered after the cancel") {
+		t.Fatalf("a withdrawn request was answered: %q", res.Text)
+	}
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler's context was not cancelled by control_cancel_request")
+	}
+}
+
+func TestAnEmptyPromptIsRefused(t *testing.T) {
+	s, _ := start(t, Config{})
+	if _, err := s.Enqueue(owner, " \n\t"); err != ErrEmptyPrompt {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestHeaderToleratesUnexpectedFieldTypes(t *testing.T) {
+	h, ok := parseHeader([]byte(`{"type":"result","subtype":"success","result":{"parts":[1]},"is_error":"no","session_id":7}`))
+	if !ok || h.Type != "result" || h.Subtype != "success" || h.Result != `{"parts":[1]}` || h.IsError {
+		t.Fatalf("result header %+v", h)
+	}
+	h, ok = parseHeader([]byte(`{"type":"control_response","response":{"subtype":"error","request_id":"s2u-1","error":{"code":3}}}`))
+	if !ok || h.ReplyID != "s2u-1" || h.Reply.Subtype != "error" || h.Reply.Error != `{"code":3}` {
+		t.Fatalf("control header %+v", h)
+	}
+}
+
+// newTestSession is a session with no process, fed lines directly.
+func newTestSession(t *testing.T) (*Session, *results) {
+	t.Helper()
+	r := newResults()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s := newSession(Config{OnResult: r.add, History: 50}, ctx, cancel)
+	s.out = newWriter(nopWriteCloser{}, func() {})
+	return s, r
+}
+
+type nopWriteCloser struct{}
+
+func (nopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (nopWriteCloser) Close() error                { return nil }
+
+func feed(s *Session, lines ...string) {
+	for _, l := range lines {
+		if h, ok := parseHeader([]byte(l)); ok {
+			s.handle(h, []byte(l))
+		}
+	}
+}
+
+// The recorded Claude Code 2.1.357 transcript, replayed: a task's turn with a background
+// command, the agent's wake-up turn, then the owner's prompt sent before that wake-up
+// (as the host does when Claude is idle) and interrupted.
+func TestRecordedLifecycleTranscriptIsAttributedCorrectly(t *testing.T) {
+	raw, err := os.ReadFile("testdata/claude-2.1.357-lifecycle.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, r := newTestSession(t)
+	task := Owner{Kind: OwnerTask, RequestID: "req-10"}
+	t1, _ := s.Enqueue(task, "task")
+	s.mu.Lock()
+	s.current.UUID = "11111111-1111-4111-8111-111111111111"
+	s.mu.Unlock()
+	t2, _ := s.Enqueue(owner, "owner")
+	s.mu.Lock()
+	s.queue[0].UUID = "22222222-2222-4222-8222-222222222222"
+	s.mu.Unlock()
+	feed(s, strings.Split(strings.TrimSpace(string(raw)), "\n")...)
+	got := []Result{r.next(t), r.next(t), r.next(t)}
+	if got[0].Turn.ID != t1.ID || got[0].Subtype != "success" || !got[0].Guarded {
+		t.Fatalf("task turn %+v", got[0])
+	}
+	if a := got[1].Turn.Owner; a.Kind != OwnerAgent || a.Inherited == nil || a.Inherited.RequestID != "req-10" || !got[1].Guarded {
+		t.Fatalf("wake-up turn %+v", got[1])
+	}
+	if got[2].Turn.ID != t2.ID || got[2].Subtype != "error_during_execution" || got[2].Guarded {
+		t.Fatalf("owner turn %+v, want its own interrupted result, unguarded", got[2])
+	}
+	select {
+	case extra := <-r.ch:
+		t.Fatalf("extra result %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// Orders this Claude version does not use, handled anyway: the lifecycle end before the
+// result, and the prompt's init before its "started".
+func TestOtherEventOrdersAreAttributedCorrectly(t *testing.T) {
+	s, r := newTestSession(t)
+	t1, _ := s.Enqueue(owner, "one")
+	u := s.current.UUID
+	feed(s,
+		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"queued"}`,
+		`{"type":"system","subtype":"init"}`,
+		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"started"}`,
+		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"cancelled"}`,
+		`{"type":"result","subtype":"error_during_execution","is_error":true}`,
+	)
+	res := r.next(t)
+	if res.Turn.ID != t1.ID || res.Subtype != "error_during_execution" {
+		t.Fatalf("result %+v, want the prompt's own result", res)
+	}
+	select {
+	case extra := <-r.ch:
+		t.Fatalf("phantom turn %+v", extra)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
