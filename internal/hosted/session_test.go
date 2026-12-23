@@ -1145,6 +1145,127 @@ func TestAPromptStartedDuringAWakeUpTurnGetsItsOwnAnswer(t *testing.T) {
 	}
 }
 
+// lines written to the agent containing want.
+func countWritten(s *Session, want string) int {
+	rec := s.out.stdinForTest.(*recorder)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	n := 0
+	for _, l := range rec.lines {
+		if strings.Contains(l, want) {
+			n++
+		}
+	}
+	return n
+}
+
+// taskWithBackgroundWork runs a guarded task turn whose background command finishes
+// (task_notification) before the turn's lifecycle end, with the owner's prompt queued
+// meanwhile. It returns the owner's queued turn.
+func taskWithBackgroundWork(t *testing.T, s *Session, r *results) Turn {
+	t.Helper()
+	s.Enqueue(Owner{Kind: OwnerTask, RequestID: "req-13"}, "task")
+	u := s.current.UUID
+	feed(s, lc(u, "queued"), lc(u, "started"), initLine,
+		`{"type":"system","subtype":"task_started","task_id":"bg","is_backgrounded":true}`)
+	p, _ := s.Enqueue(owner, "OWNERPROMPT")
+	feed(s, `{"type":"result","subtype":"success","result":"started","user_message_uuids":["`+u+`"]}`,
+		`{"type":"system","subtype":"task_notification","task_id":"bg","status":"completed"}`,
+		lc(u, "completed"))
+	if res := r.next(t); !res.Guarded {
+		t.Fatalf("task turn %+v", res)
+	}
+	return p
+}
+
+// The owner's prompt must not run ahead of the agent's own turn for the task's
+// finished background work: that turn would then inherit the owner, unguarded.
+func TestPromptsWaitForTheWakeUpTurnOfAGuardedTask(t *testing.T) {
+	s, r := newTestSession(t)
+	p := taskWithBackgroundWork(t, s, r)
+	time.Sleep(50 * time.Millisecond)
+	if n := countWritten(s, "OWNERPROMPT"); n != 0 {
+		t.Fatal("the owner's prompt was sent before the agent started on the task's notification")
+	}
+	feed(s, initLine, `{"type":"result","subtype":"success","result":"wake","origin":{"kind":"task-notification"}}`)
+	wake := r.next(t)
+	if wake.Turn.Owner.Kind != OwnerAgent || !wake.Guarded || wake.Turn.Owner.Inherited == nil ||
+		wake.Turn.Owner.Inherited.RequestID != "req-13" {
+		t.Fatalf("wake-up turn %+v, want it under the task's guard", wake)
+	}
+	written(t, s, "OWNERPROMPT")
+	u := p.UUID
+	feed(s, lc(u, "queued"), lc(u, "started"), initLine,
+		`{"type":"result","subtype":"success","result":"mine","user_message_uuids":["`+u+`"]}`, lc(u, "completed"))
+	if res := r.next(t); res.Turn.ID != p.ID || res.Guarded {
+		t.Fatalf("owner turn %+v, want it unguarded after the wake-up", res)
+	}
+}
+
+// If the agent never starts on the notification, the hold runs out: the prompt sent
+// then may take it in, so it runs guarded, and the guard ends with it.
+func TestTheWakeUpHoldRunsOutAndThatPromptIsGuarded(t *testing.T) {
+	old := wakeHoldFor
+	wakeHoldFor = 200 * time.Millisecond
+	defer func() { wakeHoldFor = old }()
+	s, r := newTestSession(t)
+	p := taskWithBackgroundWork(t, s, r)
+	written(t, s, "OWNERPROMPT")
+	u := p.UUID
+	feed(s, lc(u, "queued"), lc(u, "started"), initLine,
+		`{"type":"result","subtype":"success","result":"mine","user_message_uuids":["`+u+`"]}`, lc(u, "completed"))
+	if res := r.next(t); res.Turn.ID != p.ID || !res.Guarded {
+		t.Fatalf("owner turn %+v, want it guarded", res)
+	}
+	if _, guarded := s.Guard(); guarded {
+		t.Fatal("guard stuck after the prompt that took in the notification")
+	}
+}
+
+// A prompt taken into the agent's turn has its answer; the agent's next turn, before
+// the prompt's lifecycle end, is tracked as the agent's own.
+func TestAnAgentTurnAfterAnAnsweredPromptIsTracked(t *testing.T) {
+	s, _ := newTestSession(t)
+	s.Enqueue(owner, "p")
+	u := s.current.UUID
+	feed(s, lc(u, "queued"), initLine, lc(u, "started"),
+		`{"type":"result","subtype":"success","result":"answer","user_message_uuids":["`+u+`"]}`, initLine)
+	cur, ok := s.Current()
+	if !ok || cur.Owner.Kind != OwnerAgent {
+		t.Fatalf("running turn %+v %v, want the agent's own", cur, ok)
+	}
+}
+
+// The task's background work finishes while the owner's own turn runs: that turn's
+// result does not end the guard, since the agent may still start a turn for it.
+func TestANotificationDuringAnotherTurnKeepsTheGuardForTheWakeUp(t *testing.T) {
+	s, r := newTestSession(t)
+	s.Enqueue(Owner{Kind: OwnerTask, RequestID: "req-14"}, "task")
+	u := s.current.UUID
+	feed(s, lc(u, "queued"), lc(u, "started"), initLine,
+		`{"type":"system","subtype":"task_started","task_id":"bg","is_backgrounded":true}`,
+		`{"type":"result","subtype":"success","result":"started","user_message_uuids":["`+u+`"]}`, lc(u, "completed"))
+	r.next(t)
+	p, _ := s.Enqueue(owner, "mine")
+	v := p.UUID
+	feed(s, lc(v, "queued"), lc(v, "started"), initLine,
+		`{"type":"system","subtype":"task_notification","task_id":"bg","status":"completed"}`,
+		`{"type":"result","subtype":"success","result":"mine","user_message_uuids":["`+v+`"]}`, lc(v, "completed"))
+	if res := r.next(t); !res.Guarded {
+		t.Fatalf("owner turn %+v, want it guarded (the notification came during it)", res)
+	}
+	if _, guarded := s.Guard(); !guarded {
+		t.Fatal("guard ended before the agent's turn for the task's notification")
+	}
+	feed(s, initLine, `{"type":"result","subtype":"success","result":"wake","origin":{"kind":"task-notification"}}`)
+	if wake := r.next(t); !wake.Guarded {
+		t.Fatalf("wake-up turn %+v ran unguarded", wake)
+	}
+	if _, guarded := s.Guard(); guarded {
+		t.Fatal("guard stuck after the wake-up turn")
+	}
+}
+
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
 	end := time.Now().Add(10 * time.Second)

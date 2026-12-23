@@ -29,6 +29,7 @@ type header struct {
 	Tasks          []string
 	tasksSet       bool
 	UserUUIDs      []string // result: the prompts it answers
+	Origin         string   // result: origin.kind, "task-notification" for a wake-up turn
 }
 
 type controlReply struct {
@@ -66,6 +67,9 @@ func parseHeader(line []byte) (header, bool) {
 	}
 	if req := object(top["request"]); req != nil {
 		h.ReqSubtype = str(req["subtype"])
+	}
+	if o := object(top["origin"]); o != nil {
+		h.Origin = str(o["kind"])
 	}
 	if resp := object(top["response"]); resp != nil {
 		h.ReplyID = str(resp["request_id"])

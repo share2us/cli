@@ -164,7 +164,6 @@ type Session struct {
 	busy bool
 	// lifecycle is true once the agent has sent a command_lifecycle event.
 	lifecycle bool
-	turnSeq   uint64 // the seq of the agent's current (or last) init
 	// lastStarted is the owner of the last turn that started (a prompt only sent has
 	// not), whose guard a turn the agent starts by itself inherits.
 	lastStarted *Owner
@@ -183,14 +182,22 @@ type Session struct {
 	// started after the notification.
 	woken    *Owner
 	wokenSeq uint64
-	exitErr  error
-	failure  error // why the session stopped the agent itself
-	seq      uint64
-	nextTurn uint64
-	nextCtl  uint64
-	history  []Event
-	subs     map[*Subscription]struct{}
-	controls map[string]chan controlReply
+	// wakeTurn is set while the agent's own turn that started after woken runs: its
+	// end is when the notification has been taken in. Until it starts, prompts are held
+	// (up to wakeHold), so none can run ahead of it and end the guard early.
+	wakeTurn     bool
+	wakeHold     time.Time
+	holdTimer    *time.Timer
+	curAfterHold bool // the outstanding prompt was sent while woken was set
+	wokenSilent  bool // woken came from a task that ended with no notification
+	exitErr      error
+	failure      error // why the session stopped the agent itself
+	seq          uint64
+	nextTurn     uint64
+	nextCtl      uint64
+	history      []Event
+	subs         map[*Subscription]struct{}
+	controls     map[string]chan controlReply
 	// asks are the agent's control requests being answered, by request id.
 	asks map[string]context.CancelFunc
 }
@@ -419,7 +426,8 @@ func (s *Session) ForgetBackground() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tasks = map[string]task{}
-	s.woken = nil
+	s.woken, s.wakeTurn = nil, false
+	s.dispatchLocked()
 }
 
 // Queued is a copy of the turns waiting to be sent, in order.
@@ -552,14 +560,34 @@ func (s *Session) dispatchLocked() {
 	if s.current != nil || s.agent != nil || s.busy || len(s.queue) == 0 || s.closedLocked() {
 		return
 	}
+	if s.woken != nil && !s.wakeTurn {
+		if wait := time.Until(s.wakeHold); wait > 0 {
+			// A guarded task's background work has just finished and the agent has not
+			// started on it yet: hold prompts until it does, or the hold runs out.
+			if s.holdTimer == nil {
+				s.holdTimer = time.AfterFunc(wait, func() {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					s.holdTimer = nil
+					s.dispatchLocked()
+				})
+			}
+			return
+		}
+	}
 	t := s.queue[0]
 	s.queue = s.queue[1:]
 	t.Started = time.Now().UTC()
 	s.current = &t
 	s.curStarted, s.curInit, s.curResult, s.curEnded = false, false, nil, ""
+	s.curAfterHold = s.woken != nil
 	s.out.send(map[string]any{"type": "user", "uuid": t.UUID,
 		"message": map[string]any{"role": "user", "content": t.Prompt}})
 }
+
+// wakeHoldFor is how long prompts are held for the agent to start on a guarded task's
+// finished background work. Claude Code 2.1.357 starts within milliseconds.
+var wakeHoldFor = 10 * time.Second
 
 // outputDrain is how long output is still read after the agent process exits.
 const outputDrain = 2 * time.Second
@@ -721,18 +749,17 @@ func (s *Session) systemLocked(h header) {
 	switch h.Subtype {
 	case "init":
 		s.busy = true
-		s.turnSeq = s.seq + 1 // the seq this event gets
 		// Only an init after the prompt's "started" is the prompt's: anything else is a
 		// turn the agent started by itself.
-		ours := s.current != nil && !s.curInit && s.curStarted
+		ours := s.current != nil && !s.curInit && s.curStarted && s.curResult == nil
 		if ours {
 			s.curInit = true
-			if !s.curStarted {
-				s.startedLocked()
-			}
 			return
 		}
 		if s.agent == nil {
+			if s.woken != nil {
+				s.wakeTurn = true // this turn takes in the finished task's notification
+			}
 			// A turn the agent started by itself. It runs under the guard of the task
 			// whose end woke it, else of the last prompt sent.
 			s.agent = s.agentTurnLocked()
@@ -749,7 +776,7 @@ func (s *Session) systemLocked(h header) {
 		o, _ := s.guardOwnerLocked()
 		s.tasks[id] = task{owner: o, background: h.IsBackgrounded || s.tasks[id].background}
 	case "task_notification":
-		s.taskEndedLocked(h.TaskID)
+		s.taskEndedLocked(h.TaskID, true)
 	case "background_tasks_changed":
 		if !h.tasksSet {
 			return
@@ -767,7 +794,7 @@ func (s *Session) systemLocked(h header) {
 		}
 		for id, tk := range s.tasks {
 			if !open[id] && (tk.background || !s.busy) {
-				s.taskEndedLocked(id)
+				s.taskEndedLocked(id, false)
 			}
 		}
 	}
@@ -787,7 +814,12 @@ func (s *Session) agentTurnLocked() *Turn {
 // taskEndedLocked forgets an ended task. Only a background task (or one that ends
 // while the agent is idle) wakes the agent: a foreground tool ending inside its own
 // turn wakes nothing.
-func (s *Session) taskEndedLocked(id string) {
+//
+// notified is whether Claude sent the task's notification, which makes it start a turn
+// to take it in; prompts are then held for that turn. A task that only dropped out of
+// background_tasks_changed may never wake the agent, so nothing is held for it: the
+// next prompt takes in its end, and runs guarded.
+func (s *Session) taskEndedLocked(id string, notified bool) {
 	tk, ok := s.tasks[id]
 	if !ok {
 		return
@@ -796,6 +828,10 @@ func (s *Session) taskEndedLocked(id string) {
 	if tk.owner.Guarded() && (tk.background || !s.busy) {
 		o := tk.owner
 		s.woken, s.wokenSeq = &o, s.seq+1 // the seq this event gets
+		s.wakeHold, s.wokenSilent = time.Time{}, !notified
+		if notified {
+			s.wakeHold = time.Now().Add(wakeHoldFor)
+		}
 	}
 }
 
@@ -840,9 +876,15 @@ func (s *Session) resultLocked(h header) {
 			s.finishCurrentLocked(s.curEnded)
 		}
 	}
-	if s.woken != nil && s.turnSeq >= s.wokenSeq {
+	// The finished task's notification has been taken in by: the agent's turn that
+	// started after it (whether or not a prompt joined it), a turn Claude marks as a
+	// task notification, or a prompt sent once the hold ran out (which ran guarded).
+	// A task that ended with no notification has nothing to take in: the turn that ran
+	// when its end was seen ran guarded, and that is all.
+	if s.woken != nil && (s.wakeTurn || h.Origin == "task-notification" || ours && s.curAfterHold || s.wokenSilent) {
 		s.woken = nil
 	}
+	s.wakeTurn = false
 }
 
 // finishCurrentLocked ends the outstanding prompt with the result that answered it, or,
