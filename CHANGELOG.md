@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261223073702] - 2026-12-23
+
 ### Security
 
 - Agents: a task delivered by typing is no longer typed into a Claude window while a turn is running there, even when force-sent. Claude queued it behind the running turn and gave it that turn's identity, so the owner's turn ending could lift the task's read-only guard and the task then ran unguarded. It now waits and is typed as soon as the window is idle. A draft in the input is set aside only in an idle window.
