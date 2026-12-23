@@ -33,8 +33,6 @@ type fakeZellij struct {
 	// newPaneForce makes NewCommandPane answer with this pane id instead of the new one's.
 	newPaneForce string
 	closed       []string
-	// stickyLast keeps returning the last screen instead of failing once the list is used up.
-	stickyLast bool
 }
 
 // liveInput is a tiny model of Claude's input box for tests that depend on what the daemon
@@ -76,9 +74,7 @@ func (f *fakeZellij) Dump(context.Context, string, string) (string, error) {
 		return "", errors.New("no screen")
 	}
 	s := f.screens[0]
-	if len(f.screens) > 1 || !f.stickyLast {
-		f.screens = f.screens[1:]
-	}
+	f.screens = f.screens[1:]
 	return s, nil
 }
 func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {
@@ -342,7 +338,7 @@ func TestLiveZellijOneWordPaste(t *testing.T) {
 	if err := z.Paste(t.Context(), session, paneID, visible); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := waitForPastedClaudeInput(t.Context(), z, pane, visible); !ok {
+	if !waitForPastedClaudeInput(t.Context(), z, pane, visible) {
 		after, _ := z.Dump(t.Context(), session, paneID)
 		got := parseClaudeScreen(after)
 		t.Fatalf("one-word prompt was not verified in the real input: %+v normalized=%q want=%q", got, withoutWhitespace(got.Input), withoutWhitespace(visible))

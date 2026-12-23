@@ -14,7 +14,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ### Security
 
-- Agents: a task delivered by typing is no longer typed into a Claude window while a turn is running there, even when force-sent. Claude queued it behind the running turn and gave it that turn's identity, so the owner's turn ending could lift the task's read-only guard and the task then ran unguarded. It now waits and is typed as soon as the window is idle. If a turn starts after the task is typed but before Enter (the owner sent something meanwhile), Enter waits until the window is idle, and the task's guard is kept apart from the owner's running turn. A draft in the input is still set aside only in an idle window; if a turn then starts before Enter, the owner is told where the set-aside text is saved.
+- Agents: a task delivered by typing is no longer typed into a Claude window while a turn is running there, even when force-sent. Claude queued it behind the running turn and gave it that turn's identity, so the owner's turn ending could lift the task's read-only guard and the task then ran unguarded. It now waits and is typed as soon as the window is idle. A draft in the input is set aside only in an idle window.
 
 ## [20261222081234] - 2026-12-22
 

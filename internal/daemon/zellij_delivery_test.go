@@ -27,7 +27,7 @@ func typedRuntime(t *testing.T, screens ...string) (*Runtime, *fakeZellij, strin
 	}
 	z := &fakeZellij{sessions: []string{"renamed"}, panes: map[string][]zellijPaneInfo{
 		"renamed": {{ID: 4, CWD: dir, Command: "claude --resume win-1", TabName: "agent"}},
-	}, screens: screens, stickyLast: true}
+	}, screens: screens}
 	runtime := rt()
 	runtime.zellij = z
 	runtime.processPane = func(int) *ZellijPane { return &ZellijPane{Session: "stale-name", Pane: "4"} }
@@ -260,7 +260,7 @@ func TestPasteVerificationAllowsWrappedIntermediatePrefix(t *testing.T) {
 		claudeFixture("────────────────────────\n❯ [Share2Us] from device live-test, request\n  live-one-word:\n\n  ok\n────────────────────────"),
 	}}
 	pane := resolvedZellijPane{Session: "test", Pane: "1"}
-	if ok, _ := waitForPastedClaudeInput(t.Context(), z, pane, visible); !ok {
+	if !waitForPastedClaudeInput(t.Context(), z, pane, visible) {
 		t.Fatal("terminal wrapping made a valid intermediate paste fail verification")
 	}
 }

@@ -181,11 +181,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		return false
 	}
 	rt.notify("Share2Us", fmt.Sprintf("A prompt reached your open %s input (%d/%d typed deliveries this hour)", req.Tool, count, typedDeliveryCap))
-	verified, turnStarted := waitForPastedClaudeInput(ctx, z, pane, visible)
-	if turnStarted {
-		rt.pasteBehindTurn(req, session.PID, stash, deps)
-	}
-	if !verified {
+	if !waitForPastedClaudeInput(ctx, z, pane, visible) {
 		// Something changed after the empty-input check. Never press Enter and
 		// keep the guard active: the pasted remote text may still be submitted
 		// manually, and it must not run with the window's unrestricted policy.
@@ -213,18 +209,6 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		rt.dropCancelledPaste(req, deps)
 		return true
 	}
-	// The report above is a network call: a turn may have started meanwhile. Enter now would queue the hop behind
-	// it, so look once more and leave the paste to the re-check watch (Enter only once idle) if so.
-	if last, derr := z.Dump(ctx, pane.Session, pane.Pane); derr != nil || parseClaudeScreen(last).Busy || !pastedClaudeInput(last, visible) {
-		if derr == nil && parseClaudeScreen(last).Busy {
-			rt.pasteBehindTurn(req, session.PID, stash, deps)
-		}
-		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
-			unverifiedPaste{visible: visible, allowEnter: true, current: func() (resolvedZellijPane, error) {
-				return resolveZellijPaneWith(ctx, z, binding, session, processPane)
-			}})
-		return true
-	}
 	err = z.Enter(ctx, pane.Session, pane.Pane)
 	if err == nil && force {
 		time.Sleep(forceSecondEnterAfter)
@@ -245,19 +229,6 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	}
 	rt.finishTypedInject(ctx, client, deps, req, shown, result, aborted, waited, pane)
 	return true
-}
-
-// pasteBehindTurn handles a turn that started after the hop was pasted (the owner sent something meanwhile). Enter
-// is not pressed; the re-check watch presses it once the window is idle. Until Claude submits the hop the running
-// turn is the owner's, so the guard is marked queued (TypedHopNotStarted) instead of applying to that turn. A draft
-// set aside for this paste can't be typed back while the paste is in the input: the owner is told where it is.
-func (rt *Runtime) pasteBehindTurn(req clicore.AgentRequest, pid int, stash string, deps Deps) {
-	if err := markTypedGuardQueued(req.TargetSessionID, req.ID, pid); err != nil {
-		deps.logf("agent-bridge: typed inject %s: could not mark its guard queued: %v", req.ID, err)
-	}
-	if stash != "" {
-		rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and couldn't be put back. It is saved in "+draftStashPath(req.TargetSessionID)+".")
-	}
 }
 
 // putBackDraft types the owner's set-aside draft back into the input. If that can't be done
@@ -290,27 +261,22 @@ func safeTerminalText(s string) (string, bool) {
 // only the first visible prefix, before Claude folds it into one [Pasted text]
 // marker. Give that render transition a short bound. Any unrelated owner text,
 // dialog, busy state, dump failure, or timeout still fails closed without Enter.
-//
-// turnStarted reports a turn that started since the first look: Enter then would queue the hop behind it.
-func waitForPastedClaudeInput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, visible string) (verified, turnStarted bool) {
+func waitForPastedClaudeInput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, visible string) bool {
 	deadline := time.Now().Add(pasteVerifyWindow)
 	want := withoutWhitespace(visible)
 	for {
 		after, err := z.Dump(ctx, pane.Session, pane.Pane)
 		if err != nil {
-			return false, false
-		}
-		state := parseClaudeScreen(after)
-		if state.Busy {
-			return false, true
+			return false
 		}
 		if pastedClaudeInput(after, visible) {
-			return true, false
+			return true
 		}
+		state := parseClaudeScreen(after)
 		got := withoutWhitespace(state.Input)
 		transitioning := state.InputEmpty || (got != "" && strings.HasPrefix(want, got))
 		if state.Busy || state.Dialog || !transitioning || !time.Now().Before(deadline) {
-			return false, false
+			return false
 		}
 		timer := time.NewTimer(pasteVerifyPoll)
 		select {
@@ -319,7 +285,7 @@ func waitForPastedClaudeInput(ctx context.Context, z zellijDriver, pane resolved
 			if !timer.Stop() {
 				<-timer.C
 			}
-			return false, false
+			return false
 		}
 	}
 }
@@ -486,10 +452,6 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		// entered: Enter can no longer be pressed by us. pressed: WE pressed it here (a
 		// cleared input then means the turn ran, not that the owner discarded our text).
 		checks, unclean, entered, pressed, stuckReported := 0, 0, !u.allowEnter, false, false
-		// wasBusy: the previous check saw a running turn. Claude folds a long paste into "[Pasted text #N]", which
-		// is accepted as ours only early on; a turn that started after the paste can outlast that, so the first
-		// idle check after it counts as early too.
-		wasBusy := false
 		approvals := approvalWatch{}
 		next := func() time.Duration {
 			if checks < len(recheck) {
@@ -544,7 +506,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				if err == nil {
 					state := parseClaudeScreen(screen)
 					switch {
-					case !entered && u.visible != "" && ourInputExactly(screen, u.visible, checks <= len(recheck) || wasBusy):
+					case !entered && u.visible != "" && ourInputExactly(screen, u.visible, checks <= len(recheck)):
 						// Exactly our text and nothing else: safe to submit, once.
 						if u.current != nil {
 							if cur, cerr := u.current(); cerr != nil || cur != pane {
@@ -575,7 +537,6 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 							_ = client.AgentReportResult(ctx, req.ID, "waiting", "Stuck: input not clean. The Claude input holds other text, so Share2Us will not submit it. Clear it or submit it in that window.")
 						}
 					}
-					wasBusy = state.Busy
 				}
 				if time.Now().After(deadline) {
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
