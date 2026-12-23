@@ -66,8 +66,14 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if err != nil {
 		return false
 	}
-	queued := false
 	stash := "" // the owner's stale draft, set aside just before the paste and typed back after
+	if turnRunning(before) {
+		// Never typed while a turn runs, even when forced (owner, 2026-12-22). Claude would queue it behind the
+		// running turn and give its prompt hook that turn's id, so the owner's Stop could end the hop's guard
+		// and it would then run unguarded. It is typed once the turn has ended.
+		rt.noteTypedBlock(req.ID, "a turn is running in that window; it is typed as soon as that turn ends")
+		return false
+	}
 	if !safeClaudeInput(before) && rt.inputIsOnlySuggestion(ctx, z, pane, req.TargetSessionID, before) {
 		before = "" // Claude's ghost-text suggestion, not anyone's draft: typing replaces it
 	} else if st := parseClaudeScreen(before); !safeClaudeInput(before) && !st.InputEmpty {
@@ -86,16 +92,9 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 			return false
 		}
 		stash = draft
-		queued = st.Busy
 	} else if !safeClaudeInput(before) {
-		// A turn is running but the input is empty: after a short wait, type it anyway and
-		// let Claude queue it behind the turn (owner, 2026-11-26). Text in the input is
-		// never typed over: Enter would send the owner's draft too.
-		if (waited < typedQueueAfter && !force) || !queueableClaudeInput(before) {
-			rt.noteTypedBlock(req.ID, typedBlockReason(before))
-			return false
-		}
-		queued = true
+		rt.noteTypedBlock(req.ID, typedBlockReason(before))
+		return false
 	}
 	strict := false
 	if cr, ok := runner.(ClaudeRunner); ok {
@@ -114,7 +113,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		rt.noteTypedBlock(req.ID, "the previous message to this session is still being worked on")
 		return false
 	}
-	if err := beginTypedGuard(req.TargetSessionID, req.ID, session.PID, queued); err != nil {
+	if err := beginTypedGuard(req.TargetSessionID, req.ID, session.PID, false); err != nil {
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		return false // no persistent fail-closed marker: type nothing
 	}
@@ -206,9 +205,6 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	// Claim "running" BEFORE Enter: the server refuses it once the sender cancelled, and
 	// refuses a cancel once it is running, so the two can never both win.
 	running := typedDeliveredMsg(req.Tool)
-	if queued {
-		running = "Typed into the open " + req.Tool + " window while it was working: it runs right after the current turn."
-	}
 	if isCancelledErr(client.AgentReportResult(ctx, req.ID, "running", running)) {
 		rt.dropCancelledPaste(req, deps)
 		return true
@@ -610,10 +606,6 @@ func (rt *Runtime) inputIsOnlySuggestion(ctx context.Context, z zellijDriver, pa
 }
 
 var suggestionProbeWait = 300 * time.Millisecond
-
-// typedQueueAfter: how long a busy window (empty input) is waited for before the prompt is
-// typed anyway and queued behind the running turn.
-var typedQueueAfter = 10 * time.Second
 
 func (rt *Runtime) noteTypedBlock(id, reason string) {
 	if reason == "" {

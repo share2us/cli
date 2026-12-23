@@ -17,9 +17,9 @@ import (
 // not held for 5 minutes by the typed-delivery cooldown (it fell back to the "busy" text).
 func TestSecondHopIsTypedRightAfterTheFirst(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	oldQ, oldP := typedQueueAfter, injectHoldPoll
-	typedQueueAfter, injectHoldPoll = 0, time.Millisecond
-	t.Cleanup(func() { typedQueueAfter, injectHoldPoll = oldQ, oldP })
+	oldP := injectHoldPoll
+	injectHoldPoll = time.Millisecond
+	t.Cleanup(func() { injectHoldPoll = oldP })
 	runtime, z, dir := typedRuntime(t)
 	z.live = &liveInput{} // an idle window with an empty input, before and after the first hop
 	c := &fakeAgentClient{reportNotify: make(chan struct{}, 32)}

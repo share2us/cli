@@ -6,7 +6,6 @@ package daemon
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,38 +13,35 @@ import (
 	clicore "github.com/share2us/cli-core"
 )
 
-// A window that is working (input empty) gets the prompt typed anyway once the wait is
-// up; Claude queues it behind the running turn (owner, 2026-11-26).
-func TestBusyWindowGetsThePromptQueued(t *testing.T) {
+// A window that is working is never typed into, however long the hop waits (owner, 2026-12-22): Claude would
+// queue it behind the running turn and hand its prompt hook that turn's id. It is typed once the turn ends.
+func TestBusyWindowIsNeverTypedInto(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	old := typedQueueAfter
-	typedQueueAfter = 0
-	t.Cleanup(func() { typedQueueAfter = old })
-	runtime, z, dir := typedRuntime(t,
-		"│ ❯  │\nesc to interrupt",                          // working, input empty
-		"│ ❯ [Pasted text #1 +5 lines] │\nesc to interrupt", // our paste, still working
-	)
-	c := &fakeAgentClient{reportNotify: make(chan struct{}, 8)}
+	old := injectHoldPoll
+	injectHoldPoll = time.Millisecond
+	t.Cleanup(func() { injectHoldPoll = old })
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{busy: true}
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
-		signedReq(t, clicore.AgentRequest{ID: "req-queued", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
-	waitForReport(t, c, "running", "runs right after the current turn")
+		signedReq(t, clicore.AgentRequest{ID: "req-busy", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	waitForReport(t, c, "waiting", "a turn is running in that window")
+	time.Sleep(50 * time.Millisecond) // many polls
+	z.mu.Lock()
+	pasted := len(z.pasted)
+	z.live.busy = false // the owner's turn ends
+	z.mu.Unlock()
+	if pasted != 0 || z.enters() != 0 {
+		t.Fatalf("typed into a busy window: pasted %d, enters %d", pasted, z.enters())
+	}
+	waitForReport(t, c, "running", "Delivered")
+	for end := time.Now().Add(2 * time.Second); z.enters() == 0 && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if z.enters() != 1 {
-		t.Fatalf("enter=%d, want the queued prompt submitted once", z.enters())
-	}
-	// Until Claude submits it, the turn running now is the owner's.
-	tr := filepath.Join(t.TempDir(), "t.jsonl")
-	_ = os.WriteFile(tr, []byte(`{"type":"user","message":{"role":"user","content":"owner's own prompt"}}`+"\n"), 0o600)
-	if !TypedHopNotStarted("win-1", tr) {
-		t.Fatal("the owner's running turn was treated as the hop")
-	}
-	_ = os.WriteFile(tr, []byte(`{"type":"user","message":{"role":"user","content":"[Share2Us] from device d, request req-queued:\n\nping"}}`+"\n"), 0o600)
-	if TypedHopNotStarted("win-1", tr) {
-		t.Fatal("the submitted hop ran without its guard")
-	}
-	if TypedHopNotStarted("win-1", filepath.Join(t.TempDir(), "missing.jsonl")) {
-		t.Fatal("an unreadable transcript must count as started (fail closed)")
+		t.Fatalf("enter=%d, want one once idle", z.enters())
 	}
 }
 
@@ -53,12 +49,12 @@ func TestBusyWindowGetsThePromptQueued(t *testing.T) {
 // (younger than draftStaleAfter); the sender is told what blocks.
 func TestDraftInTheInputIsNeverTypedOver(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	oldQ, oldP, oldS := typedQueueAfter, injectHoldPoll, draftStaleAfter
-	typedQueueAfter, injectHoldPoll, draftStaleAfter = 0, time.Millisecond, time.Hour
-	t.Cleanup(func() { typedQueueAfter, injectHoldPoll, draftStaleAfter = oldQ, oldP, oldS })
+	oldP, oldS := injectHoldPoll, draftStaleAfter
+	injectHoldPoll, draftStaleAfter = time.Millisecond, time.Hour
+	t.Cleanup(func() { injectHoldPoll, draftStaleAfter = oldP, oldS })
 	screens := []string{}
 	for i := 0; i < 20; i++ {
-		screens = append(screens, "│ ❯ my half-written draft │\nesc to interrupt")
+		screens = append(screens, "│ ❯ my half-written draft │")
 	}
 	runtime, z, dir := typedRuntime(t, screens...)
 	c := &fakeAgentClient{reportNotify: make(chan struct{}, 32)}
@@ -106,21 +102,21 @@ func TestPausedAgentHoldsPrompts(t *testing.T) {
 	waitForReport(t, c, "running", "Delivered")
 }
 
-// A draft that has stayed the same for draftStaleAfter (owner, 2026-11-30) is set aside, the
-// prompt typed and queued, and the draft typed back exactly; the local stash is then removed.
+// A draft that has stayed the same for draftStaleAfter (owner, 2026-11-30) in an idle window is set aside, the
+// prompt typed and sent, and the draft typed back exactly; the local stash is then removed.
 func TestStaleDraftIsSetAsideAndPutBack(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	oldQ, oldP, oldS := typedQueueAfter, injectHoldPoll, draftStaleAfter
-	typedQueueAfter, injectHoldPoll, draftStaleAfter = 0, time.Millisecond, 0
-	t.Cleanup(func() { typedQueueAfter, injectHoldPoll, draftStaleAfter = oldQ, oldP, oldS })
+	oldP, oldS := injectHoldPoll, draftStaleAfter
+	injectHoldPoll, draftStaleAfter = time.Millisecond, 0
+	t.Cleanup(func() { injectHoldPoll, draftStaleAfter = oldP, oldS })
 	runtime, z, dir := typedRuntime(t)
-	z.live = &liveInput{text: "my half-written draft", busy: true} // the owner left a draft; a turn runs
+	z.live = &liveInput{text: "my half-written draft"} // the owner left a draft; the window is idle
 	c := &fakeAgentClient{reportNotify: make(chan struct{}, 32)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
 		signedReq(t, clicore.AgentRequest{ID: "req-stale", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
-	waitForReport(t, c, "running", "runs right after the current turn")
+	waitForReport(t, c, "running", "Delivered")
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		z.mu.Lock()
@@ -156,11 +152,11 @@ func TestStaleDraftIsSetAsideAndPutBack(t *testing.T) {
 // A draft too long to read back exactly is never cleared: the prompt keeps waiting.
 func TestLongDraftIsNeverSetAside(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	oldQ, oldP, oldS := typedQueueAfter, injectHoldPoll, draftStaleAfter
-	typedQueueAfter, injectHoldPoll, draftStaleAfter = 0, time.Millisecond, 0
-	t.Cleanup(func() { typedQueueAfter, injectHoldPoll, draftStaleAfter = oldQ, oldP, oldS })
+	oldP, oldS := injectHoldPoll, draftStaleAfter
+	injectHoldPoll, draftStaleAfter = time.Millisecond, 0
+	t.Cleanup(func() { injectHoldPoll, draftStaleAfter = oldP, oldS })
 	runtime, z, dir := typedRuntime(t)
-	z.live = &liveInput{text: strings.Repeat("long draft ", 30), busy: true}
+	z.live = &liveInput{text: strings.Repeat("long draft ", 30)}
 	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
 	ctx, cancel := context.WithCancel(context.Background())
 	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
@@ -174,5 +170,26 @@ func TestLongDraftIsNeverSetAside(t *testing.T) {
 	z.mu.Unlock()
 	if strings.Contains(keys, "Ctrl u") || z.enters() != 0 {
 		t.Fatalf("a long draft was cleared or submitted: keys %q enters %d", keys, z.enters())
+	}
+}
+
+// Only Claude's own "esc to interrupt" marks a running turn: the same words in the input (a draft or a suggestion,
+// one row or several) don't, so an idle window with such a draft is still served.
+func TestTurnRunningIgnoresTheInput(t *testing.T) {
+	cases := []struct {
+		name, screen string
+		want         bool
+	}{
+		{"idle", claudeFixture("│ ❯  │"), false},
+		{"busy footer", claudeFixture("│ ❯  │\nesc to interrupt"), true},
+		{"draft quotes it", claudeFixture("│ ❯ why does it say esc to interrupt │"), false},
+		{"draft quotes it, busy", claudeFixture("│ ❯ why does it say esc to interrupt │\nesc to interrupt"), true},
+		{"multi-row input above a divider", "────────────────────────\n❯ first row\n  esc to interrupt, quoted\n────────────────────────\n  ⏵⏵ auto mode on", false},
+		{"multi-row input, busy below the divider", "────────────────────────\n❯ first row\n  esc to interrupt, quoted\n────────────────────────\n  esc to interrupt", true},
+	}
+	for _, c := range cases {
+		if got := turnRunning(c.screen); got != c.want {
+			t.Errorf("%s: turnRunning = %v, want %v", c.name, got, c.want)
+		}
 	}
 }

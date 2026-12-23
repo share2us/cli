@@ -854,7 +854,7 @@ func (rt *Runtime) holdInjectState(ctx context.Context, client AgentClient, runn
 		deps.logf("agent-bridge: inject %s waits: session %s is open in a window", req.ID, req.TargetSessionID)
 		notice, status := holdMessages(req, livePID(ctx, runner, req.TargetSessionID))
 		if why := rt.takeTypedBlock(req.ID); why != "" && strings.Contains(status, "is busy") {
-			status = "Waiting: " + why + ". Share2Us types it in as soon as it can; a busy window with an empty input gets it queued after " + typedQueueAfter.String() + "."
+			status = "Waiting: " + why + ". Share2Us types it in as soon as the window is idle; it is never typed while a turn runs."
 		}
 		rt.notify("Share2Us", notice)
 		_ = client.AgentReportResult(ctx, req.ID, "waiting", status)
