@@ -67,7 +67,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		return false
 	}
 	stash := "" // the owner's stale draft, set aside just before the paste and typed back after
-	if parseClaudeScreen(before).Busy {
+	if turnRunning(before) {
 		// Never typed while a turn runs, even when forced (owner, 2026-12-22). Claude would queue it behind the
 		// running turn and give its prompt hook that turn's id, so the owner's Stop could end the hop's guard
 		// and it would then run unguarded. It is typed once the turn has ended.

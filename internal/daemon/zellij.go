@@ -299,6 +299,29 @@ func parseClaudeScreen(screen string) claudeScreenState {
 	return state
 }
 
+// turnRunning: Claude shows "esc to interrupt" outside its input box. The input rows (the prompt line down to the
+// divider below it, or only the prompt line without one) are left out, so a draft or suggestion that merely quotes
+// the phrase doesn't make an idle window look busy.
+func turnRunning(screen string) bool {
+	lines := strings.Split(strings.ToLower(activeClaudeUI(screen)), "\n")
+	from, to := len(lines), len(lines) // the input rows, [from, to)
+	if p := lastPromptIndex(lines); p >= 0 {
+		from, to = p, p+1
+		for j := p + 1; j < len(lines); j++ {
+			if claudeHorizontalRule(lines[j]) {
+				to = j
+				break
+			}
+		}
+	}
+	for i, line := range lines {
+		if (i < from || i >= to) && strings.Contains(line, "esc to interrupt") {
+			return true
+		}
+	}
+	return false
+}
+
 func safeClaudeInput(screen string) bool {
 	s := parseClaudeScreen(screen)
 	return claudeUIReady(screen) && !s.Busy && !s.Dialog && s.InputEmpty

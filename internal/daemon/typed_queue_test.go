@@ -172,3 +172,24 @@ func TestLongDraftIsNeverSetAside(t *testing.T) {
 		t.Fatalf("a long draft was cleared or submitted: keys %q enters %d", keys, z.enters())
 	}
 }
+
+// Only Claude's own "esc to interrupt" marks a running turn: the same words in the input (a draft or a suggestion,
+// one row or several) don't, so an idle window with such a draft is still served.
+func TestTurnRunningIgnoresTheInput(t *testing.T) {
+	cases := []struct {
+		name, screen string
+		want         bool
+	}{
+		{"idle", claudeFixture("│ ❯  │"), false},
+		{"busy footer", claudeFixture("│ ❯  │\nesc to interrupt"), true},
+		{"draft quotes it", claudeFixture("│ ❯ why does it say esc to interrupt │"), false},
+		{"draft quotes it, busy", claudeFixture("│ ❯ why does it say esc to interrupt │\nesc to interrupt"), true},
+		{"multi-row input above a divider", "────────────────────────\n❯ first row\n  esc to interrupt, quoted\n────────────────────────\n  ⏵⏵ auto mode on", false},
+		{"multi-row input, busy below the divider", "────────────────────────\n❯ first row\n  esc to interrupt, quoted\n────────────────────────\n  esc to interrupt", true},
+	}
+	for _, c := range cases {
+		if got := turnRunning(c.screen); got != c.want {
+			t.Errorf("%s: turnRunning = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
