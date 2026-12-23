@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -32,9 +33,15 @@ import (
 //	DUP      as SLOW, and the interrupt is answered twice
 //	CANCEL   the agent asks can_use_tool, withdraws it, and reports any answer to it
 //	STALL    the agent stops reading its input after this turn
+//	DIE      the agent exits after the result, before the lifecycle end
+//	CHILD    the agent leaves a child holding its stdout, and exits
 func TestMain(m *testing.M) {
 	if os.Getenv("S2U_FAKE_AGENT") == "1" {
 		fakeAgent()
+		return
+	}
+	if os.Getenv("S2U_FAKE_CHILD") == "1" {
+		time.Sleep(15 * time.Second) // holds the agent's stdout after the agent exits
 		return
 	}
 	os.Exit(m.Run())
@@ -212,6 +219,16 @@ func fakeAgent() {
 			emit(map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true})
 		} else {
 			emit(map[string]any{"type": "result", "subtype": "success", "is_error": false, "result": text})
+		}
+		if strings.Contains(prompt, "DIE") || strings.Contains(prompt, "CHILD") {
+			if strings.Contains(prompt, "CHILD") {
+				exe, _ := os.Executable()
+				child := exec.Command(exe)
+				child.Env = append(os.Environ(), "S2U_FAKE_AGENT=", "S2U_FAKE_CHILD=1")
+				child.Stdout = os.Stdout
+				_ = child.Start()
+			}
+			os.Exit(0)
 		}
 		if interrupted {
 			lifecycle(uuid, "cancelled")
@@ -467,6 +484,9 @@ func TestAPromptTakenIntoAWakeUpTurnIsGuarded(t *testing.T) {
 	if got.Text != "folded" {
 		t.Fatalf("owner turn %+v", got)
 	}
+	if n := len(r.got); n != 2 {
+		t.Fatalf("%d results for two Claude turns: one result went to two turns", n)
+	}
 	again, _ := s.Enqueue(owner, "again")
 	if res := r.next(t); res.Turn.ID != again.ID || res.Guarded {
 		t.Fatalf("guard stuck after the wake-up was taken in: %+v", res)
@@ -674,8 +694,8 @@ func TestARefusedInterruptIsAnError(t *testing.T) {
 	if !ok || err == nil || !strings.Contains(err.Error(), "not now") {
 		t.Fatalf("interrupt = %v, %v; want the refusal", ok, err)
 	}
-	if res := r.next(t); res.Turn.ID != t1.ID || res.Subtype != "success" {
-		t.Fatalf("result %+v", res)
+	if res := r.next(t); res.Turn.ID != t1.ID || res.Subtype != "success" || res.Interrupted {
+		t.Fatalf("result %+v, want it finished and not marked interrupted", res)
 	}
 }
 
@@ -888,6 +908,83 @@ func TestOtherEventOrdersAreAttributedCorrectly(t *testing.T) {
 	case extra := <-r.ch:
 		t.Fatalf("phantom turn %+v", extra)
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestAnAnswerIsKeptWhenTheAgentExitsBeforeItsLifecycleEnd(t *testing.T) {
+	s, r := start(t, Config{})
+	t1, _ := s.Enqueue(owner, "DIE")
+	if res := r.next(t); res.Turn.ID != t1.ID || res.Subtype != "success" || res.Text != "done: DIE" {
+		t.Fatalf("result %+v, want the answer that arrived", res)
+	}
+	<-s.Done()
+}
+
+func TestAChildHoldingTheAgentsOutputDoesNotHangTheSession(t *testing.T) {
+	s, r := start(t, Config{})
+	s.Enqueue(owner, "CHILD")
+	r.next(t)
+	select {
+	case <-s.Done():
+	case <-time.After(outputDrain + 8*time.Second):
+		t.Fatal("the session never ended after the agent exited")
+	}
+	done := make(chan struct{})
+	go func() { s.Close(time.Second); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung")
+	}
+}
+
+func TestAnAnsweredPromptCannotBeInterrupted(t *testing.T) {
+	s, _ := newTestSession(t)
+	s.Enqueue(owner, "one")
+	u := s.current.UUID
+	feed(s,
+		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"queued"}`,
+		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"started"}`,
+		`{"type":"system","subtype":"init"}`,
+		`{"type":"result","subtype":"success","result":"hi"}`,
+	)
+	if cur, ok := s.Current(); ok {
+		t.Fatalf("turn %s still shown as running after its result", cur.ID)
+	}
+	if ok, _ := s.Interrupt(context.Background()); ok {
+		t.Fatal("interrupted a turn that had already answered")
+	}
+}
+
+// An unknown shape of background_tasks_changed, or a task_started with no id, keeps
+// the guard on instead of reading as "no background task".
+func TestUnknownBackgroundTaskShapesKeepTheGuard(t *testing.T) {
+	s, _ := newTestSession(t)
+	s.Enqueue(Owner{Kind: OwnerTask, RequestID: "req-11"}, "task")
+	u := s.current.UUID
+	feed(s,
+		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"queued"}`,
+		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"started"}`,
+		`{"type":"system","subtype":"init"}`,
+		`{"type":"system","subtype":"task_started","task_id":"bg","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","is_backgrounded":true}`,
+		`{"type":"result","subtype":"success","result":"started"}`,
+		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"completed"}`,
+		`{"type":"system","subtype":"background_tasks_changed","tasks":[{"id":"bg"}]}`,
+		`{"type":"system","subtype":"background_tasks_changed","tasks":null}`,
+	)
+	s.mu.Lock()
+	n := len(s.tasks)
+	s.mu.Unlock()
+	if _, guarded := s.Guard(); !guarded || n != 2 {
+		t.Fatalf("guarded=%v tasks=%d: an unknown list shape ended the task's guard", guarded, n)
+	}
+	feed(s, `{"type":"system","subtype":"background_tasks_changed","tasks":[]}`)
+	s.mu.Lock()
+	n = len(s.tasks)
+	s.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("tasks=%d after a list with none open", n)
 	}
 }
 

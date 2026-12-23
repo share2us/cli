@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -157,16 +158,17 @@ type Session struct {
 	curGuarded bool    // whether the guard applied when that result came
 	curEnded   string  // its lifecycle end state, when it came before the result
 	// agent is a turn the agent started by itself and is running.
-	agent        *Turn
-	agentInitSeq uint64 // the seq of the init that started it
+	agent *Turn
 	// busy is true between one of the agent's inits and its result.
 	busy bool
 	// lifecycle is true once the agent has sent a command_lifecycle event.
 	lifecycle bool
 	turnSeq   uint64 // the seq of the agent's current (or last) init
 	last      *Owner // the owner of the last prompt sent
-	// interrupted is the id of the turn Interrupt was last called for.
-	interrupted string
+	// interrupted is the id of the turn Interrupt was last called for, and interruptCtl
+	// the id of that control request: a refusal clears the mark.
+	interrupted  string
+	interruptCtl string
 	// tasks are the agent's open tasks (Bash, subagents) with the owner whose guard they
 	// carry. One still open when its turn ends runs in the background and wakes the agent
 	// when it ends.
@@ -219,19 +221,38 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 		stop()
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Our own pipe, not StdoutPipe: a child of the agent (a background command) may hold
+	// its write end after the agent exits, so the read end is closed by the waiter below
+	// rather than at EOF, which may never come.
+	stdout, outW, err := os.Pipe()
 	if err != nil {
 		stop()
 		return nil, err
 	}
+	cmd.Stdout = outW
 	if err := cmd.Start(); err != nil {
 		stop()
+		stdout.Close()
+		outW.Close()
 		return nil, fmt.Errorf("start %s: %w", cfg.Command, err)
 	}
+	outW.Close()
 	s := newSession(cfg, runCtx, stop)
 	s.cmd = cmd
 	s.out = newWriter(stdin, stop)
-	go s.read(stdout)
+	exited := make(chan error, 1)
+	readDone := make(chan struct{})
+	go func() {
+		err := cmd.Wait()
+		exited <- err
+		// Let the reader drain what the agent wrote, then unblock it.
+		select {
+		case <-readDone:
+		case <-time.After(outputDrain):
+			stdout.Close()
+		}
+	}()
+	go s.read(stdout, exited, readDone)
 	return s, nil
 }
 
@@ -318,7 +339,7 @@ func (s *Session) runningLocked() *Turn {
 	if s.agent != nil {
 		return s.agent
 	}
-	if s.current != nil && (s.curStarted || s.busy) {
+	if s.current != nil && (s.curStarted || s.busy) && s.curResult == nil {
 		return s.current
 	}
 	return nil
@@ -396,9 +417,9 @@ func (s *Session) Interrupt(ctx context.Context) (bool, error) {
 		s.mu.Unlock()
 		return false, nil
 	}
-	s.interrupted = t.ID
 	s.nextCtl++
 	id := "s2u-" + strconv.FormatUint(s.nextCtl, 10)
+	s.interrupted, s.interruptCtl = t.ID, id
 	ch := make(chan controlReply, 1)
 	s.controls[id] = ch
 	s.out.send(map[string]any{"type": "control_request", "request_id": id,
@@ -488,7 +509,10 @@ func (s *Session) dispatchLocked() {
 		"message": map[string]any{"role": "user", "content": t.Prompt}})
 }
 
-func (s *Session) read(stdout io.Reader) {
+// outputDrain is how long output is still read after the agent process exits.
+const outputDrain = 2 * time.Second
+
+func (s *Session) read(stdout io.ReadCloser, exited <-chan error, readDone chan<- struct{}) {
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 0, 64*1024), s.cfg.MaxLine)
 	for sc.Scan() {
@@ -497,12 +521,17 @@ func (s *Session) read(stdout io.Reader) {
 			s.handle(h, line)
 		} // else not a stream-json event (a stray log line)
 	}
+	close(readDone)
 	readErr := sc.Err()
 	if readErr != nil {
 		// The agent would block on a pipe nobody reads: end it.
 		s.stop()
 	}
-	err := s.cmd.Wait()
+	err := <-exited
+	stdout.Close()
+	if errors.Is(readErr, os.ErrClosed) {
+		readErr = nil // closed by the waiter after the agent exited
+	}
 	switch {
 	case readErr != nil:
 		err = fmt.Errorf("reading the agent's output: %w", readErr)
@@ -516,6 +545,9 @@ func (s *Session) read(stdout io.Reader) {
 func (s *Session) ended(err error) {
 	s.mu.Lock()
 	s.exitErr = err
+	if s.current != nil && s.curResult != nil {
+		s.finishCurrentLocked("") // answered; only its lifecycle end was still to come
+	}
 	now := time.Now().UTC()
 	for _, t := range []*Turn{s.agent, s.current} {
 		if t != nil {
@@ -556,6 +588,9 @@ func (s *Session) handle(h header, line []byte) {
 	}
 	switch h.Type {
 	case "control_response":
+		if h.ReplyID == s.interruptCtl && h.Reply.Subtype == "error" {
+			s.interrupted = "" // refused: the turn goes on, and is not reported as interrupted
+		}
 		if ch, ok := s.controls[h.ReplyID]; ok {
 			delete(s.controls, h.ReplyID) // a second response for the id is ignored
 			select {
@@ -613,12 +648,6 @@ func (s *Session) lifecycleLocked(h header) {
 	case "queued":
 	case "started":
 		s.curStarted = true
-		if s.agent != nil && !s.curInit && s.agentInitSeq == s.seq {
-			// The init just before was this prompt's, sent ahead of its "started": not a
-			// turn the agent started by itself.
-			s.agent = nil
-			s.curInit = true
-		}
 	default:
 		// completed, cancelled (after an interrupt), or a state this version does not
 		// know: the prompt is over. Its result comes first (Claude Code 2.1.357); if it
@@ -645,13 +674,16 @@ func (s *Session) systemLocked(h header) {
 			// A turn the agent started by itself. It runs under the guard of the task
 			// whose end woke it, else of the last prompt sent.
 			s.agent = s.agentTurnLocked()
-			s.agentInitSeq = s.seq + 1
 		}
 	case "task_started":
-		if h.TaskID != "" {
-			o, _ := s.guardOwnerLocked()
-			s.tasks[h.TaskID] = task{owner: o, background: h.IsBackgrounded || s.tasks[h.TaskID].background}
+		id := h.TaskID
+		if id == "" {
+			// Unknown shape: keep its guard until a background_tasks_changed that
+			// lists no such task.
+			id = "unknown-" + strconv.FormatUint(s.seq+1, 10)
 		}
+		o, _ := s.guardOwnerLocked()
+		s.tasks[id] = task{owner: o, background: h.IsBackgrounded || s.tasks[id].background}
 	case "task_notification":
 		s.taskEndedLocked(h.TaskID)
 	case "background_tasks_changed":
@@ -711,7 +743,7 @@ func (s *Session) resultLocked(h header) {
 		s.tasks[id] = tk
 	}
 	ours := s.current != nil && s.curStarted
-	if s.agent != nil || !ours {
+	if !ours {
 		// The agent's own turn ended (or a result no prompt explains: treated the same).
 		t := s.agent
 		if t == nil {
@@ -719,16 +751,21 @@ func (s *Session) resultLocked(h header) {
 		}
 		s.endLocked(*t, h, s.guardedLocked())
 		s.agent = nil
-	}
-	if ours {
+		if s.current != nil && s.curEnded != "" {
+			// The prompt ended (cancelled while queued) during the agent's own turn.
+			s.finishCurrentLocked(s.curEnded)
+		}
+	} else {
+		// The prompt started in this turn, so the result is its answer, also when the
+		// turn began as the agent's own (an init before "started", or the prompt taken
+		// into a wake-up turn). One result, one turn: the prompt's, with the agent turn's
+		// guard counted in.
 		hh := h
 		s.curResult, s.curGuarded = &hh, s.guardedLocked()
+		s.agent = nil
 		if !s.lifecycle || s.curEnded != "" {
 			s.finishCurrentLocked(s.curEnded)
 		}
-	} else if s.current != nil && s.curEnded != "" {
-		// The prompt ended (cancelled while queued) during the agent's own turn.
-		s.finishCurrentLocked(s.curEnded)
 	}
 	if s.woken != nil && s.turnSeq >= s.wokenSeq {
 		s.woken = nil

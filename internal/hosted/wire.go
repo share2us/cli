@@ -63,13 +63,18 @@ func parseHeader(line []byte) (header, bool) {
 		h.Reply = controlReply{Subtype: str(resp["subtype"]), Response: resp["response"], Error: text(resp["error"])}
 	}
 	if raw, ok := top["tasks"]; ok {
+		// Trusted only when it is a list whose every item names its task: a shape this
+		// version does not know must not read as "no background task open".
 		var list []json.RawMessage
-		if json.Unmarshal(raw, &list) == nil {
+		if json.Unmarshal(raw, &list) == nil && list != nil {
 			h.tasksSet = true
 			for _, item := range list {
-				if id := str(object(item)["task_id"]); id != "" {
-					h.Tasks = append(h.Tasks, id)
+				id := str(object(item)["task_id"])
+				if id == "" {
+					h.tasksSet, h.Tasks = false, nil
+					break
 				}
+				h.Tasks = append(h.Tasks, id)
 			}
 		}
 	}
