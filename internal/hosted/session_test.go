@@ -226,7 +226,11 @@ func fakeAgent() {
 				child := exec.Command(exe)
 				child.Env = append(os.Environ(), "S2U_FAKE_AGENT=", "S2U_FAKE_CHILD=1")
 				child.Stdout = os.Stdout
-				_ = child.Start()
+				if child.Start() == nil {
+					if f := os.Getenv("S2U_FAKE_CHILD_PIDFILE"); f != "" {
+						_ = os.WriteFile(f, []byte(fmt.Sprint(child.Process.Pid)), 0o600)
+					}
+				}
 			}
 			os.Exit(0)
 		}
@@ -834,14 +838,39 @@ func newTestSession(t *testing.T) (*Session, *results) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	s := newSession(Config{OnResult: r.add, History: 50}, ctx, cancel)
-	s.out = newWriter(nopWriteCloser{}, func() {})
+	s.out = newWriter(&recorder{}, func() {})
 	return s, r
 }
 
-type nopWriteCloser struct{}
+// recorder keeps what the session writes to the agent.
+type recorder struct {
+	mu    sync.Mutex
+	lines []string
+}
 
-func (nopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
-func (nopWriteCloser) Close() error                { return nil }
+func (w *recorder) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.lines = append(w.lines, string(p))
+	w.mu.Unlock()
+	return len(p), nil
+}
+func (w *recorder) Close() error { return nil }
+
+// written waits until the session has written a line containing want.
+func written(t *testing.T, s *Session, want string) {
+	t.Helper()
+	waitFor(t, func() bool {
+		rec := s.out.stdinForTest.(*recorder)
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		for _, l := range rec.lines {
+			if strings.Contains(l, want) {
+				return true
+			}
+		}
+		return false
+	})
+}
 
 func feed(s *Session, lines ...string) {
 	for _, l := range lines {
@@ -985,6 +1014,87 @@ func TestUnknownBackgroundTaskShapesKeepTheGuard(t *testing.T) {
 	s.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("tasks=%d after a list with none open", n)
+	}
+}
+
+func lc(u, state string) string {
+	return `{"type":"command_lifecycle","command_uuid":"` + u + `","state":"` + state + `"}`
+}
+
+const (
+	initLine = `{"type":"system","subtype":"init"}`
+)
+
+func result(text string) string {
+	return `{"type":"result","subtype":"success","result":"` + text + `"}`
+}
+
+func TestAWakeUpBeforeTheLifecycleEndDoesNotReplaceTheAnswer(t *testing.T) {
+	s, r := newTestSession(t)
+	p, _ := s.Enqueue(owner, "p")
+	u := s.current.UUID
+	feed(s, lc(u, "queued"), lc(u, "started"), initLine, result("answer"), initLine, result("wake"), lc(u, "completed"))
+	a, b := r.next(t), r.next(t)
+	if a.Turn.Owner.Kind != OwnerAgent || a.Text != "wake" {
+		t.Fatalf("first result %+v, want the wake-up turn's", a)
+	}
+	if b.Turn.ID != p.ID || b.Text != "answer" {
+		t.Fatalf("prompt result %+v, want its own answer", b)
+	}
+}
+
+// A wake-up turn that starts while the owner's prompt is only sent inherits the guarded
+// turn that last started, not the prompt.
+func TestAWakeUpInheritsTheLastTurnThatStartedNotOneOnlySent(t *testing.T) {
+	s, r := newTestSession(t)
+	s.Enqueue(Owner{Kind: OwnerTask, RequestID: "req-12"}, "task")
+	u := s.current.UUID
+	feed(s, lc(u, "queued"), lc(u, "started"), initLine, result("ok"), lc(u, "completed"))
+	r.next(t)
+	s.Enqueue(owner, "mine") // sent, not started
+	feed(s, initLine, result("wake"))
+	res := r.next(t)
+	if res.Turn.Owner.Kind != OwnerAgent || !res.Guarded || res.Turn.Owner.Inherited == nil ||
+		res.Turn.Owner.Inherited.RequestID != "req-12" {
+		t.Fatalf("wake-up turn %+v, want it under the task's guard", res)
+	}
+}
+
+func TestInterruptingAPromptTakenIntoAWakeUpTurnMarksThePrompt(t *testing.T) {
+	s, r := newTestSession(t)
+	p, _ := s.Enqueue(owner, "p")
+	u := s.current.UUID
+	feed(s, lc(u, "queued"), initLine, lc(u, "started")) // the prompt joins the agent's turn
+	s.mu.Lock()
+	joined := s.agent != nil
+	s.mu.Unlock()
+	if !joined {
+		t.Fatal("the init before the prompt's start did not open an agent turn")
+	}
+	if cur, ok := s.Current(); !ok || cur.ID != p.ID {
+		t.Fatalf("running turn %+v, want the prompt", cur)
+	}
+	go s.Interrupt(context.Background())
+	written(t, s, `"interrupt"`)
+	feed(s, `{"type":"result","subtype":"error_during_execution","is_error":true}`, lc(u, "cancelled"))
+	res := r.next(t)
+	if res.Turn.ID != p.ID || !res.Interrupted {
+		t.Fatalf("result %+v, want the prompt, interrupted", res)
+	}
+}
+
+func TestAnInterruptBeforeThePromptStartsIsSentWhenItStarts(t *testing.T) {
+	s, r := newTestSession(t)
+	p, _ := s.Enqueue(owner, "p")
+	u := s.current.UUID
+	if ok, err := s.Interrupt(context.Background()); !ok || err != nil {
+		t.Fatalf("interrupt of a sent prompt = %v, %v", ok, err)
+	}
+	feed(s, lc(u, "queued"), lc(u, "started"))
+	written(t, s, `"interrupt"`)
+	feed(s, initLine, `{"type":"result","subtype":"error_during_execution","is_error":true}`, lc(u, "cancelled"))
+	if res := r.next(t); res.Turn.ID != p.ID || !res.Interrupted {
+		t.Fatalf("result %+v", res)
 	}
 }
 

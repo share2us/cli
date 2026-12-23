@@ -117,14 +117,15 @@ func object(raw json.RawMessage) map[string]json.RawMessage {
 // writer sends lines to the agent's stdin in order, on its own goroutine, so neither the
 // output reader nor a caller holding the session lock ever blocks on a full pipe.
 type writer struct {
-	mu      sync.Mutex
-	lines   [][]byte
-	closing bool
-	wake    chan struct{}
+	stdinForTest io.Writer
+	mu           sync.Mutex
+	lines        [][]byte
+	closing      bool
+	wake         chan struct{}
 }
 
 func newWriter(stdin io.WriteCloser, onError func()) *writer {
-	w := &writer{wake: make(chan struct{}, 1)}
+	w := &writer{wake: make(chan struct{}, 1), stdinForTest: stdin}
 	go func() {
 		defer stdin.Close()
 		for range w.wake {

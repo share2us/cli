@@ -164,11 +164,15 @@ type Session struct {
 	// lifecycle is true once the agent has sent a command_lifecycle event.
 	lifecycle bool
 	turnSeq   uint64 // the seq of the agent's current (or last) init
-	last      *Owner // the owner of the last prompt sent
+	// lastStarted is the owner of the last turn that started (a prompt only sent has
+	// not), whose guard a turn the agent starts by itself inherits.
+	lastStarted *Owner
 	// interrupted is the id of the turn Interrupt was last called for, and interruptCtl
 	// the id of that control request: a refusal clears the mark.
 	interrupted  string
 	interruptCtl string
+	// pendingInterrupt is the id of a sent prompt to interrupt as soon as it starts.
+	pendingInterrupt string
 	// tasks are the agent's open tasks (Bash, subagents) with the owner whose guard they
 	// carry. One still open when its turn ends runs in the background and wakes the agent
 	// when it ends.
@@ -216,6 +220,8 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 	cmd.Dir = cfg.Dir
 	cmd.Env = cfg.Env
 	cmd.WaitDelay = 5 * time.Second
+	// The agent and every command it starts form one group, ended together.
+	ownGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		stop()
@@ -335,14 +341,14 @@ func (s *Session) Current() (Turn, bool) {
 
 // runningLocked is the turn the agent is working on: its own, or the prompt sent to it
 // once it has started (a prompt still in flight to an idle agent is not running yet).
+//
+// Once the prompt has started it is the running turn, also inside a turn that began as
+// the agent's own (the prompt was taken into it): that turn's result is the prompt's.
 func (s *Session) runningLocked() *Turn {
-	if s.agent != nil {
-		return s.agent
-	}
-	if s.current != nil && (s.curStarted || s.busy) && s.curResult == nil {
+	if s.current != nil && s.curResult == nil && (s.curStarted || (s.busy && s.agent == nil)) {
 		return s.current
 	}
-	return nil
+	return s.agent
 }
 
 // Guard is the running turn and whether the read-only guard applies to it. It fails
@@ -412,18 +418,25 @@ func (s *Session) Queued() []Turn {
 // ahead of the interrupt, which then finds Claude idle and does nothing.
 func (s *Session) Interrupt(ctx context.Context) (bool, error) {
 	s.mu.Lock()
-	t := s.runningLocked()
-	if t == nil || s.closedLocked() {
+	if s.closedLocked() {
 		s.mu.Unlock()
 		return false, nil
 	}
-	s.nextCtl++
-	id := "s2u-" + strconv.FormatUint(s.nextCtl, 10)
-	s.interrupted, s.interruptCtl = t.ID, id
+	t := s.runningLocked()
+	if t == nil {
+		if s.current != nil && s.curResult == nil {
+			// Sent but not started yet: an interrupt now could reach an idle Claude and do
+			// nothing, so it is held and sent when the prompt starts.
+			s.interrupted, s.pendingInterrupt = s.current.ID, s.current.ID
+			s.mu.Unlock()
+			return true, nil
+		}
+		s.mu.Unlock()
+		return false, nil
+	}
+	id := s.sendInterruptLocked(t.ID)
 	ch := make(chan controlReply, 1)
 	s.controls[id] = ch
-	s.out.send(map[string]any{"type": "control_request", "request_id": id,
-		"request": map[string]any{"subtype": "interrupt"}})
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -443,6 +456,28 @@ func (s *Session) Interrupt(ctx context.Context) (bool, error) {
 		return true, ErrClosed
 	case <-ctx.Done():
 		return true, ctx.Err()
+	}
+}
+
+// sendInterruptLocked queues an interrupt for the running turn and returns its request id.
+func (s *Session) sendInterruptLocked(turnID string) string {
+	s.nextCtl++
+	id := "s2u-" + strconv.FormatUint(s.nextCtl, 10)
+	s.interrupted, s.interruptCtl = turnID, id
+	s.out.send(map[string]any{"type": "control_request", "request_id": id,
+		"request": map[string]any{"subtype": "interrupt"}})
+	return id
+}
+
+// startedLocked records that the outstanding prompt has started, and sends an
+// interrupt held for it.
+func (s *Session) startedLocked() {
+	s.curStarted = true
+	owner := s.current.Owner
+	s.lastStarted = &owner
+	if s.pendingInterrupt == s.current.ID {
+		s.pendingInterrupt = ""
+		s.sendInterruptLocked(s.current.ID)
 	}
 }
 
@@ -503,8 +538,6 @@ func (s *Session) dispatchLocked() {
 	t.Started = time.Now().UTC()
 	s.current = &t
 	s.curStarted, s.curInit, s.curResult, s.curEnded = false, false, nil, ""
-	owner := t.Owner
-	s.last = &owner
 	s.out.send(map[string]any{"type": "user", "uuid": t.UUID,
 		"message": map[string]any{"role": "user", "content": t.Prompt}})
 }
@@ -574,6 +607,8 @@ func (s *Session) ended(err error) {
 	s.mu.Unlock()
 	s.results.close()
 	s.out.closeInput()
+	// The session is over: so is any background command the agent left running.
+	killGroup(s.cmd)
 	for sub := range subs {
 		sub.close()
 	}
@@ -647,7 +682,9 @@ func (s *Session) lifecycleLocked(h header) {
 	switch h.State {
 	case "queued":
 	case "started":
-		s.curStarted = true
+		if !s.curStarted {
+			s.startedLocked()
+		}
 	default:
 		// completed, cancelled (after an interrupt), or a state this version does not
 		// know: the prompt is over. Its result comes first (Claude Code 2.1.357); if it
@@ -667,13 +704,18 @@ func (s *Session) systemLocked(h header) {
 		s.turnSeq = s.seq + 1 // the seq this event gets
 		ours := s.current != nil && !s.curInit && (s.curStarted || !s.lifecycle)
 		if ours {
-			s.curInit, s.curStarted = true, true
+			s.curInit = true
+			if !s.curStarted {
+				s.startedLocked()
+			}
 			return
 		}
 		if s.agent == nil {
 			// A turn the agent started by itself. It runs under the guard of the task
 			// whose end woke it, else of the last prompt sent.
 			s.agent = s.agentTurnLocked()
+			owner := s.agent.Owner
+			s.lastStarted = &owner
 		}
 	case "task_started":
 		id := h.TaskID
@@ -710,7 +752,7 @@ func (s *Session) systemLocked(h header) {
 }
 
 func (s *Session) agentTurnLocked() *Turn {
-	inherit := s.last
+	inherit := s.lastStarted // nil, guarded, when no turn has started
 	if s.woken != nil {
 		inherit = s.woken
 	}
@@ -742,7 +784,9 @@ func (s *Session) resultLocked(h header) {
 		tk.background = true
 		s.tasks[id] = tk
 	}
-	ours := s.current != nil && s.curStarted
+	// A result after the prompt's own (a wake-up turn before its lifecycle end) is not
+	// its answer.
+	ours := s.current != nil && s.curStarted && s.curResult == nil
 	if !ours {
 		// The agent's own turn ended (or a result no prompt explains: treated the same).
 		t := s.agent
@@ -789,6 +833,9 @@ func (s *Session) finishCurrentLocked(state string) {
 		h = header{Subtype: state, IsError: state != "completed"}
 	}
 	s.endLocked(*s.current, h, guarded)
+	if s.pendingInterrupt == s.current.ID {
+		s.pendingInterrupt = ""
+	}
 	s.current, s.curResult, s.curEnded = nil, nil, ""
 	s.curStarted, s.curInit = false, false
 }
