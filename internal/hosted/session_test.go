@@ -35,6 +35,7 @@ import (
 //	STALL    the agent stops reading its input after this turn
 //	DIE      the agent exits after the result, before the lifecycle end
 //	CHILD    the agent leaves a child holding its stdout, and exits
+//	ESCAPE   as CHILD, and the child leaves the agent's process group
 func TestMain(m *testing.M) {
 	if os.Getenv("S2U_FAKE_AGENT") == "1" {
 		fakeAgent()
@@ -81,6 +82,9 @@ func fakeAgent() {
 		return s
 	}
 	lifecycle := func(uuid, state string) {
+		if os.Getenv("S2U_FAKE_NO_LIFECYCLE") == "1" {
+			return // an older Claude Code
+		}
 		emit(map[string]any{"type": "command_lifecycle", "command_uuid": uuid, "state": state})
 	}
 	interruptReply := func(c map[string]any, ok bool) {
@@ -215,17 +219,23 @@ func fakeAgent() {
 				text += " | absorbed: " + strings.Join(midturn, ",")
 			}
 		}
+		answers := []any{uuid} // as Claude Code 2.1.357: a result names the prompts it answers
 		if interrupted {
-			emit(map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true})
+			emit(map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true,
+				"user_message_uuids": answers})
 		} else {
-			emit(map[string]any{"type": "result", "subtype": "success", "is_error": false, "result": text})
+			emit(map[string]any{"type": "result", "subtype": "success", "is_error": false, "result": text,
+				"user_message_uuid": uuid, "user_message_uuids": answers})
 		}
-		if strings.Contains(prompt, "DIE") || strings.Contains(prompt, "CHILD") {
-			if strings.Contains(prompt, "CHILD") {
+		if strings.Contains(prompt, "DIE") || strings.Contains(prompt, "CHILD") || strings.Contains(prompt, "ESCAPE") {
+			if strings.Contains(prompt, "CHILD") || strings.Contains(prompt, "ESCAPE") {
 				exe, _ := os.Executable()
 				child := exec.Command(exe)
 				child.Env = append(os.Environ(), "S2U_FAKE_AGENT=", "S2U_FAKE_CHILD=1")
 				child.Stdout = os.Stdout
+				if strings.Contains(prompt, "ESCAPE") {
+					escapeGroup(child)
+				}
 				if child.Start() == nil {
 					if f := os.Getenv("S2U_FAKE_CHILD_PIDFILE"); f != "" {
 						_ = os.WriteFile(f, []byte(fmt.Sprint(child.Process.Pid)), 0o600)
@@ -289,7 +299,8 @@ func fakeAgent() {
 			u, _ := c["uuid"].(string)
 			lifecycle(u, "queued")
 			lifecycle(u, "started")
-			emit(map[string]any{"type": "result", "subtype": "success", "is_error": false, "result": "folded"})
+			emit(map[string]any{"type": "result", "subtype": "success", "is_error": false, "result": "folded",
+				"user_message_uuids": []any{u}})
 			lifecycle(u, "completed")
 		}
 		if strings.Contains(prompt, "STALL") {
@@ -927,7 +938,7 @@ func TestOtherEventOrdersAreAttributedCorrectly(t *testing.T) {
 		`{"type":"system","subtype":"init"}`,
 		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"started"}`,
 		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"cancelled"}`,
-		`{"type":"result","subtype":"error_during_execution","is_error":true}`,
+		`{"type":"result","subtype":"error_during_execution","is_error":true,"user_message_uuids":["`+u+`"]}`,
 	)
 	res := r.next(t)
 	if res.Turn.ID != t1.ID || res.Subtype != "error_during_execution" {
@@ -1076,7 +1087,7 @@ func TestInterruptingAPromptTakenIntoAWakeUpTurnMarksThePrompt(t *testing.T) {
 	}
 	go s.Interrupt(context.Background())
 	written(t, s, `"interrupt"`)
-	feed(s, `{"type":"result","subtype":"error_during_execution","is_error":true}`, lc(u, "cancelled"))
+	feed(s, `{"type":"result","subtype":"error_during_execution","is_error":true,"user_message_uuids":["`+u+`"]}`, lc(u, "cancelled"))
 	res := r.next(t)
 	if res.Turn.ID != p.ID || !res.Interrupted {
 		t.Fatalf("result %+v, want the prompt, interrupted", res)
@@ -1092,9 +1103,45 @@ func TestAnInterruptBeforeThePromptStartsIsSentWhenItStarts(t *testing.T) {
 	}
 	feed(s, lc(u, "queued"), lc(u, "started"))
 	written(t, s, `"interrupt"`)
-	feed(s, initLine, `{"type":"result","subtype":"error_during_execution","is_error":true}`, lc(u, "cancelled"))
+	feed(s, initLine, `{"type":"result","subtype":"error_during_execution","is_error":true,"user_message_uuids":["`+u+`"]}`, lc(u, "cancelled"))
 	if res := r.next(t); res.Turn.ID != p.ID || !res.Interrupted {
 		t.Fatalf("result %+v", res)
+	}
+}
+
+func TestAClaudeWithoutLifecycleEventsIsRefused(t *testing.T) {
+	t.Setenv("S2U_FAKE_NO_LIFECYCLE", "1")
+	s, r := start(t, Config{})
+	s.Enqueue(owner, "one")
+	res := r.next(t)
+	if res.Subtype != "exited" || !strings.Contains(res.Text, "lifecycle") {
+		t.Fatalf("result %+v, want the session refused", res)
+	}
+	<-s.Done()
+	if s.Err() != ErrNoLifecycle {
+		t.Fatalf("err = %v", s.Err())
+	}
+}
+
+// The prompt's "started" comes during a wake-up turn, but Claude runs it as a turn of
+// its own afterwards: the wake-up's result (naming no prompt) is not its answer.
+func TestAPromptStartedDuringAWakeUpTurnGetsItsOwnAnswer(t *testing.T) {
+	s, r := newTestSession(t)
+	p, _ := s.Enqueue(owner, "p")
+	u := s.current.UUID
+	feed(s, lc(u, "queued"), initLine, lc(u, "started"), result("wake"), initLine,
+		`{"type":"result","subtype":"success","result":"answer","user_message_uuids":["`+u+`"]}`, lc(u, "completed"))
+	a, b := r.next(t), r.next(t)
+	if a.Turn.Owner.Kind != OwnerAgent || a.Text != "wake" {
+		t.Fatalf("first result %+v, want the wake-up turn's", a)
+	}
+	if b.Turn.ID != p.ID || b.Text != "answer" {
+		t.Fatalf("prompt result %+v, want its own answer", b)
+	}
+	select {
+	case extra := <-r.ch:
+		t.Fatalf("phantom turn %+v", extra)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 

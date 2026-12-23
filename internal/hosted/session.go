@@ -33,6 +33,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -183,6 +184,7 @@ type Session struct {
 	woken    *Owner
 	wokenSeq uint64
 	exitErr  error
+	failure  error // why the session stopped the agent itself
 	seq      uint64
 	nextTurn uint64
 	nextCtl  uint64
@@ -221,7 +223,7 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 	cmd.Env = cfg.Env
 	cmd.WaitDelay = 5 * time.Second
 	// The agent and every command it starts form one group, ended together.
-	ownGroup(cmd)
+	group := prepareGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		stop()
@@ -243,6 +245,7 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 		return nil, fmt.Errorf("start %s: %w", cfg.Command, err)
 	}
 	outW.Close()
+	group.attach(cmd)
 	s := newSession(cfg, runCtx, stop)
 	s.cmd = cmd
 	s.out = newWriter(stdin, stop)
@@ -250,6 +253,9 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 	readDone := make(chan struct{})
 	go func() {
 		err := cmd.Wait()
+		// At once, while the group's number cannot yet be another program's: the session
+		// is over, and so is any background command the agent left running.
+		group.kill()
 		exited <- err
 		// Let the reader drain what the agent wrote, then unblock it.
 		select {
@@ -290,6 +296,19 @@ func (s *Session) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.exitErr
+}
+
+// ErrNoLifecycle ends a session whose Claude does not report prompt lifecycle events
+// (Claude Code 2.1.357 does): results could not be matched to prompts.
+var ErrNoLifecycle = errors.New("this Claude Code does not report prompt lifecycle events (update Claude Code)")
+
+// failLocked ends the session for reason: the process is stopped, and every turn ends
+// with reason as the error.
+func (s *Session) failLocked(reason error) {
+	if s.failure == nil {
+		s.failure = reason
+	}
+	s.stop()
 }
 
 // ErrEmptyPrompt is returned for a prompt with nothing in it.
@@ -577,6 +596,9 @@ func (s *Session) read(stdout io.ReadCloser, exited <-chan error, readDone chan<
 // ended finishes every turn and subscription once the process has exited.
 func (s *Session) ended(err error) {
 	s.mu.Lock()
+	if s.failure != nil {
+		err = s.failure
+	}
 	s.exitErr = err
 	if s.current != nil && s.curResult != nil {
 		s.finishCurrentLocked("") // answered; only its lifecycle end was still to come
@@ -607,8 +629,6 @@ func (s *Session) ended(err error) {
 	s.mu.Unlock()
 	s.results.close()
 	s.out.closeInput()
-	// The session is over: so is any background command the agent left running.
-	killGroup(s.cmd)
 	for sub := range subs {
 		sub.close()
 	}
@@ -702,7 +722,9 @@ func (s *Session) systemLocked(h header) {
 	case "init":
 		s.busy = true
 		s.turnSeq = s.seq + 1 // the seq this event gets
-		ours := s.current != nil && !s.curInit && (s.curStarted || !s.lifecycle)
+		// Only an init after the prompt's "started" is the prompt's: anything else is a
+		// turn the agent started by itself.
+		ours := s.current != nil && !s.curInit && s.curStarted
 		if ours {
 			s.curInit = true
 			if !s.curStarted {
@@ -784,9 +806,16 @@ func (s *Session) resultLocked(h header) {
 		tk.background = true
 		s.tasks[id] = tk
 	}
-	// A result after the prompt's own (a wake-up turn before its lifecycle end) is not
-	// its answer.
-	ours := s.current != nil && s.curStarted && s.curResult == nil
+	if !s.lifecycle && s.current != nil {
+		// Without lifecycle events a result cannot be matched to its prompt.
+		s.failLocked(ErrNoLifecycle)
+		return
+	}
+	// A result names the prompts it answers (user_message_uuids). One that names none
+	// is the agent's own turn, unless no such turn runs and the prompt has started.
+	// A result after the prompt's own answer is never its answer.
+	ours := s.current != nil && s.curResult == nil &&
+		(slices.Contains(h.UserUUIDs, s.current.UUID) || len(h.UserUUIDs) == 0 && s.curStarted && s.agent == nil)
 	if !ours {
 		// The agent's own turn ended (or a result no prompt explains: treated the same).
 		t := s.agent
@@ -807,7 +836,7 @@ func (s *Session) resultLocked(h header) {
 		hh := h
 		s.curResult, s.curGuarded = &hh, s.guardedLocked()
 		s.agent = nil
-		if !s.lifecycle || s.curEnded != "" {
+		if s.curEnded != "" {
 			s.finishCurrentLocked(s.curEnded)
 		}
 	}

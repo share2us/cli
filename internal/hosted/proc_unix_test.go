@@ -7,6 +7,7 @@ package hosted
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -36,4 +37,30 @@ func TestCommandsTheAgentStartedEndWithTheSession(t *testing.T) {
 	}
 	_ = syscall.Kill(pid, syscall.SIGKILL)
 	t.Fatalf("the agent's child %d outlived the session", pid)
+}
+
+// escapeGroup starts the fake agent's child in a session of its own, out of reach of
+// the group kill.
+func escapeGroup(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }
+
+// A child that left the agent's group still holds its output: the session ends anyway,
+// once the drain time after the agent's exit has passed.
+func TestAChildOutsideTheGroupDoesNotHangTheSession(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	t.Setenv("S2U_FAKE_CHILD_PIDFILE", pidFile)
+	s, r := start(t, Config{})
+	s.Enqueue(owner, "ESCAPE")
+	r.next(t)
+	defer func() {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, _ := strconv.Atoi(strings.TrimSpace(string(raw))); pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	}()
+	select {
+	case <-s.Done():
+	case <-time.After(outputDrain + 8*time.Second):
+		t.Fatal("the session never ended while an escaped child held the agent's output")
+	}
 }

@@ -7,24 +7,45 @@ package hosted
 
 import (
 	"os/exec"
+	"sync"
 	"syscall"
 )
 
-// ownGroup starts the agent in a process group of its own, and makes a cancel kill the
-// whole group, so commands the agent started end with it.
-func ownGroup(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		killGroup(cmd)
-		return nil
-	}
+// procGroup is the agent's process group: the agent and every command it starts.
+type procGroup struct {
+	mu   sync.Mutex
+	pgid int
+	done bool
 }
 
-// killGroup kills the agent's process group. The group outlives the agent while its
-// children run, so this works after the agent has exited.
-func killGroup(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
+// prepareGroup makes the agent start a process group of its own, and a cancel kill
+// the whole group.
+func prepareGroup(cmd *exec.Cmd) *procGroup {
+	g := &procGroup{}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		g.kill()
+		return nil
+	}
+	return g
+}
+
+func (g *procGroup) attach(cmd *exec.Cmd) {
+	g.mu.Lock()
+	g.pgid = cmd.Process.Pid
+	g.mu.Unlock()
+}
+
+// kill ends the group, once. It is called on cancel and right after the agent is
+// reaped: the group's number stays reserved while any member lives, so it can only
+// name another program after the whole group is gone, and then there is nothing left
+// to kill; calling it once, at once, keeps that window to the moment after the reap.
+func (g *procGroup) kill() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.done || g.pgid <= 0 {
 		return
 	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	g.done = true
+	_ = syscall.Kill(-g.pgid, syscall.SIGKILL)
 }

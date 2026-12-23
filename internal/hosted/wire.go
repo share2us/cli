@@ -6,6 +6,7 @@ package hosted
 import (
 	"encoding/json"
 	"io"
+	"slices"
 	"sync"
 )
 
@@ -27,6 +28,7 @@ type header struct {
 	ReplyID        string // control_response: response.request_id
 	Tasks          []string
 	tasksSet       bool
+	UserUUIDs      []string // result: the prompts it answers
 }
 
 type controlReply struct {
@@ -54,6 +56,13 @@ func parseHeader(line []byte) (header, bool) {
 	}
 	if h.Type == "" {
 		return h, false
+	}
+	var uuids []string
+	if json.Unmarshal(top["user_message_uuids"], &uuids) == nil {
+		h.UserUUIDs = append(h.UserUUIDs, uuids...)
+	}
+	if u := str(top["user_message_uuid"]); u != "" && !slices.Contains(h.UserUUIDs, u) {
+		h.UserUUIDs = append(h.UserUUIDs, u)
 	}
 	if req := object(top["request"]); req != nil {
 		h.ReqSubtype = str(req["subtype"])
