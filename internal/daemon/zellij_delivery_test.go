@@ -27,7 +27,7 @@ func typedRuntime(t *testing.T, screens ...string) (*Runtime, *fakeZellij, strin
 	}
 	z := &fakeZellij{sessions: []string{"renamed"}, panes: map[string][]zellijPaneInfo{
 		"renamed": {{ID: 4, CWD: dir, Command: "claude --resume win-1", TabName: "agent"}},
-	}, screens: screens}
+	}, screens: screens, stickyLast: true}
 	runtime := rt()
 	runtime.zellij = z
 	runtime.processPane = func(int) *ZellijPane { return &ZellijPane{Session: "stale-name", Pane: "4"} }

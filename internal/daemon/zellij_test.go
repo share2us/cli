@@ -33,6 +33,8 @@ type fakeZellij struct {
 	// newPaneForce makes NewCommandPane answer with this pane id instead of the new one's.
 	newPaneForce string
 	closed       []string
+	// stickyLast keeps returning the last screen instead of failing once the list is used up.
+	stickyLast bool
 }
 
 // liveInput is a tiny model of Claude's input box for tests that depend on what the daemon
@@ -74,7 +76,9 @@ func (f *fakeZellij) Dump(context.Context, string, string) (string, error) {
 		return "", errors.New("no screen")
 	}
 	s := f.screens[0]
-	f.screens = f.screens[1:]
+	if len(f.screens) > 1 || !f.stickyLast {
+		f.screens = f.screens[1:]
+	}
 	return s, nil
 }
 func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {

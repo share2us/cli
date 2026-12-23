@@ -5,9 +5,9 @@ package daemon
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,54 +38,83 @@ func TestBusyWindowIsNeverTypedInto(t *testing.T) {
 		t.Fatalf("typed into a busy window: pasted %d, enters %d", pasted, z.enters())
 	}
 	waitForReport(t, c, "running", "Delivered")
+	for end := time.Now().Add(2 * time.Second); z.enters() == 0 && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if z.enters() != 1 {
 		t.Fatalf("enter=%d, want one once idle", z.enters())
 	}
 }
 
-// A turn that starts between the first look and Enter (the owner sent something meanwhile): the paste is taken
-// back out and the hop waits, so it never joins Claude's queue behind that turn or runs under the owner's turn's
-// guard. Once the window is idle it is typed again and sent once. A set-aside draft is put back each time.
-func TestTurnStartedBeforeEnterTakesThePasteBack(t *testing.T) {
-	for _, draft := range []string{"", "my half-written draft"} {
-		t.Run(fmt.Sprintf("draft=%q", draft), func(t *testing.T) {
+// A turn that starts after the paste (the owner sent something meanwhile), either as the paste lands or while the
+// "running" report is in flight: Enter is held until the window is idle, so the hop never joins Claude's queue
+// behind that turn, and its guard is marked queued so it doesn't apply to (or end with) the owner's turn. Once idle,
+// the folded paste is still recognised as ours and sent once.
+func TestTurnStartedAfterThePasteHoldsEnter(t *testing.T) {
+	for _, when := range []string{"paste", "running-report"} {
+		t.Run(when, func(t *testing.T) {
 			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-			oldP, oldS := injectHoldPoll, draftStaleAfter
-			injectHoldPoll, draftStaleAfter = time.Millisecond, 0
-			t.Cleanup(func() { injectHoldPoll, draftStaleAfter = oldP, oldS })
+			oldR, oldP := unverifiedRecheck, injectHoldPoll
+			unverifiedRecheck, injectHoldPoll = []time.Duration{time.Millisecond}, 5*time.Millisecond // the early window ends long before the turn does
+			t.Cleanup(func() { unverifiedRecheck, injectHoldPoll = oldR, oldP })
 			runtime, z, dir := typedRuntime(t)
-			z.live = &liveInput{text: draft}
-			first := true
-			z.onPaste = func() {
-				z.mu.Lock()
-				defer z.mu.Unlock()
-				if first && z.live.text != draft { // our prompt landed: a turn starts right then
-					first, z.live.busy = false, true
+			z.live = &liveInput{}
+			startTurn := func() { z.mu.Lock(); z.live.busy = true; z.mu.Unlock() }
+			c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
+			var once sync.Once
+			if when == "paste" {
+				z.onPaste = func() { once.Do(startTurn) }
+			} else {
+				c.onReport = func(status string) {
+					if status == "running" {
+						once.Do(startTurn)
+					}
 				}
 			}
-			c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
-				signedReq(t, clicore.AgentRequest{ID: "req-race", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
-			waitForReport(t, c, "waiting", "a turn started in that window just as it was typed")
-			z.mu.Lock()
-			text, enters := z.live.text, z.entered
-			z.mu.Unlock()
-			if enters != 0 || text != draft {
-				t.Fatalf("after the turn started: enters %d, input %q, want 0 and the draft %q", enters, text, draft)
+				signedReq(t, clicore.AgentRequest{ID: "req-race", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "line one\nline two\nline three"}))
+			time.Sleep(300 * time.Millisecond)
+			if z.enters() != 0 {
+				t.Fatalf("Enter pressed while a turn ran (%d)", z.enters())
 			}
-			if TypedGuardRequest("win-1") == "req-race" {
-				t.Fatal("the hop's guard stayed on the owner's turn")
+			if rec, ok := readTerminalGuard("win-1", "active"); !ok || rec.Request != "req-race" || !rec.Queued {
+				t.Fatalf("guard %+v (ok=%v), want req-race marked queued", rec, ok)
 			}
 			z.mu.Lock()
 			z.live.busy = false // the owner's turn ends
 			z.mu.Unlock()
-			waitForReport(t, c, "running", "Delivered")
+			deadline := time.Now().Add(5 * time.Second)
+			for z.enters() == 0 && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
 			if z.enters() != 1 {
 				t.Fatalf("enter=%d, want one once idle", z.enters())
 			}
 		})
+	}
+}
+
+// Marking a guard queued never touches one Claude already bound to the hop's prompt id, or another request's.
+func TestMarkTypedGuardQueuedKeepsABoundPromptID(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := beginTypedGuard("win-1", "req-a", 123, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := markTypedGuardQueued("win-1", "req-other", 123); err == nil {
+		t.Fatal("another request's guard was marked")
+	}
+	rec, _ := readTerminalGuard("win-1", "active")
+	rec.PromptID = "p-1"
+	if err := writeTerminalGuard("win-1", "active", rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := markTypedGuardQueued("win-1", "req-a", 123); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := readTerminalGuard("win-1", "active"); rec.Queued || rec.PromptID != "p-1" {
+		t.Fatalf("bound guard changed: %+v", rec)
 	}
 }
 

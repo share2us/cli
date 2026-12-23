@@ -162,6 +162,23 @@ func beginTypedGuard(session, request string, pid int, queued bool) error {
 	return writeTerminalGuard(session, "active", terminalGuardRecord{Session: session, Request: request, PID: pid, Queued: queued})
 }
 
+// markTypedGuardQueued marks request's active guard as queued behind a turn that is not the hop's. A guard already
+// bound to a prompt id is left alone (Claude submitted the hop: the binding is what applies the policy to it).
+func markTypedGuardQueued(session, request string, pid int) error {
+	record, ok := readTerminalGuard(session, "active")
+	if !ok || record.Request != request {
+		return os.ErrNotExist
+	}
+	if record.PromptID != "" || record.Queued {
+		return nil
+	}
+	record.Queued = true
+	if record.PID == 0 {
+		record.PID = pid
+	}
+	return writeTerminalGuard(session, "active", record)
+}
+
 // TypedHopNotStarted: the typed hop was queued behind the owner's turn and Claude hasn't
 // submitted it yet (no prompt id bound, and its header isn't in the transcript). The turn
 // running now is the owner's: the hop's restrictions and turn-end checks don't apply yet.

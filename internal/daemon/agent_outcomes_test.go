@@ -27,7 +27,7 @@ func TestTypedTurnBlockedOnApprovalIsReported(t *testing.T) {
 	old := approvalPoll
 	approvalPoll = 5 * time.Millisecond
 	t.Cleanup(func() { approvalPoll = old })
-	runtime, _, dir := typedRuntime(t, "│ ❯  │", "│ ❯ [Pasted text #1 +3 lines] │",
+	runtime, _, dir := typedRuntime(t, "│ ❯  │", "│ ❯ [Pasted text #1 +3 lines] │", "│ ❯ [Pasted text #1 +3 lines] │",
 		"Do you want to run this command?\n│ ❯ 1. Yes │") // the approval dialog during the turn
 	c := &fakeAgentClient{reportNotify: make(chan struct{}, 8)}
 	runtime.handleInject(context.Background(), c, typedRunner(dir), keyedDeps(),

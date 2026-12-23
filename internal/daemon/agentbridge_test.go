@@ -28,6 +28,8 @@ type fakeAgentClient struct {
 	remote   []clicore.AgentSessionInfo
 	listErr  error
 	requeued int
+	// onReport, when set, runs after each report (outside the lock): a test can change the window then.
+	onReport func(status string)
 }
 
 func (f *fakeAgentClient) AgentRequeueWaiting(context.Context) (int, error) {
@@ -54,6 +56,9 @@ func (f *fakeAgentClient) AgentReportResult(_ context.Context, _, status, result
 	f.mu.Lock()
 	f.reports = append(f.reports, [2]string{status, result})
 	f.mu.Unlock()
+	if f.onReport != nil {
+		f.onReport(status)
+	}
 	if f.reportNotify != nil {
 		select {
 		case f.reportNotify <- struct{}{}:
