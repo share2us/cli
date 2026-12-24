@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1367,18 +1368,84 @@ func TestALostLifecycleEndDoesNotStallTheQueue(t *testing.T) {
 	written(t, s, "NEXTPROMPT")
 }
 
-// A prompt that gets no lifecycle event at all ends the session as unsupported.
+// A prompt that gets no lifecycle event, though Claude ran a turn after it was sent,
+// ends the session as unsupported. A slow start, with no turn, does not.
 func TestAPromptWithNoLifecycleEventsEndsTheSession(t *testing.T) {
 	old := lifecycleWait
 	lifecycleWait = 100 * time.Millisecond
 	defer func() { lifecycleWait = old }()
 	s, _ := newTestSession(t)
 	s.Enqueue(owner, "p")
+	time.Sleep(300 * time.Millisecond) // a slow start: nothing yet
+	s.mu.Lock()
+	early := s.failure
+	s.mu.Unlock()
+	if early != nil {
+		t.Fatalf("a slow start ended the session: %v", early)
+	}
+	feed(s, initLine, result("answer, unnamed"))
 	waitFor(t, func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		return s.failure == ErrNoLifecycle
 	})
+}
+
+// The waiter may end the session after a clean exit (err nil) with a turn open.
+func TestEndingWithNoErrorDoesNotPanic(t *testing.T) {
+	s, r := newTestSession(t)
+	p, _ := s.Enqueue(owner, "p")
+	s.ended(nil)
+	if res := r.next(t); res.Turn.ID != p.ID || res.Subtype != "exited" {
+		t.Fatalf("result %+v", res)
+	}
+	if !errors.Is(s.Err(), ErrClosed) {
+		t.Fatalf("Err() = %v, want ErrClosed", s.Err())
+	}
+}
+
+// A prompt taken into the agent's turn, whose result names no prompt, gets that
+// turn's answer when its lifecycle ends with none of its own.
+func TestAPromptFoldedIntoAnUnnamedTurnGetsItsAnswer(t *testing.T) {
+	s, r := newTestSession(t)
+	p, _ := s.Enqueue(owner, "p")
+	u := p.UUID
+	feed(s, lc(u, "queued"), initLine, lc(u, "started"), result("both"), lc(u, "completed"))
+	a, b := r.next(t), r.next(t)
+	if a.Turn.Owner.Kind != OwnerAgent {
+		t.Fatalf("first result %+v", a)
+	}
+	if b.Turn.ID != p.ID || b.Text != "both" {
+		t.Fatalf("prompt result %+v, want the answer of the turn it was taken into", b)
+	}
+}
+
+// A guarded task_started with no id can never be named again: it keeps the guard
+// after its turn, until the owner clears it.
+func TestATaskWithNoIDKeepsTheGuard(t *testing.T) {
+	s, r := newTestSession(t)
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-25"},
+		`{"type":"system","subtype":"task_started","is_backgrounded":false}`)
+	if _, guarded := s.Guard(); !guarded {
+		t.Fatal("a task with no id lost its guard at the end of its turn")
+	}
+}
+
+// Dropped guarded foreground tasks are bounded by evicting the oldest, not by
+// forgetting them all.
+func TestDroppedTasksEvictTheOldest(t *testing.T) {
+	s, r := newTestSession(t)
+	d := Owner{Kind: OwnerTask, RequestID: "req-26"}
+	for i := 0; i <= maxEndedTasks; i++ {
+		runTurn(t, s, r, d, `{"type":"system","subtype":"task_started","task_id":"f`+fmt.Sprint(i)+`","is_backgrounded":false}`)
+	}
+	s.mu.Lock()
+	_, kept := s.dropped[fmt.Sprint("f", maxEndedTasks-1)]
+	n := len(s.dropped)
+	s.mu.Unlock()
+	if !kept || n > maxEndedTasks {
+		t.Fatalf("recent dropped task kept=%v, size %d", kept, n)
+	}
 }
 
 // A result of the agent's own turn that comes before the prompt's first lifecycle

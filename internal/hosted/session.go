@@ -159,6 +159,7 @@ type Session struct {
 	curGuarded bool    // whether the guard applied when that result came
 	curEnded   string  // its lifecycle end state, when it came before the result
 	curQueued  bool    // a lifecycle event for it was seen
+	curFolded  *header // the result of the agent's turn it started in, if any
 	// agent is a turn the agent started by itself and is running.
 	agent *Turn
 	// busy is true between one of the agent's inits and its result.
@@ -583,17 +584,7 @@ func (s *Session) dispatchLocked() {
 	t.Started = time.Now().UTC()
 	s.current = &t
 	s.curStarted, s.curInit, s.curResult, s.curEnded = false, false, nil, ""
-	s.curQueued = false
-	// A Claude that sends no lifecycle events cannot have its results matched to
-	// prompts: if this prompt gets none in time, the session ends.
-	id := t.ID
-	time.AfterFunc(lifecycleWait, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.current != nil && s.current.ID == id && !s.curQueued {
-			s.failLocked(ErrNoLifecycle)
-		}
-	})
+	s.curQueued, s.curFolded = false, nil
 	s.out.send(map[string]any{"type": "user", "uuid": t.UUID,
 		"message": map[string]any{"role": "user", "content": t.Prompt}})
 }
@@ -610,9 +601,12 @@ func (s *Session) isDone() bool {
 	}
 }
 
-// lifecycleWait is how long a sent prompt may go without any lifecycle event before
-// the session is ended as unsupported (Claude Code 2.1.357 sends "queued" at once).
-var lifecycleWait = 30 * time.Second
+// lifecycleWait is how long a sent prompt may go without any lifecycle event, counted
+// from the end of a turn Claude ran after it was sent (so it has read its input),
+// while Claude is idle, before the session is ended as unsupported. A slow start
+// (resume, MCP servers) runs no turn and is not counted. Claude Code 2.1.357 sends
+// "queued" as soon as it reads a prompt.
+var lifecycleWait = 10 * time.Second
 
 // answeredWait is how long a prompt that has its result waits for its lifecycle end
 // before it is finished anyway, so a lost event cannot stall the queue.
@@ -662,6 +656,9 @@ func (s *Session) ended(err error) {
 	}
 	if s.failure != nil {
 		err = s.failure
+	}
+	if err == nil {
+		err = ErrClosed // a clean exit, ended by the waiter
 	}
 	s.exitErr = err
 	if s.current != nil && s.curResult != nil {
@@ -910,11 +907,24 @@ func (s *Session) resultLocked(h header) {
 	// A foreground task with no end event by the end of its turn is over: Claude does
 	// not wake for it. Background ones go on.
 	for id, tk := range s.tasks {
+		if !tk.background && strings.HasPrefix(id, "unknown-") && tk.owner.Guarded() {
+			// No later event can name it: it may go on in the background under a
+			// real id, so keep its guard until the owner clears it (fail closed).
+			delete(s.tasks, id)
+			s.pending = append(s.pending, tk)
+			continue
+		}
 		if !tk.background {
 			delete(s.tasks, id)
 			if tk.owner.Guarded() {
 				if len(s.dropped) >= maxEndedTasks {
-					clear(s.dropped)
+					oldest := ""
+					for k, d := range s.dropped {
+						if oldest == "" || d.order < s.dropped[oldest].order {
+							oldest = k
+						}
+					}
+					delete(s.dropped, oldest)
 				}
 				s.dropped[id] = tk
 			}
@@ -932,6 +942,23 @@ func (s *Session) resultLocked(h header) {
 		(slices.Contains(h.UserUUIDs, s.current.UUID) || len(h.UserUUIDs) == 0 && s.curStarted && s.agent == nil)
 	if !ours {
 		// The agent's own turn ended (or a result no prompt explains: treated the same).
+		if s.current != nil && s.curStarted && s.curResult == nil && !s.curInit {
+			// The prompt started inside this turn. If no answer of its own comes,
+			// this is the turn that answered it.
+			hh := h
+			s.curFolded = &hh
+		}
+		if s.current != nil && !s.curQueued {
+			// Claude ran a turn after the prompt was sent and has said nothing about it.
+			id := s.current.ID
+			time.AfterFunc(lifecycleWait, func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if s.current != nil && s.current.ID == id && !s.curQueued && !s.busy && s.agent == nil {
+					s.failLocked(ErrNoLifecycle)
+				}
+			})
+		}
 		t := s.agent
 		if t == nil {
 			t = s.agentTurnLocked()
@@ -990,6 +1017,8 @@ func (s *Session) finishCurrentLocked(state string) {
 	var h header
 	if s.curResult != nil {
 		h, guarded = *s.curResult, guarded || s.curGuarded
+	} else if s.curFolded != nil && (state == "" || state == "completed") {
+		h = *s.curFolded // answered by the agent's turn it was taken into
 	} else {
 		if state == "" {
 			state = "completed"
@@ -1000,7 +1029,7 @@ func (s *Session) finishCurrentLocked(state string) {
 	if s.pendingInterrupt == s.current.ID {
 		s.pendingInterrupt = ""
 	}
-	s.current, s.curResult, s.curEnded = nil, nil, ""
+	s.current, s.curResult, s.curEnded, s.curFolded = nil, nil, "", nil
 	s.curStarted, s.curInit = false, false
 }
 
