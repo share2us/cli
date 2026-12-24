@@ -1565,15 +1565,38 @@ func TestEachWakeUpIsCreditedToItsOwnTask(t *testing.T) {
 	}
 }
 
-// A foreground tool whose notification comes after its turn's result leaves no guard:
-// Claude does not wake for it.
-func TestALateForegroundNotificationLeavesNoGuard(t *testing.T) {
+// A guarded foreground task whose end comes after its turn's result went on past its
+// turn, so Claude may wake for it: it keeps the guard (fail closed), and its wake-up is
+// credited to its request.
+func TestALateForegroundEndKeepsTheGuard(t *testing.T) {
 	s, r := newTestSession(t)
 	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-17"},
 		`{"type":"system","subtype":"task_started","task_id":"fg","run_id":"run-fg","is_backgrounded":false}`)
+	runTurn(t, s, r, owner)
 	feed(s, notified("fg"))
-	if _, guarded := s.Guard(); guarded {
-		t.Fatal("a foreground tool's late notification left the sticky guard on")
+	if _, guarded := s.Guard(); !guarded {
+		t.Fatal("a guarded task that ended after its turn left no guard")
+	}
+	feed(s, initLine, wakeResult("fg"))
+	res := r.next(t)
+	if !res.Guarded || res.Turn.Owner.Inherited == nil || res.Turn.Owner.Inherited.RequestID != "req-17" {
+		t.Fatalf("wake-up %+v, want it guarded and credited to req-17", res)
+	}
+}
+
+// Interrupting a folded prompt that already has its answer does nothing.
+func TestAnAnsweredFoldedPromptCannotBeInterrupted(t *testing.T) {
+	s, r := newTestSession(t)
+	p, _ := s.Enqueue(owner, "p")
+	u := p.UUID
+	feed(s, lc(u, "queued"), initLine, lc(u, "started"), result("both"))
+	r.next(t)
+	if ok, _ := s.Interrupt(context.Background()); ok {
+		t.Fatal("Interrupt reported success for an answered prompt")
+	}
+	feed(s, lc(u, "completed"))
+	if res := r.next(t); res.Turn.ID != p.ID || res.Interrupted {
+		t.Fatalf("result %+v, want it not interrupted", res)
 	}
 }
 

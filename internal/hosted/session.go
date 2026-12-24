@@ -470,7 +470,7 @@ func (s *Session) Interrupt(ctx context.Context) (bool, error) {
 	}
 	t := s.runningLocked()
 	if t == nil {
-		if s.current != nil && s.curResult == nil {
+		if s.current != nil && s.curResult == nil && s.curFolded == nil && !s.curStarted {
 			// Sent but not started yet: an interrupt now could reach an idle Claude and do
 			// nothing, so it is held and sent when the prompt starts.
 			s.interrupted, s.pendingInterrupt = s.current.ID, s.current.ID
@@ -884,7 +884,14 @@ func (s *Session) taskSeenLocked(id, runID string, background bool) {
 func (s *Session) taskEndedLocked(id string) {
 	tk, ok := s.tasks[id]
 	if !ok {
-		return
+		if tk, ok = s.dropped[id]; !ok {
+			return
+		}
+		// A foreground task dropped at its turn's end, ending only now: it went on
+		// after its turn, so Claude may wake for it. Fail closed: treat it as
+		// background work.
+		delete(s.dropped, id)
+		tk.background = true
 	}
 	delete(s.tasks, id)
 	if tk.background && tk.runID != "" {
