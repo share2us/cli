@@ -158,12 +158,11 @@ type Session struct {
 	curResult  *header // the result that answered it, waiting for its lifecycle end
 	curGuarded bool    // whether the guard applied when that result came
 	curEnded   string  // its lifecycle end state, when it came before the result
+	curQueued  bool    // a lifecycle event for it was seen
 	// agent is a turn the agent started by itself and is running.
 	agent *Turn
 	// busy is true between one of the agent's inits and its result.
 	busy bool
-	// lifecycle is true once the agent has sent a command_lifecycle event.
-	lifecycle bool
 	// lastStarted is the owner of the last turn that started (a prompt only sent has
 	// not), whose guard a turn the agent starts by itself inherits.
 	lastStarted *Owner
@@ -177,27 +176,20 @@ type Session struct {
 	// carry. One still open when its turn ends runs in the background and wakes the agent
 	// when it ends.
 	tasks map[string]task
-	// woken is the guarded owner of a background task that has finished: the turn that
-	// takes in its notification runs guarded. It is cleared by the result of a turn that
-	// started after the notification.
+	// woken is the guarded owner of a background task that has ended and whose end
+	// Claude has not yet reported in a turn of its own. The guard is sticky (owner,
+	// 2026-12-24): until a result marked as a task notification comes, or the owner
+	// clears it (ForgetBackground), every turn is guarded.
+	// Nothing tries to work out which turn took the notification in.
 	woken    *Owner
-	wokenSeq uint64
-	// wakeTurn is set while the agent's own turn that started after woken runs: its
-	// end is when the notification has been taken in. Until it starts, prompts are held
-	// (up to wakeHold), so none can run ahead of it and end the guard early.
-	wakeTurn     bool
-	wakeHold     time.Time
-	holdTimer    *time.Timer
-	curAfterHold bool // the outstanding prompt was sent while woken was set
-	wokenSilent  bool // woken came from a task that ended with no notification
-	exitErr      error
-	failure      error // why the session stopped the agent itself
-	seq          uint64
-	nextTurn     uint64
-	nextCtl      uint64
-	history      []Event
-	subs         map[*Subscription]struct{}
-	controls     map[string]chan controlReply
+	exitErr  error
+	failure  error // why the session stopped the agent itself
+	seq      uint64
+	nextTurn uint64
+	nextCtl  uint64
+	history  []Event
+	subs     map[*Subscription]struct{}
+	controls map[string]chan controlReply
 	// asks are the agent's control requests being answered, by request id.
 	asks map[string]context.CancelFunc
 }
@@ -426,8 +418,7 @@ func (s *Session) ForgetBackground() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tasks = map[string]task{}
-	s.woken, s.wakeTurn = nil, false
-	s.dispatchLocked()
+	s.woken = nil
 }
 
 // Queued is a copy of the turns waiting to be sent, in order.
@@ -560,34 +551,33 @@ func (s *Session) dispatchLocked() {
 	if s.current != nil || s.agent != nil || s.busy || len(s.queue) == 0 || s.closedLocked() {
 		return
 	}
-	if s.woken != nil && !s.wakeTurn {
-		if wait := time.Until(s.wakeHold); wait > 0 {
-			// A guarded task's background work has just finished and the agent has not
-			// started on it yet: hold prompts until it does, or the hold runs out.
-			if s.holdTimer == nil {
-				s.holdTimer = time.AfterFunc(wait, func() {
-					s.mu.Lock()
-					defer s.mu.Unlock()
-					s.holdTimer = nil
-					s.dispatchLocked()
-				})
-			}
-			return
-		}
-	}
 	t := s.queue[0]
 	s.queue = s.queue[1:]
 	t.Started = time.Now().UTC()
 	s.current = &t
 	s.curStarted, s.curInit, s.curResult, s.curEnded = false, false, nil, ""
-	s.curAfterHold = s.woken != nil
+	s.curQueued = false
+	// A Claude that sends no lifecycle events cannot have its results matched to
+	// prompts: if this prompt gets none in time, the session ends.
+	id := t.ID
+	time.AfterFunc(lifecycleWait, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.current != nil && s.current.ID == id && !s.curQueued {
+			s.failLocked(ErrNoLifecycle)
+		}
+	})
 	s.out.send(map[string]any{"type": "user", "uuid": t.UUID,
 		"message": map[string]any{"role": "user", "content": t.Prompt}})
 }
 
-// wakeHoldFor is how long prompts are held for the agent to start on a guarded task's
-// finished background work. Claude Code 2.1.357 starts within milliseconds.
-var wakeHoldFor = 10 * time.Second
+// lifecycleWait is how long a sent prompt may go without any lifecycle event before
+// the session is ended as unsupported (Claude Code 2.1.357 sends "queued" at once).
+var lifecycleWait = 30 * time.Second
+
+// answeredWait is how long a prompt that has its result waits for its lifecycle end
+// before it is finished anyway, so a lost event cannot stall the queue.
+var answeredWait = 5 * time.Second
 
 // outputDrain is how long output is still read after the agent process exits.
 const outputDrain = 2 * time.Second
@@ -723,10 +713,10 @@ func (s *Session) handle(h header, line []byte) {
 }
 
 func (s *Session) lifecycleLocked(h header) {
-	s.lifecycle = true
 	if s.current == nil || h.CommandUUID != s.current.UUID {
 		return
 	}
+	s.curQueued = true
 	switch h.State {
 	case "queued":
 	case "started":
@@ -751,15 +741,17 @@ func (s *Session) systemLocked(h header) {
 		s.busy = true
 		// Only an init after the prompt's "started" is the prompt's: anything else is a
 		// turn the agent started by itself.
+		if s.current != nil && s.curResult != nil {
+			// A new turn: the answered prompt's own turn is over, whether or not its
+			// lifecycle end came.
+			s.finishCurrentLocked("")
+		}
 		ours := s.current != nil && !s.curInit && s.curStarted && s.curResult == nil
 		if ours {
 			s.curInit = true
 			return
 		}
 		if s.agent == nil {
-			if s.woken != nil {
-				s.wakeTurn = true // this turn takes in the finished task's notification
-			}
 			// A turn the agent started by itself. It runs under the guard of the task
 			// whose end woke it, else of the last prompt sent.
 			s.agent = s.agentTurnLocked()
@@ -776,7 +768,7 @@ func (s *Session) systemLocked(h header) {
 		o, _ := s.guardOwnerLocked()
 		s.tasks[id] = task{owner: o, background: h.IsBackgrounded || s.tasks[id].background}
 	case "task_notification":
-		s.taskEndedLocked(h.TaskID, true)
+		s.taskEndedLocked(h.TaskID)
 	case "background_tasks_changed":
 		if !h.tasksSet {
 			return
@@ -794,7 +786,7 @@ func (s *Session) systemLocked(h header) {
 		}
 		for id, tk := range s.tasks {
 			if !open[id] && (tk.background || !s.busy) {
-				s.taskEndedLocked(id, false)
+				s.taskEndedLocked(id)
 			}
 		}
 	}
@@ -802,8 +794,8 @@ func (s *Session) systemLocked(h header) {
 
 func (s *Session) agentTurnLocked() *Turn {
 	inherit := s.lastStarted // nil, guarded, when no turn has started
-	if s.woken != nil {
-		inherit = s.woken
+	if o, guarded := s.guardOwnerLocked(); guarded {
+		inherit = &o // the guard in force, which caused it or may have
 	}
 	s.nextTurn++
 	now := time.Now().UTC()
@@ -811,15 +803,10 @@ func (s *Session) agentTurnLocked() *Turn {
 		Queued: now, Started: now}
 }
 
-// taskEndedLocked forgets an ended task. Only a background task (or one that ends
-// while the agent is idle) wakes the agent: a foreground tool ending inside its own
-// turn wakes nothing.
-//
-// notified is whether Claude sent the task's notification, which makes it start a turn
-// to take it in; prompts are then held for that turn. A task that only dropped out of
-// background_tasks_changed may never wake the agent, so nothing is held for it: the
-// next prompt takes in its end, and runs guarded.
-func (s *Session) taskEndedLocked(id string, notified bool) {
+// taskEndedLocked forgets an ended task. A guarded background task (or one that ends
+// while the agent is idle) leaves the sticky guard behind; a foreground tool ending
+// inside its own turn leaves nothing.
+func (s *Session) taskEndedLocked(id string) {
 	tk, ok := s.tasks[id]
 	if !ok {
 		return
@@ -827,11 +814,7 @@ func (s *Session) taskEndedLocked(id string, notified bool) {
 	delete(s.tasks, id)
 	if tk.owner.Guarded() && (tk.background || !s.busy) {
 		o := tk.owner
-		s.woken, s.wokenSeq = &o, s.seq+1 // the seq this event gets
-		s.wakeHold, s.wokenSilent = time.Time{}, !notified
-		if notified {
-			s.wakeHold = time.Now().Add(wakeHoldFor)
-		}
+		s.woken = &o
 	}
 }
 
@@ -842,8 +825,8 @@ func (s *Session) resultLocked(h header) {
 		tk.background = true
 		s.tasks[id] = tk
 	}
-	if !s.lifecycle && s.current != nil {
-		// Without lifecycle events a result cannot be matched to its prompt.
+	if s.current != nil && !s.curQueued && slices.Contains(h.UserUUIDs, s.current.UUID) {
+		// The prompt was answered with no lifecycle event for it: unsupported.
 		s.failLocked(ErrNoLifecycle)
 		return
 	}
@@ -874,17 +857,24 @@ func (s *Session) resultLocked(h header) {
 		s.agent = nil
 		if s.curEnded != "" {
 			s.finishCurrentLocked(s.curEnded)
+		} else {
+			id := s.current.ID
+			time.AfterFunc(answeredWait, func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if s.current != nil && s.current.ID == id && s.curResult != nil {
+					s.finishCurrentLocked("") // its lifecycle end never came
+					s.dispatchLocked()
+				}
+			})
 		}
 	}
-	// The finished task's notification has been taken in by: the agent's turn that
-	// started after it (whether or not a prompt joined it), a turn Claude marks as a
-	// task notification, or a prompt sent once the hold ran out (which ran guarded).
-	// A task that ended with no notification has nothing to take in: the turn that ran
-	// when its end was seen ran guarded, and that is all.
-	if s.woken != nil && (s.wakeTurn || h.Origin == "task-notification" || ours && s.curAfterHold || s.wokenSilent) {
+	// The sticky guard ends when Claude reports a turn of its own for a task
+	// notification. A guarded task still open keeps the guard on by itself, and leaves
+	// it behind again when it ends.
+	if s.woken != nil && h.Origin == "task-notification" {
 		s.woken = nil
 	}
-	s.wakeTurn = false
 }
 
 // finishCurrentLocked ends the outstanding prompt with the result that answered it, or,
