@@ -1593,6 +1593,66 @@ func TestAWakeUpNamingNoRunKeepsTheGuardItStartedUnder(t *testing.T) {
 	}
 }
 
+// A prompt taken into a guarded task's notification turn, whose result names no
+// prompt, reports the guard it ran under although the report lifts the guard.
+func TestAFoldedPromptKeepsTheGuardItRanUnder(t *testing.T) {
+	s, r := newTestSession(t)
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-27"}, bgStarted("bg"))
+	feed(s, notified("bg"))
+	p, _ := s.Enqueue(owner, "p")
+	u := p.UUID
+	feed(s, lc(u, "queued"), initLine, lc(u, "started"), wakeResult("bg"), lc(u, "completed"))
+	r.next(t)
+	if res := r.next(t); res.Turn.ID != p.ID || !res.Guarded {
+		t.Fatalf("folded prompt %+v, want it reported as guarded", res)
+	}
+}
+
+// Once the turn a prompt was taken into has ended, the prompt is no longer running: a
+// following wake-up is its own turn, and the prompt keeps the folded answer.
+func TestAFoldedPromptIsNotTheRunningTurnAfterItsAnswer(t *testing.T) {
+	s, r := newTestSession(t)
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-28"}, bgStarted("bg"))
+	p, _ := s.Enqueue(owner, "p")
+	u := p.UUID
+	feed(s, lc(u, "queued"), initLine, lc(u, "started"), result("both"))
+	r.next(t)
+	if cur, ok := s.Current(); ok && cur.ID == p.ID {
+		t.Fatalf("the answered folded prompt is still reported as running")
+	}
+	feed(s, notified("bg"), initLine, wakeResult("bg"))
+	var gotPrompt, gotWake bool
+	for i := 0; i < 2; i++ {
+		res := r.next(t)
+		switch {
+		case res.Turn.ID == p.ID:
+			gotPrompt = res.Text == "both"
+		case res.Turn.Owner.Kind == OwnerAgent:
+			gotWake = res.Turn.Owner.Inherited != nil && res.Turn.Owner.Inherited.RequestID == "req-28"
+		}
+	}
+	if !gotPrompt || !gotWake {
+		t.Fatalf("prompt answered %v, wake-up credited %v", gotPrompt, gotWake)
+	}
+}
+
+// A folded prompt whose lifecycle end never comes does not stall the queue.
+func TestAFoldedPromptWithALostEndDoesNotStallTheQueue(t *testing.T) {
+	old := answeredWait
+	answeredWait = 100 * time.Millisecond
+	defer func() { answeredWait = old }()
+	s, r := newTestSession(t)
+	p, _ := s.Enqueue(owner, "p")
+	s.Enqueue(owner, "NEXTPROMPT")
+	u := p.UUID
+	feed(s, lc(u, "queued"), initLine, lc(u, "started"), result("both"))
+	r.next(t)
+	if res := r.next(t); res.Turn.ID != p.ID || res.Text != "both" {
+		t.Fatalf("result %+v", res)
+	}
+	written(t, s, "NEXTPROMPT")
+}
+
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
 	end := time.Now().Add(10 * time.Second)

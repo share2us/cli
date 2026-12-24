@@ -386,7 +386,7 @@ func (s *Session) Current() (Turn, bool) {
 // Once the prompt has started it is the running turn, also inside a turn that began as
 // the agent's own (the prompt was taken into it): that turn's result is the prompt's.
 func (s *Session) runningLocked() *Turn {
-	if s.current != nil && s.curResult == nil && (s.curStarted || (s.busy && s.agent == nil)) {
+	if s.current != nil && s.curResult == nil && s.curFolded == nil && (s.curStarted || (s.busy && s.agent == nil)) {
 		return s.current
 	}
 	return s.agent
@@ -584,7 +584,7 @@ func (s *Session) dispatchLocked() {
 	t.Started = time.Now().UTC()
 	s.current = &t
 	s.curStarted, s.curInit, s.curResult, s.curEnded = false, false, nil, ""
-	s.curQueued, s.curFolded = false, nil
+	s.curQueued, s.curFolded, s.curGuarded = false, nil, false
 	s.out.send(map[string]any{"type": "user", "uuid": t.UUID,
 		"message": map[string]any{"role": "user", "content": t.Prompt}})
 }
@@ -661,7 +661,7 @@ func (s *Session) ended(err error) {
 		err = ErrClosed // a clean exit, ended by the waiter
 	}
 	s.exitErr = err
-	if s.current != nil && s.curResult != nil {
+	if s.current != nil && (s.curResult != nil || s.curFolded != nil) {
 		s.finishCurrentLocked("") // answered; only its lifecycle end was still to come
 	}
 	now := time.Now().UTC()
@@ -792,7 +792,7 @@ func (s *Session) systemLocked(h header) {
 			// lifecycle end came.
 			s.finishCurrentLocked("")
 		}
-		ours := s.current != nil && !s.curInit && s.curStarted && s.curResult == nil
+		ours := s.current != nil && !s.curInit && s.curStarted && s.curResult == nil && s.curFolded == nil
 		if ours {
 			s.curInit = true
 			return
@@ -939,14 +939,20 @@ func (s *Session) resultLocked(h header) {
 	// is the agent's own turn, unless no such turn runs and the prompt has started.
 	// A result after the prompt's own answer is never its answer.
 	ours := s.current != nil && s.curResult == nil &&
-		(slices.Contains(h.UserUUIDs, s.current.UUID) || len(h.UserUUIDs) == 0 && s.curStarted && s.agent == nil)
+		(slices.Contains(h.UserUUIDs, s.current.UUID) || len(h.UserUUIDs) == 0 && s.curStarted && s.agent == nil && s.curFolded == nil)
 	if !ours {
 		// The agent's own turn ended (or a result no prompt explains: treated the same).
+		if s.current != nil && s.curFolded != nil {
+			// Another turn ended after the one the prompt was taken into: that one
+			// was its answer.
+			s.finishCurrentLocked("")
+		}
 		if s.current != nil && s.curStarted && s.curResult == nil && !s.curInit {
 			// The prompt started inside this turn. If no answer of its own comes,
-			// this is the turn that answered it.
+			// this is the turn that answered it, under the guard it ran with.
 			hh := h
-			s.curFolded = &hh
+			s.curFolded, s.curGuarded = &hh, s.guardedLocked()
+			s.finishAnsweredLaterLocked()
 		}
 		if s.current != nil && !s.curQueued {
 			// Claude ran a turn after the prompt was sent and has said nothing about it.
@@ -985,15 +991,7 @@ func (s *Session) resultLocked(h header) {
 		if s.curEnded != "" {
 			s.finishCurrentLocked(s.curEnded)
 		} else {
-			id := s.current.ID
-			time.AfterFunc(answeredWait, func() {
-				s.mu.Lock()
-				defer s.mu.Unlock()
-				if s.current != nil && s.current.ID == id && s.curResult != nil {
-					s.finishCurrentLocked("") // its lifecycle end never came
-					s.dispatchLocked()
-				}
-			})
+			s.finishAnsweredLaterLocked()
 		}
 	}
 	// Claude's turn for a task's notification names the task's run: that pending task
@@ -1007,6 +1005,20 @@ func (s *Session) resultLocked(h header) {
 	}
 }
 
+// finishAnsweredLaterLocked finishes the answered prompt after answeredWait if its
+// lifecycle end has not come by then.
+func (s *Session) finishAnsweredLaterLocked() {
+	id := s.current.ID
+	time.AfterFunc(answeredWait, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.current != nil && s.current.ID == id && (s.curResult != nil || s.curFolded != nil) {
+			s.finishCurrentLocked("") // its lifecycle end never came
+			s.dispatchLocked()
+		}
+	})
+}
+
 // finishCurrentLocked ends the outstanding prompt with the result that answered it, or,
 // when none did, with its lifecycle end state.
 func (s *Session) finishCurrentLocked(state string) {
@@ -1018,7 +1030,7 @@ func (s *Session) finishCurrentLocked(state string) {
 	if s.curResult != nil {
 		h, guarded = *s.curResult, guarded || s.curGuarded
 	} else if s.curFolded != nil && (state == "" || state == "completed") {
-		h = *s.curFolded // answered by the agent's turn it was taken into
+		h, guarded = *s.curFolded, guarded || s.curGuarded // the agent's turn it was taken into
 	} else {
 		if state == "" {
 			state = "completed"
