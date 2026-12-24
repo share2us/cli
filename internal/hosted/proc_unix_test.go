@@ -6,6 +6,7 @@
 package hosted
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -62,5 +63,30 @@ func TestAChildOutsideTheGroupDoesNotHangTheSession(t *testing.T) {
 	case <-s.Done():
 	case <-time.After(outputDrain + 8*time.Second):
 		t.Fatal("the session never ended while an escaped child held the agent's output")
+	}
+}
+
+// On Windows closing the pipe may not unblock a read: the session still ends once the
+// drain time has passed twice, without the reader.
+func TestASessionEndsEvenIfClosingTheOutputDoesNotUnblockTheRead(t *testing.T) {
+	old := closeOutput
+	closeOutput = func(io.Closer) {} // the read stays blocked, as on Windows
+	defer func() { closeOutput = old }()
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	t.Setenv("S2U_FAKE_CHILD_PIDFILE", pidFile)
+	s, r := start(t, Config{})
+	s.Enqueue(owner, "ESCAPE")
+	r.next(t)
+	defer func() {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, _ := strconv.Atoi(strings.TrimSpace(string(raw))); pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	}()
+	select {
+	case <-s.Done():
+	case <-time.After(2*outputDrain + 3*time.Second): // under the 10 s test context
+		t.Fatal("the session never ended while the read stayed blocked")
 	}
 }

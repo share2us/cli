@@ -32,6 +32,7 @@ type header struct {
 	Origin         string   // result: origin.kind, "task-notification" for a wake-up turn
 	OriginRunID    string   // result: origin.runId, the task run a wake-up turn reports
 	RunID          string   // task events: the task's run id
+	PatchStatus    string   // task_updated: patch.status
 }
 
 type taskRef struct{ ID, RunID string }
@@ -59,6 +60,7 @@ func parseHeader(line []byte) (header, bool) {
 		State:          str(top["state"]),
 		RequestID:      str(top["request_id"]),
 		RunID:          str(top["run_id"]),
+		PatchStatus:    str(object(top["patch"])["status"]),
 	}
 	if h.Type == "" {
 		return h, false

@@ -735,12 +735,105 @@ func TestASilentlyEndedTaskKeepsTheGuardUntilTheOwnerClearsIt(t *testing.T) {
 }
 
 func TestForgetBackgroundLiftsAStuckGuard(t *testing.T) {
-	s, r := start(t, Config{})
-	s.Enqueue(Owner{Kind: OwnerTask, RequestID: "req-8"}, "AUTO")
-	r.next(t)
+	s, r := newTestSession(t)
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-8"}, bgStarted("k"))
+	feed(s, notified("k"))
+	if _, guarded := s.Guard(); !guarded {
+		t.Fatal("no guard for the ended, unreported task")
+	}
 	s.ForgetBackground()
 	if _, guarded := s.Guard(); guarded {
 		t.Fatal("guard still on after ForgetBackground")
+	}
+}
+
+// The owner's clear drops only ended tasks: one still running keeps its guard, and its
+// wake-up later is still credited to its request.
+func TestForgetBackgroundKeepsARunningTasksGuard(t *testing.T) {
+	s, r := newTestSession(t)
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-19"}, bgStarted("long"))
+	s.ForgetBackground()
+	if _, guarded := s.Guard(); !guarded {
+		t.Fatal("ForgetBackground lifted the guard of a task still running")
+	}
+	runTurn(t, s, r, owner)
+	feed(s, notified("long"), initLine, wakeResult("long"))
+	res := r.next(t)
+	if !res.Guarded || res.Turn.Owner.Inherited == nil || res.Turn.Owner.Inherited.RequestID != "req-19" {
+		t.Fatalf("wake-up %+v, want it guarded and credited to req-19", res)
+	}
+}
+
+// A background task the owner starts while a delivered task's guard is on is credited
+// to the owner, not to the delivered request (whose guard still applies).
+func TestATaskIsCreditedToTheTurnThatStartedIt(t *testing.T) {
+	s, r := newTestSession(t)
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-20"}, bgStarted("d"))
+	feed(s, notified("d")) // pending: the guard is on
+	runTurn(t, s, r, owner, bgStarted("mine"))
+	feed(s, notified("mine"), initLine, wakeResult("mine"))
+	res := r.next(t)
+	if res.Turn.Owner.Inherited == nil || res.Turn.Owner.Inherited.Kind != OwnerLocal {
+		t.Fatalf("wake-up %+v, want it credited to the owner", res)
+	}
+	if !res.Guarded {
+		t.Fatalf("wake-up %+v, want it guarded (req-20 is still unreported)", res)
+	}
+}
+
+// A guarded foreground task whose end event never comes is over when its turn ends;
+// task_updated with a final status ends a task too.
+func TestAForegroundTaskWithNoEndEventDoesNotKeepTheGuard(t *testing.T) {
+	s, r := newTestSession(t)
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-21"},
+		`{"type":"system","subtype":"task_started","task_id":"fg","run_id":"run-fg","is_backgrounded":false}`)
+	if _, guarded := s.Guard(); guarded {
+		t.Fatal("a foreground task with no end event kept the guard after its turn")
+	}
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-22"}, bgStarted("u"))
+	feed(s, `{"type":"system","subtype":"task_updated","task_id":"u","patch":{"status":"completed"}}`)
+	s.mu.Lock()
+	_, open := s.tasks["u"]
+	n := len(s.pending)
+	s.mu.Unlock()
+	if open || n != 1 {
+		t.Fatalf("task_updated completed: open=%v pending=%d, want it ended and pending", open, n)
+	}
+}
+
+// A guarded foreground task dropped at its turn's end that Claude later lists as
+// background keeps its own guard and credit.
+func TestADroppedForegroundTaskThatGoesOnInTheBackgroundKeepsItsGuard(t *testing.T) {
+	s, r := newTestSession(t)
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-23"},
+		`{"type":"system","subtype":"task_started","task_id":"sub","run_id":"run-sub","is_backgrounded":false}`)
+	runTurn(t, s, r, owner)
+	feed(s, `{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"sub","run_id":"run-sub"}]}`)
+	o, guarded := s.Guard()
+	if !guarded {
+		t.Fatalf("guard %+v off for a delegated task that went on in the background", o)
+	}
+}
+
+// The remembered ended tasks are bounded by evicting the oldest, so a recent task's
+// wake-up is still credited after many others.
+func TestEndedTasksEvictTheOldest(t *testing.T) {
+	s, r := newTestSession(t)
+	for i := 0; i < maxEndedTasks+5; i++ {
+		id := fmt.Sprint("n", i)
+		feed(s, initLine, bgStarted(id), result("x"))
+		r.next(t)
+		feed(s, notified(id))
+	}
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-24"}, bgStarted("last"))
+	feed(s, notified("last"), initLine, wakeResult("last"))
+	if res := r.next(t); res.Turn.Owner.Inherited == nil || res.Turn.Owner.Inherited.RequestID != "req-24" {
+		t.Fatalf("wake-up %+v, want it credited to req-24", res)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.endedTasks) > maxEndedTasks || len(s.endedOrder) != len(s.endedTasks) {
+		t.Fatalf("endedTasks %d, order %d", len(s.endedTasks), len(s.endedOrder))
 	}
 }
 

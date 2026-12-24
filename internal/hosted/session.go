@@ -187,20 +187,25 @@ type Session struct {
 	// ended are background tasks that ended, guarded or not, by run id: a wake-up turn
 	// is credited to the task it reports. Bounded; an entry goes when credited.
 	endedTasks map[string]Owner
-	exitErr    error
-	failure    error // why the session stopped the agent itself
-	seq        uint64
-	nextTurn   uint64
-	nextCtl    uint64
-	history    []Event
-	subs       map[*Subscription]struct{}
-	controls   map[string]chan controlReply
+	endedOrder []string // endedTasks' run ids, oldest first, for eviction
+	// dropped are guarded foreground tasks dropped when their turn ended with no end
+	// event; if Claude later lists one as background it gets its own guard back.
+	dropped  map[string]task
+	exitErr  error
+	failure  error // why the session stopped the agent itself
+	seq      uint64
+	nextTurn uint64
+	nextCtl  uint64
+	history  []Event
+	subs     map[*Subscription]struct{}
+	controls map[string]chan controlReply
 	// asks are the agent's control requests being answered, by request id.
 	asks map[string]context.CancelFunc
 }
 
 type task struct {
-	owner      Owner
+	owner      Owner // the guard in force when it started: guards while open or pending
+	credit     Owner // the turn that started it: its wake-up turn is credited to this
 	background bool
 	runID      string // Claude's run id, which its wake-up result names in origin.runId
 	order      uint64 // when it was first seen, for a stable choice among tasks
@@ -266,8 +271,16 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 		// Let the reader drain what the agent wrote, then unblock it.
 		select {
 		case <-readDone:
+			return
 		case <-time.After(outputDrain):
-			stdout.Close()
+			closeOutput(stdout)
+		}
+		// A blocked read may not return when the pipe is closed (Windows): end the
+		// session without it.
+		select {
+		case <-readDone:
+		case <-time.After(outputDrain):
+			s.ended(err)
 		}
 	}()
 	go s.read(stdout, exited, readDone)
@@ -284,6 +297,7 @@ func newSession(cfg Config, ctx context.Context, stop context.CancelFunc) *Sessi
 		asks:       map[string]context.CancelFunc{},
 		tasks:      map[string]task{},
 		endedTasks: map[string]Owner{},
+		dropped:    map[string]task{},
 	}
 }
 
@@ -430,9 +444,8 @@ func (s *Session) guardOwnerLocked() (Owner, bool) {
 func (s *Session) ForgetBackground() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.tasks = map[string]task{}
+	// Tasks still open keep their guard; only the ended, unreported ones go.
 	s.pending = nil
-	s.endedTasks = map[string]Owner{}
 }
 
 // Queued is a copy of the turns waiting to be sent, in order.
@@ -585,6 +598,18 @@ func (s *Session) dispatchLocked() {
 		"message": map[string]any{"role": "user", "content": t.Prompt}})
 }
 
+// closeOutput closes the agent's output pipe to unblock the reader (a variable for tests).
+var closeOutput = func(f io.Closer) { _ = f.Close() }
+
+func (s *Session) isDone() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // lifecycleWait is how long a sent prompt may go without any lifecycle event before
 // the session is ended as unsupported (Claude Code 2.1.357 sends "queued" at once).
 var lifecycleWait = 30 * time.Second
@@ -592,6 +617,9 @@ var lifecycleWait = 30 * time.Second
 // answeredWait is how long a prompt that has its result waits for its lifecycle end
 // before it is finished anyway, so a lost event cannot stall the queue.
 var answeredWait = 5 * time.Second
+
+// maxEndedTasks bounds the ended tasks remembered for crediting wake-up turns.
+const maxEndedTasks = 256
 
 // outputDrain is how long output is still read after the agent process exits.
 const outputDrain = 2 * time.Second
@@ -628,6 +656,10 @@ func (s *Session) read(stdout io.ReadCloser, exited <-chan error, readDone chan<
 // ended finishes every turn and subscription once the process has exited.
 func (s *Session) ended(err error) {
 	s.mu.Lock()
+	if s.isDone() {
+		s.mu.Unlock()
+		return // the waiter already ended it
+	}
 	if s.failure != nil {
 		err = s.failure
 	}
@@ -670,6 +702,9 @@ func (s *Session) ended(err error) {
 func (s *Session) handle(h header, line []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.isDone() {
+		return // ended without the reader (output read after the drain time)
+	}
 	if h.SessionID != "" {
 		s.sessionID = h.SessionID
 	}
@@ -782,6 +817,11 @@ func (s *Session) systemLocked(h header) {
 		s.taskSeenLocked(id, h.RunID, h.IsBackgrounded)
 	case "task_notification":
 		s.taskEndedLocked(h.TaskID)
+	case "task_updated":
+		switch h.PatchStatus {
+		case "completed", "failed", "stopped", "killed", "cancelled":
+			s.taskEndedLocked(h.TaskID)
+		}
 	case "background_tasks_changed":
 		if !h.tasksSet {
 			return
@@ -815,9 +855,24 @@ func (s *Session) agentTurnLocked() *Turn {
 func (s *Session) taskSeenLocked(id, runID string, background bool) {
 	tk, ok := s.tasks[id]
 	if !ok {
+		if old, was := s.dropped[id]; was && background {
+			tk, ok = old, true // a dropped foreground task that went on in the background
+			delete(s.dropped, id)
+		}
+	}
+	if !ok {
 		s.taskSeq++
 		o, _ := s.guardOwnerLocked()
-		tk = task{owner: o, order: s.taskSeq}
+		credit := Owner{Kind: OwnerLocal}
+		if r := s.runningLocked(); r != nil {
+			credit = r.Owner
+		} else if s.lastStarted != nil {
+			credit = *s.lastStarted
+		}
+		if credit.Kind == OwnerAgent && credit.Inherited != nil {
+			credit = *credit.Inherited
+		}
+		tk = task{owner: o, credit: credit, order: s.taskSeq}
 	}
 	tk.background = tk.background || background
 	if runID != "" {
@@ -835,8 +890,15 @@ func (s *Session) taskEndedLocked(id string) {
 		return
 	}
 	delete(s.tasks, id)
-	if tk.background && tk.runID != "" && len(s.endedTasks) < 256 {
-		s.endedTasks[tk.runID] = tk.owner
+	if tk.background && tk.runID != "" {
+		if _, dup := s.endedTasks[tk.runID]; !dup {
+			if len(s.endedOrder) >= maxEndedTasks {
+				delete(s.endedTasks, s.endedOrder[0])
+				s.endedOrder = s.endedOrder[1:]
+			}
+			s.endedOrder = append(s.endedOrder, tk.runID)
+		}
+		s.endedTasks[tk.runID] = tk.credit
 	}
 	if tk.owner.Guarded() && tk.background {
 		s.pending = append(s.pending, tk)
@@ -845,6 +907,19 @@ func (s *Session) taskEndedLocked(id string) {
 
 func (s *Session) resultLocked(h header) {
 	s.busy = false
+	// A foreground task with no end event by the end of its turn is over: Claude does
+	// not wake for it. Background ones go on.
+	for id, tk := range s.tasks {
+		if !tk.background {
+			delete(s.tasks, id)
+			if tk.owner.Guarded() {
+				if len(s.dropped) >= maxEndedTasks {
+					clear(s.dropped)
+				}
+				s.dropped[id] = tk
+			}
+		}
+	}
 	if s.current != nil && !s.curQueued && slices.Contains(h.UserUUIDs, s.current.UUID) {
 		// The prompt was answered with no lifecycle event for it: unsupported.
 		s.failLocked(ErrNoLifecycle)
@@ -862,9 +937,8 @@ func (s *Session) resultLocked(h header) {
 			t = s.agentTurnLocked()
 		}
 		if o, ok := s.endedTasks[h.OriginRunID]; ok && h.Origin == "task-notification" {
-			// Credited to the task the turn reports, not to whichever guard was in force.
-			// Its Guarded flag still reflects every guard in force.
-			delete(s.endedTasks, h.OriginRunID)
+			// Credited to the turn that started the task it reports, not to whichever
+			// guard was in force. Its Guarded flag still reflects every guard in force.
 			t.Owner.Inherited = &o
 		}
 		s.endLocked(*t, h, s.guardedLocked())
@@ -899,6 +973,10 @@ func (s *Session) resultLocked(h header) {
 	// is reported. A result naming no run clears nothing.
 	if h.Origin == "task-notification" && h.OriginRunID != "" {
 		s.pending = slices.DeleteFunc(s.pending, func(tk task) bool { return tk.runID == h.OriginRunID })
+		if _, ok := s.endedTasks[h.OriginRunID]; ok {
+			delete(s.endedTasks, h.OriginRunID)
+			s.endedOrder = slices.DeleteFunc(s.endedOrder, func(id string) bool { return id == h.OriginRunID })
+		}
 	}
 }
 
