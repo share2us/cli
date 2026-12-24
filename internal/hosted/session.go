@@ -176,20 +176,25 @@ type Session struct {
 	// carry. One still open when its turn ends runs in the background and wakes the agent
 	// when it ends.
 	tasks map[string]task
-	// woken is the guarded owner of a background task that has ended and whose end
-	// Claude has not yet reported in a turn of its own. The guard is sticky (owner,
-	// 2026-12-24): until a result marked as a task notification comes, or the owner
-	// clears it (ForgetBackground), every turn is guarded.
-	// Nothing tries to work out which turn took the notification in.
-	woken    *Owner
-	exitErr  error
-	failure  error // why the session stopped the agent itself
-	seq      uint64
-	nextTurn uint64
-	nextCtl  uint64
-	history  []Event
-	subs     map[*Subscription]struct{}
-	controls map[string]chan controlReply
+	// pending are the guarded background tasks that have ended and whose end Claude
+	// has not yet reported in a turn of its own, oldest first. The guard is sticky
+	// (owner, 2026-12-24): while any is pending every turn is guarded. One is cleared by
+	// the result of Claude's turn for it (origin task-notification with its run id), or
+	// all by the owner (ForgetBackground). Nothing tries to work out which other turn
+	// may have taken a notification in.
+	pending []task
+	taskSeq uint64
+	// ended are background tasks that ended, guarded or not, by run id: a wake-up turn
+	// is credited to the task it reports. Bounded; an entry goes when credited.
+	endedTasks map[string]Owner
+	exitErr    error
+	failure    error // why the session stopped the agent itself
+	seq        uint64
+	nextTurn   uint64
+	nextCtl    uint64
+	history    []Event
+	subs       map[*Subscription]struct{}
+	controls   map[string]chan controlReply
 	// asks are the agent's control requests being answered, by request id.
 	asks map[string]context.CancelFunc
 }
@@ -197,6 +202,8 @@ type Session struct {
 type task struct {
 	owner      Owner
 	background bool
+	runID      string // Claude's run id, which its wake-up result names in origin.runId
+	order      uint64 // when it was first seen, for a stable choice among tasks
 }
 
 // Start runs the agent process. It is stopped by ctx or Close.
@@ -270,12 +277,13 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 func newSession(cfg Config, ctx context.Context, stop context.CancelFunc) *Session {
 	return &Session{
 		cfg: cfg, done: make(chan struct{}), ctx: ctx, stop: stop,
-		results:   newResultQueue(cfg.OnResult),
-		sessionID: cfg.SessionID,
-		subs:      map[*Subscription]struct{}{},
-		controls:  map[string]chan controlReply{},
-		asks:      map[string]context.CancelFunc{},
-		tasks:     map[string]task{},
+		results:    newResultQueue(cfg.OnResult),
+		sessionID:  cfg.SessionID,
+		subs:       map[*Subscription]struct{}{},
+		controls:   map[string]chan controlReply{},
+		asks:       map[string]context.CancelFunc{},
+		tasks:      map[string]task{},
+		endedTasks: map[string]Owner{},
 	}
 }
 
@@ -397,13 +405,18 @@ func (s *Session) guardOwnerLocked() (Owner, bool) {
 			return t.Owner, true
 		}
 	}
-	if s.woken != nil {
-		return *s.woken, true
+	if len(s.pending) > 0 {
+		return s.pending[0].owner, true
 	}
+	var oldest *task
 	for _, tk := range s.tasks {
-		if tk.owner.Guarded() && (tk.background || s.busy) {
-			return tk.owner, true
+		if tk.owner.Guarded() && (oldest == nil || tk.order < oldest.order) {
+			tk := tk
+			oldest = &tk
 		}
+	}
+	if oldest != nil {
+		return oldest.owner, true // an open guarded task, foreground or background
 	}
 	if r := s.runningLocked(); r != nil {
 		return r.Owner, false
@@ -418,7 +431,8 @@ func (s *Session) ForgetBackground() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tasks = map[string]task{}
-	s.woken = nil
+	s.pending = nil
+	s.endedTasks = map[string]Owner{}
 }
 
 // Queued is a copy of the turns waiting to be sent, in order.
@@ -765,8 +779,7 @@ func (s *Session) systemLocked(h header) {
 			// lists no such task.
 			id = "unknown-" + strconv.FormatUint(s.seq+1, 10)
 		}
-		o, _ := s.guardOwnerLocked()
-		s.tasks[id] = task{owner: o, background: h.IsBackgrounded || s.tasks[id].background}
+		s.taskSeenLocked(id, h.RunID, h.IsBackgrounded)
 	case "task_notification":
 		s.taskEndedLocked(h.TaskID)
 	case "background_tasks_changed":
@@ -774,18 +787,12 @@ func (s *Session) systemLocked(h header) {
 			return
 		}
 		open := map[string]bool{}
-		for _, id := range h.Tasks {
-			open[id] = true
-			if tk, ok := s.tasks[id]; ok {
-				tk.background = true
-				s.tasks[id] = tk
-			} else {
-				o, _ := s.guardOwnerLocked()
-				s.tasks[id] = task{owner: o, background: true}
-			}
+		for _, ref := range h.Tasks {
+			open[ref.ID] = true
+			s.taskSeenLocked(ref.ID, ref.RunID, true)
 		}
 		for id, tk := range s.tasks {
-			if !open[id] && (tk.background || !s.busy) {
+			if !open[id] && tk.background {
 				s.taskEndedLocked(id)
 			}
 		}
@@ -803,28 +810,41 @@ func (s *Session) agentTurnLocked() *Turn {
 		Queued: now, Started: now}
 }
 
-// taskEndedLocked forgets an ended task. A guarded background task (or one that ends
-// while the agent is idle) leaves the sticky guard behind; a foreground tool ending
-// inside its own turn leaves nothing.
+// taskSeenLocked records a task, first seen with the guard in force; background is set
+// once Claude says so (is_backgrounded, or listed in background_tasks_changed).
+func (s *Session) taskSeenLocked(id, runID string, background bool) {
+	tk, ok := s.tasks[id]
+	if !ok {
+		s.taskSeq++
+		o, _ := s.guardOwnerLocked()
+		tk = task{owner: o, order: s.taskSeq}
+	}
+	tk.background = tk.background || background
+	if runID != "" {
+		tk.runID = runID
+	}
+	s.tasks[id] = tk
+}
+
+// taskEndedLocked forgets an ended task. A guarded background task leaves the sticky
+// guard behind until Claude reports it; a foreground tool leaves nothing (Claude does
+// not wake for it).
 func (s *Session) taskEndedLocked(id string) {
 	tk, ok := s.tasks[id]
 	if !ok {
 		return
 	}
 	delete(s.tasks, id)
-	if tk.owner.Guarded() && (tk.background || !s.busy) {
-		o := tk.owner
-		s.woken = &o
+	if tk.background && tk.runID != "" && len(s.endedTasks) < 256 {
+		s.endedTasks[tk.runID] = tk.owner
+	}
+	if tk.owner.Guarded() && tk.background {
+		s.pending = append(s.pending, tk)
 	}
 }
 
 func (s *Session) resultLocked(h header) {
 	s.busy = false
-	// A task still open when its turn ends runs in the background from now on.
-	for id, tk := range s.tasks {
-		tk.background = true
-		s.tasks[id] = tk
-	}
 	if s.current != nil && !s.curQueued && slices.Contains(h.UserUUIDs, s.current.UUID) {
 		// The prompt was answered with no lifecycle event for it: unsupported.
 		s.failLocked(ErrNoLifecycle)
@@ -840,6 +860,12 @@ func (s *Session) resultLocked(h header) {
 		t := s.agent
 		if t == nil {
 			t = s.agentTurnLocked()
+		}
+		if o, ok := s.endedTasks[h.OriginRunID]; ok && h.Origin == "task-notification" {
+			// Credited to the task the turn reports, not to whichever guard was in force.
+			// Its Guarded flag still reflects every guard in force.
+			delete(s.endedTasks, h.OriginRunID)
+			t.Owner.Inherited = &o
 		}
 		s.endLocked(*t, h, s.guardedLocked())
 		s.agent = nil
@@ -869,11 +895,10 @@ func (s *Session) resultLocked(h header) {
 			})
 		}
 	}
-	// The sticky guard ends when Claude reports a turn of its own for a task
-	// notification. A guarded task still open keeps the guard on by itself, and leaves
-	// it behind again when it ends.
-	if s.woken != nil && h.Origin == "task-notification" {
-		s.woken = nil
+	// Claude's turn for a task's notification names the task's run: that pending task
+	// is reported. A result naming no run clears nothing.
+	if h.Origin == "task-notification" && h.OriginRunID != "" {
+		s.pending = slices.DeleteFunc(s.pending, func(tk task) bool { return tk.runID == h.OriginRunID })
 	}
 }
 

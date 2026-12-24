@@ -164,8 +164,8 @@ func fakeAgent() {
 		text := "done: " + prompt + cancelNote
 		if strings.Contains(prompt, "AUTO") || strings.Contains(prompt, "LOST") || strings.Contains(prompt, "FOLD") {
 			emit(map[string]any{"type": "system", "subtype": "background_tasks_changed",
-				"tasks": []any{map[string]any{"task_id": "bg1"}}})
-			emit(map[string]any{"type": "system", "subtype": "task_started", "task_id": "bg1", "is_backgrounded": true})
+				"tasks": []any{map[string]any{"task_id": "bg1", "run_id": "run-bg1"}}})
+			emit(map[string]any{"type": "system", "subtype": "task_started", "task_id": "bg1", "run_id": "run-bg1", "is_backgrounded": true})
 		}
 		if strings.Contains(prompt, "ASK") {
 			emit(map[string]any{"type": "control_request", "request_id": "c1",
@@ -286,7 +286,7 @@ func fakeAgent() {
 				}
 			}
 			emit(map[string]any{"type": "result", "subtype": "success", "is_error": false,
-				"result": wake, "origin": map[string]any{"kind": "task-notification"}})
+				"result": wake, "origin": map[string]any{"kind": "task-notification", "runId": "run-bg1"}})
 		}
 		if strings.Contains(prompt, "FOLD") {
 			time.Sleep(300 * time.Millisecond)
@@ -1008,7 +1008,7 @@ func TestUnknownBackgroundTaskShapesKeepTheGuard(t *testing.T) {
 		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"queued"}`,
 		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"started"}`,
 		`{"type":"system","subtype":"init"}`,
-		`{"type":"system","subtype":"task_started","task_id":"bg","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"bg","run_id":"run-bg","is_backgrounded":true}`,
 		`{"type":"system","subtype":"task_started","is_backgrounded":true}`,
 		`{"type":"result","subtype":"success","result":"started"}`,
 		`{"type":"command_lifecycle","command_uuid":"`+u+`","state":"completed"}`,
@@ -1169,7 +1169,7 @@ func taskWithBackgroundWork(t *testing.T, s *Session, r *results) Turn {
 	s.Enqueue(Owner{Kind: OwnerTask, RequestID: "req-13"}, "task")
 	u := s.current.UUID
 	feed(s, lc(u, "queued"), lc(u, "started"), initLine,
-		`{"type":"system","subtype":"task_started","task_id":"bg","is_backgrounded":true}`)
+		`{"type":"system","subtype":"task_started","task_id":"bg","run_id":"run-bg","is_backgrounded":true}`)
 	p, _ := s.Enqueue(owner, "OWNERPROMPT")
 	feed(s, `{"type":"result","subtype":"success","result":"started","user_message_uuids":["`+u+`"]}`,
 		`{"type":"system","subtype":"task_notification","task_id":"bg","status":"completed"}`,
@@ -1201,7 +1201,7 @@ func TestANotificationDuringAnotherTurnKeepsTheGuardForTheWakeUp(t *testing.T) {
 	s.Enqueue(Owner{Kind: OwnerTask, RequestID: "req-14"}, "task")
 	u := s.current.UUID
 	feed(s, lc(u, "queued"), lc(u, "started"), initLine,
-		`{"type":"system","subtype":"task_started","task_id":"bg","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"bg","run_id":"run-bg","is_backgrounded":true}`,
 		`{"type":"result","subtype":"success","result":"started","user_message_uuids":["`+u+`"]}`, lc(u, "completed"))
 	r.next(t)
 	p, _ := s.Enqueue(owner, "mine")
@@ -1215,7 +1215,7 @@ func TestANotificationDuringAnotherTurnKeepsTheGuardForTheWakeUp(t *testing.T) {
 	if _, guarded := s.Guard(); !guarded {
 		t.Fatal("guard ended before the agent's turn for the task's notification")
 	}
-	feed(s, initLine, `{"type":"result","subtype":"success","result":"wake","origin":{"kind":"task-notification"}}`)
+	feed(s, initLine, `{"type":"result","subtype":"success","result":"wake","origin":{"kind":"task-notification","runId":"run-bg"}}`)
 	if wake := r.next(t); !wake.Guarded {
 		t.Fatalf("wake-up turn %+v ran unguarded", wake)
 	}
@@ -1232,7 +1232,7 @@ func TestTheGuardStaysOnUntilClaudeReportsTheTasksNotification(t *testing.T) {
 	s.Enqueue(Owner{Kind: OwnerTask, RequestID: "req-13"}, "task")
 	u := s.current.UUID
 	feed(s, lc(u, "queued"), lc(u, "started"), initLine,
-		`{"type":"system","subtype":"task_started","task_id":"bg","is_backgrounded":true}`)
+		`{"type":"system","subtype":"task_started","task_id":"bg","run_id":"run-bg","is_backgrounded":true}`)
 	p, _ := s.Enqueue(owner, "OWNERPROMPT")
 	feed(s, `{"type":"result","subtype":"success","result":"started","user_message_uuids":["`+u+`"]}`,
 		`{"type":"system","subtype":"background_tasks_changed","tasks":[]}`,
@@ -1246,7 +1246,7 @@ func TestTheGuardStaysOnUntilClaudeReportsTheTasksNotification(t *testing.T) {
 	if res := r.next(t); res.Turn.ID != p.ID || !res.Guarded {
 		t.Fatalf("owner turn %+v, want it guarded until Claude reports the notification", res)
 	}
-	feed(s, initLine, `{"type":"result","subtype":"success","result":"wake","origin":{"kind":"task-notification"}}`)
+	feed(s, initLine, `{"type":"result","subtype":"success","result":"wake","origin":{"kind":"task-notification","runId":"run-bg"}}`)
 	wake := r.next(t)
 	if !wake.Guarded || wake.Turn.Owner.Inherited == nil || wake.Turn.Owner.Inherited.RequestID != "req-13" {
 		t.Fatalf("wake-up turn %+v, want it under the task's guard", wake)
@@ -1316,20 +1316,120 @@ func TestAPromptFoldedIntoTheNotificationTurnReportsTheGuard(t *testing.T) {
 	s.Enqueue(Owner{Kind: OwnerTask, RequestID: "req-15"}, "task")
 	u := s.current.UUID
 	feed(s, lc(u, "queued"), lc(u, "started"), initLine,
-		`{"type":"system","subtype":"task_started","task_id":"bg","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"bg","run_id":"run-bg","is_backgrounded":true}`,
 		`{"type":"result","subtype":"success","result":"started","user_message_uuids":["`+u+`"]}`, lc(u, "completed"),
 		`{"type":"system","subtype":"task_notification","task_id":"bg","status":"completed"}`)
 	r.next(t)
 	p, _ := s.Enqueue(owner, "mine")
 	v := p.UUID
 	feed(s, lc(v, "queued"), initLine, lc(v, "started"),
-		`{"type":"result","subtype":"success","result":"both","origin":{"kind":"task-notification"},"user_message_uuids":["`+v+`"]}`,
+		`{"type":"result","subtype":"success","result":"both","origin":{"kind":"task-notification","runId":"run-bg"},"user_message_uuids":["`+v+`"]}`,
 		lc(v, "completed"))
 	if res := r.next(t); res.Turn.ID != p.ID || !res.Guarded {
 		t.Fatalf("folded prompt %+v, want it reported as guarded", res)
 	}
 	if _, guarded := s.Guard(); guarded {
 		t.Fatal("guard still on after the notification turn")
+	}
+}
+
+// runTurn feeds one complete prompt turn: lifecycle, init, extra events, result.
+func runTurn(t *testing.T, s *Session, r *results, o Owner, extra ...string) Result {
+	t.Helper()
+	turn, err := s.Enqueue(o, "turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := turn.UUID
+	lines := append([]string{lc(u, "queued"), lc(u, "started"), initLine}, extra...)
+	lines = append(lines, `{"type":"result","subtype":"success","result":"ok","user_message_uuids":["`+u+`"]}`, lc(u, "completed"))
+	feed(s, lines...)
+	return r.next(t)
+}
+
+func bgStarted(id string) string {
+	return `{"type":"system","subtype":"task_started","task_id":"` + id + `","run_id":"run-` + id + `","is_backgrounded":true}`
+}
+
+func notified(id string) string {
+	return `{"type":"system","subtype":"task_notification","task_id":"` + id + `","status":"completed"}`
+}
+
+func wakeResult(id string) string {
+	return `{"type":"result","subtype":"success","result":"wake ` + id + `","origin":{"kind":"task-notification","runId":"run-` + id + `"}}`
+}
+
+// The owner's own background task X is reported while a delivered task's task Y has
+// ended unreported: X's report does not lift Y's guard, and is credited to the owner.
+func TestAnotherTasksReportDoesNotLiftTheGuard(t *testing.T) {
+	s, r := newTestSession(t)
+	runTurn(t, s, r, owner, bgStarted("x"))
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-16"}, bgStarted("y"))
+	feed(s, notified("x"), initLine, notified("y"), wakeResult("x"))
+	x := r.next(t)
+	if x.Turn.Owner.Inherited == nil || x.Turn.Owner.Inherited.Kind != OwnerLocal || !x.Guarded {
+		t.Fatalf("X's wake-up %+v, want it credited to the owner and run guarded (Y was pending)", x)
+	}
+	if _, guarded := s.Guard(); !guarded {
+		t.Fatal("X's report lifted the guard of Y, which is still unreported")
+	}
+	feed(s, initLine, wakeResult("y"))
+	y := r.next(t)
+	if y.Turn.Owner.Inherited == nil || y.Turn.Owner.Inherited.RequestID != "req-16" {
+		t.Fatalf("Y's wake-up %+v", y)
+	}
+	if _, guarded := s.Guard(); guarded {
+		t.Fatal("guard on after both reports")
+	}
+}
+
+// Two delivered tasks' background work ends; each wake-up is credited to its own
+// request, and the guard stays until both are reported.
+func TestEachWakeUpIsCreditedToItsOwnTask(t *testing.T) {
+	s, r := newTestSession(t)
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-1"}, bgStarted("a"))
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-2"}, bgStarted("b"))
+	feed(s, notified("a"), notified("b"), initLine, wakeResult("a"))
+	if a := r.next(t); a.Turn.Owner.Inherited == nil || a.Turn.Owner.Inherited.RequestID != "req-1" {
+		t.Fatalf("A's wake-up %+v, want it credited to req-1", a)
+	}
+	if _, guarded := s.Guard(); !guarded {
+		t.Fatal("guard lifted while B is unreported")
+	}
+	feed(s, initLine, wakeResult("b"))
+	if b := r.next(t); b.Turn.Owner.Inherited == nil || b.Turn.Owner.Inherited.RequestID != "req-2" {
+		t.Fatalf("B's wake-up %+v, want it credited to req-2", b)
+	}
+	if _, guarded := s.Guard(); guarded {
+		t.Fatal("guard on after both reports")
+	}
+}
+
+// A foreground tool whose notification comes after its turn's result leaves no guard:
+// Claude does not wake for it.
+func TestALateForegroundNotificationLeavesNoGuard(t *testing.T) {
+	s, r := newTestSession(t)
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-17"},
+		`{"type":"system","subtype":"task_started","task_id":"fg","run_id":"run-fg","is_backgrounded":false}`)
+	feed(s, notified("fg"))
+	if _, guarded := s.Guard(); guarded {
+		t.Fatal("a foreground tool's late notification left the sticky guard on")
+	}
+}
+
+// A wake-up turn whose result names no run is credited to the guard in force when it
+// started (a delivered task's unreported work), not to the owner's last prompt.
+func TestAWakeUpNamingNoRunKeepsTheGuardItStartedUnder(t *testing.T) {
+	s, r := newTestSession(t)
+	runTurn(t, s, r, Owner{Kind: OwnerTask, RequestID: "req-18"}, bgStarted("z"))
+	runTurn(t, s, r, owner)
+	feed(s, notified("z"), initLine, `{"type":"result","subtype":"success","result":"wake","origin":{"kind":"task-notification"}}`)
+	res := r.next(t)
+	if res.Turn.Owner.Inherited == nil || res.Turn.Owner.Inherited.RequestID != "req-18" || !res.Guarded {
+		t.Fatalf("wake-up %+v, want it under req-18's guard", res)
+	}
+	if _, guarded := s.Guard(); !guarded {
+		t.Fatal("a report naming no run lifted the guard")
 	}
 }
 

@@ -26,11 +26,15 @@ type header struct {
 	ReqSubtype     string // control_request: request.subtype
 	Reply          controlReply
 	ReplyID        string // control_response: response.request_id
-	Tasks          []string
+	Tasks          []taskRef
 	tasksSet       bool
 	UserUUIDs      []string // result: the prompts it answers
 	Origin         string   // result: origin.kind, "task-notification" for a wake-up turn
+	OriginRunID    string   // result: origin.runId, the task run a wake-up turn reports
+	RunID          string   // task events: the task's run id
 }
+
+type taskRef struct{ ID, RunID string }
 
 type controlReply struct {
 	Subtype  string
@@ -54,6 +58,7 @@ func parseHeader(line []byte) (header, bool) {
 		CommandUUID:    str(top["command_uuid"]),
 		State:          str(top["state"]),
 		RequestID:      str(top["request_id"]),
+		RunID:          str(top["run_id"]),
 	}
 	if h.Type == "" {
 		return h, false
@@ -70,6 +75,7 @@ func parseHeader(line []byte) (header, bool) {
 	}
 	if o := object(top["origin"]); o != nil {
 		h.Origin = str(o["kind"])
+		h.OriginRunID = str(o["runId"])
 	}
 	if resp := object(top["response"]); resp != nil {
 		h.ReplyID = str(resp["request_id"])
@@ -82,12 +88,13 @@ func parseHeader(line []byte) (header, bool) {
 		if json.Unmarshal(raw, &list) == nil && list != nil {
 			h.tasksSet = true
 			for _, item := range list {
-				id := str(object(item)["task_id"])
+				obj := object(item)
+				id := str(obj["task_id"])
 				if id == "" {
 					h.tasksSet, h.Tasks = false, nil
 					break
 				}
-				h.Tasks = append(h.Tasks, id)
+				h.Tasks = append(h.Tasks, taskRef{ID: id, RunID: str(obj["run_id"])})
 			}
 		}
 	}
