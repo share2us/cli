@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/share2us/cli-core/daemonctl"
@@ -41,6 +42,13 @@ func (a app) agentHost(args []string) int {
 		}
 		dir = wd
 	}
+	// The daemon runs elsewhere: a relative path must be resolved against this shell's directory, not the daemon's.
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "cannot resolve %s: %v\n", dir, err)
+		return 1
+	}
+	dir = abs
 	resp, ok := daemonctl.Call(daemonctl.Request{Op: "hosted-start", Args: map[string]string{"project": dir, "name": name}})
 	if !ok {
 		fmt.Fprintf(a.stderr, "The background service is not running; start it first (%s daemon start).\n", commandName)

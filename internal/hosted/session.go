@@ -88,10 +88,18 @@ type Turn struct {
 	Finished time.Time `json:"finished,omitzero"`
 }
 
+// Result subtypes the session itself produces.
+const (
+	// Exited: the agent process ended before the turn finished (a queued turn included).
+	Exited = "exited"
+	// NotStarted: OnStart refused the turn; it was never written to the agent.
+	NotStarted = "not_started"
+)
+
 // Result is how a turn ended.
 type Result struct {
 	Turn      Turn
-	Subtype   string // success, error_during_execution, error_max_turns, ... or "exited"
+	Subtype   string // success, error_during_execution, error_max_turns, ..., Exited or NotStarted
 	IsError   bool
 	Text      string // the final message, when the turn succeeded
 	SessionID string
@@ -125,8 +133,9 @@ type Config struct {
 	SessionID string
 	// OnStart is called for each prompt right before it is written to the agent, with
 	// the session's lock held: it must be quick and must not call the session's methods.
-	// A caller records there that the turn has started (it may run from now on).
-	OnStart func(Turn)
+	// A caller records there that the turn has started (it may run from now on). Returning
+	// false refuses the turn: it is not written, and ends at once with a NotStarted result.
+	OnStart func(Turn) bool
 	// OnResult is called once per finished turn, in order, on a goroutine of its own:
 	// it may call the session's methods, including Interrupt.
 	OnResult func(Result)
@@ -467,14 +476,41 @@ func (s *Session) Queued() []Turn {
 // sends prompts, so a turn that ends meanwhile cannot be followed by the next prompt
 // ahead of the interrupt, which then finds Claude idle and does nothing.
 func (s *Session) Interrupt(ctx context.Context) (bool, error) {
+	return s.interrupt(ctx, "")
+}
+
+// Cancel stops one turn: a queued turn is withdrawn, a turn written but not started yet is interrupted as it
+// starts, and a running one is interrupted. Any other turn is left alone, so a turn that has just ended never
+// turns into an interrupt of the next one. It reports whether it acted on the turn. A turn folded into another
+// prompt's answer is not interrupted (that would stop the other turn).
+func (s *Session) Cancel(ctx context.Context, turnID string) (bool, error) {
+	if turnID == "" {
+		return false, nil
+	}
+	return s.interrupt(ctx, turnID)
+}
+
+func (s *Session) interrupt(ctx context.Context, only string) (bool, error) {
 	s.mu.Lock()
+	if only != "" {
+		for i, t := range s.queue {
+			if t.ID == only {
+				s.queue = append(s.queue[:i], s.queue[i+1:]...)
+				s.mu.Unlock()
+				return true, nil
+			}
+		}
+	}
 	if s.closedLocked() {
 		s.mu.Unlock()
 		return false, nil
 	}
 	t := s.runningLocked()
+	if t != nil && only != "" && t.ID != only {
+		t = nil
+	}
 	if t == nil {
-		if s.current != nil && s.curResult == nil && s.curFolded == nil && !s.curStarted {
+		if s.current != nil && (only == "" || s.current.ID == only) && s.curResult == nil && s.curFolded == nil && !s.curStarted {
 			// Sent but not started yet: an interrupt now could reach an idle Claude and do
 			// nothing, so it is held and sent when the prompt starts.
 			s.interrupted, s.pendingInterrupt = s.current.ID, s.current.ID
@@ -589,8 +625,11 @@ func (s *Session) dispatchLocked() {
 	s.current = &t
 	s.curStarted, s.curInit, s.curResult, s.curEnded = false, false, nil, ""
 	s.curQueued, s.curFolded, s.curGuarded = false, nil, false
-	if s.cfg.OnStart != nil {
-		s.cfg.OnStart(t)
+	if s.cfg.OnStart != nil && !s.cfg.OnStart(t) {
+		s.current = nil
+		s.endLocked(t, header{Subtype: NotStarted, IsError: true, Result: "the turn was refused before it was written"}, false)
+		s.dispatchLocked()
+		return
 	}
 	s.out.send(map[string]any{"type": "user", "uuid": t.UUID,
 		"message": map[string]any{"role": "user", "content": t.Prompt}})
@@ -676,13 +715,13 @@ func (s *Session) ended(err error) {
 		if t != nil {
 			done := *t
 			done.Finished = now
-			s.results.push(Result{Turn: done, Subtype: "exited", IsError: true,
+			s.results.push(Result{Turn: done, Subtype: Exited, IsError: true,
 				Text: "the agent process exited: " + err.Error(), SessionID: s.sessionID,
 				Interrupted: s.interrupted == t.ID, Guarded: s.guardedLocked()})
 		}
 	}
 	for _, t := range s.queue {
-		s.results.push(Result{Turn: t, Subtype: "exited", IsError: true,
+		s.results.push(Result{Turn: t, Subtype: Exited, IsError: true,
 			Text: "the agent process exited before this prompt was sent: " + err.Error(), SessionID: s.sessionID,
 			Guarded: t.Owner.Guarded()})
 	}

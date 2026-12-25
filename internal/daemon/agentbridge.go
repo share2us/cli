@@ -916,6 +916,14 @@ func (rt *Runtime) holdInjectState(ctx context.Context, client AgentClient, runn
 				if rt.deliverHosted(ctx, client, deps, req, shown, prompt, senderName, time.Since(began)) {
 					return
 				}
+				if time.Since(began) > injectHoldMax {
+					deps.logf("agent-bridge: inject %s gave up: hosted session %s did not run again", req.ID, req.TargetSessionID)
+					rt.hopSettled(deps, req)
+					_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
+						Target: req.TargetSessionID, Mode: "expired", Status: "failed", Prompt: shown, Waited: time.Since(began).Round(time.Second).String()})
+					_ = client.AgentReportResult(ctx, req.ID, "failed", "the hosted session did not run again within "+injectHoldMax.String()+", so the prompt did not run")
+					return
+				}
 				continue // being restarted: wait for it
 			}
 			// Prefer a proven channel; if the organisation blocks it, a verified

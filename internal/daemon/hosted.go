@@ -71,8 +71,12 @@ var (
 )
 
 type hostedHost struct {
-	mu       sync.Mutex
+	mu sync.Mutex
+	// life ends when the service stops; ctx runs the Claude processes and ends only after closeAll, so a stop
+	// closes them gracefully instead of killing them mid-turn.
+	life     context.Context
 	ctx      context.Context
+	cancel   context.CancelFunc
 	logf     func(string, ...any)
 	strict   bool
 	sessions map[string]*hostedEntry
@@ -85,8 +89,9 @@ type hostedEntry struct {
 	sess *hosted.Session
 	// waiters get the result of a turn, by turn id.
 	waiters map[string]chan hosted.Result
-	// starting is called when a delivered request's turn is written to Claude, by request id.
-	starting map[string]func()
+	// starting is called when a delivered request's turn is about to be written to Claude, by request id; false
+	// refuses the turn.
+	starting map[string]func() bool
 	// early keeps a result that came before its waiter was registered (the turn ran at once).
 	early    map[string]hosted.Result
 	stopped  bool // the owner stopped it: not restarted
@@ -96,11 +101,12 @@ type hostedEntry struct {
 
 func (rt *Runtime) hostedSessions() *hostedHost {
 	rt.hostedOnce.Do(func() {
-		ctx := rt.life
-		if ctx == nil {
-			ctx = context.Background()
+		life := rt.life
+		if life == nil {
+			life = context.Background()
 		}
-		rt.hosted = &hostedHost{ctx: ctx, logf: func(string, ...any) {}, sessions: map[string]*hostedEntry{}}
+		ctx, cancel := context.WithCancel(context.WithoutCancel(life))
+		rt.hosted = &hostedHost{life: life, ctx: ctx, cancel: cancel, logf: func(string, ...any) {}, sessions: map[string]*hostedEntry{}}
 	})
 	return rt.hosted
 }
@@ -170,12 +176,15 @@ func (h *hostedHost) restore() int {
 	n := 0
 	for _, rec := range list {
 		h.mu.Lock()
-		e := &hostedEntry{rec: rec, waiters: map[string]chan hosted.Result{}, starting: map[string]func(){}, early: map[string]hosted.Result{}}
+		e := &hostedEntry{rec: rec, waiters: map[string]chan hosted.Result{}, starting: map[string]func() bool{}, early: map[string]hosted.Result{}}
 		h.sessions[rec.SessionID] = e
 		err := h.launchLocked(e)
-		h.mu.Unlock()
 		if err != nil {
 			h.logf("hosted: could not resume session %s in %s: %v", rec.SessionID, rec.Project, err)
+			h.retryLocked(e, nil)
+		}
+		h.mu.Unlock()
+		if err != nil {
 			continue
 		}
 		n++
@@ -185,10 +194,11 @@ func (h *hostedHost) restore() int {
 
 // start hosts a new Claude session in project and returns its session id.
 func (h *hostedHost) start(project, name string) (string, error) {
-	abs, err := filepath.Abs(project)
-	if err != nil {
-		return "", err
+	if !filepath.IsAbs(project) {
+		// The daemon's working directory is not the caller's: a relative path would name the wrong folder.
+		return "", fmt.Errorf("%s is not an absolute path", project)
 	}
+	abs := filepath.Clean(project)
 	if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
 		return "", fmt.Errorf("%s is not a directory", abs)
 	}
@@ -199,7 +209,7 @@ func (h *hostedHost) start(project, name string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e := &hostedEntry{rec: hostedRecord{SessionID: id, Project: abs, Name: name, Created: time.Now().UTC()},
-		waiters: map[string]chan hosted.Result{}, starting: map[string]func(){}, early: map[string]hosted.Result{}}
+		waiters: map[string]chan hosted.Result{}, starting: map[string]func() bool{}, early: map[string]hosted.Result{}}
 	if err := h.launchLocked(e); err != nil {
 		return "", err
 	}
@@ -222,15 +232,19 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 		Dir:  e.rec.Project,
 		Args: append([]string{"--settings", settings}, hostedExtraArgs...),
 		Env:  append(os.Environ(), HostedSessionEnv+"="+e.rec.SessionID),
-		OnStart: func(t hosted.Turn) {
+		OnStart: func(t hosted.Turn) bool {
 			// Called with the session's lock held: only look the callback up and run it.
 			h.mu.Lock()
 			f := e.starting[t.Owner.RequestID]
 			delete(e.starting, t.Owner.RequestID)
-			h.mu.Unlock()
-			if f != nil {
-				f()
+			if !e.rec.Used {
+				// From now on Claude may have saved the session under this id: a restart resumes it (a second
+				// --session-id for it would be refused).
+				e.rec.Used = true
+				h.saveLocked()
 			}
+			h.mu.Unlock()
+			return f == nil || f()
 		},
 		OnResult: func(r hosted.Result) { h.finished(e, r) },
 	}
@@ -266,9 +280,22 @@ func (h *hostedHost) watch(e *hostedEntry, sess *hosted.Session) {
 	exitErr := sess.Err() // before h.mu: the session's lock is never taken under h.mu
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if e.sess != sess || e.stopped || h.closing || h.ctx.Err() != nil {
+	if e.sess != sess || h.stoppingLocked(e) {
 		return
 	}
+	h.logf("hosted: session %s exited (%v)", e.rec.SessionID, exitErr)
+	h.retryLocked(e, sess)
+}
+
+// stoppingLocked: nothing is restarted for e any more.
+func (h *hostedHost) stoppingLocked(e *hostedEntry) bool {
+	return e.stopped || h.closing || h.life.Err() != nil
+}
+
+// retryLocked starts e's Claude again after a short delay, unless it has needed that hostedMaxRestarts times
+// within hostedRestartWindow: then it is left stopped until the service restarts, and requests stop waiting for
+// it. prev is the session that ended (nil when none ever started); a launch that fails counts as an exit.
+func (h *hostedHost) retryLocked(e *hostedEntry, prev *hosted.Session) {
 	now := time.Now()
 	recent := e.restarts[:0]
 	for _, t := range e.restarts {
@@ -278,20 +305,20 @@ func (h *hostedHost) watch(e *hostedEntry, sess *hosted.Session) {
 	}
 	e.restarts = recent
 	if len(e.restarts) >= hostedMaxRestarts {
-		h.logf("hosted: session %s keeps exiting (%v); left stopped until the service restarts", e.rec.SessionID, exitErr)
-		e.gaveUp = true // delivered requests for it are no longer held for it
+		h.logf("hosted: session %s keeps failing; left stopped until the service restarts", e.rec.SessionID)
+		e.gaveUp = true
 		return
 	}
 	e.restarts = append(e.restarts, now)
-	h.logf("hosted: session %s exited (%v); starting it again", e.rec.SessionID, exitErr)
 	time.AfterFunc(hostedRestartDelay, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		if e.sess != sess || e.stopped || h.closing || h.ctx.Err() != nil {
+		if e.sess != prev || h.stoppingLocked(e) {
 			return
 		}
 		if err := h.launchLocked(e); err != nil {
-			h.logf("hosted: could not restart session %s: %v", e.rec.SessionID, err)
+			h.logf("hosted: could not start session %s again: %v", e.rec.SessionID, err)
+			h.retryLocked(e, prev)
 		}
 	})
 }
@@ -300,10 +327,6 @@ func (h *hostedHost) watch(e *hostedEntry, sess *hosted.Session) {
 func (h *hostedHost) finished(e *hostedEntry, r hosted.Result) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !e.rec.Used && r.Subtype != "exited" {
-		e.rec.Used = true
-		h.saveLocked()
-	}
 	if ch, ok := e.waiters[r.Turn.ID]; ok {
 		delete(e.waiters, r.Turn.ID)
 		ch <- r // buffered
@@ -338,7 +361,7 @@ func (h *hostedHost) hosts(sessionID string) bool {
 
 // enqueue queues a turn and returns a channel for its result. onStart, for a delivered request, runs when the turn is
 // written to Claude.
-func (h *hostedHost) enqueue(sessionID string, owner hosted.Owner, prompt string, onStart func()) (hosted.Turn, <-chan hosted.Result, error) {
+func (h *hostedHost) enqueue(sessionID string, owner hosted.Owner, prompt string, onStart func() bool) (hosted.Turn, <-chan hosted.Result, error) {
 	e, sess, ok := h.entry(sessionID)
 	if !ok {
 		return hosted.Turn{}, nil, errors.New("no such hosted session")
@@ -384,11 +407,15 @@ func (h *hostedHost) guard(sessionID string) (guarded bool, request string, ok b
 }
 
 func (h *hostedHost) list() []HostedInfo {
+	type snap struct {
+		rec  hostedRecord
+		sess *hosted.Session
+	}
 	h.mu.Lock()
-	entries := make([]*hostedEntry, 0, len(h.sessions))
+	entries := make([]snap, 0, len(h.sessions))
 	for _, e := range h.sessions {
 		if !e.stopped {
-			entries = append(entries, e)
+			entries = append(entries, snap{e.rec, e.sess}) // copied under h.mu: a restart replaces e.sess
 		}
 	}
 	h.mu.Unlock()
@@ -448,6 +475,19 @@ func (h *hostedHost) closeAll(grace time.Duration) {
 		go func() { defer wg.Done(); _ = s.Close(grace) }()
 	}
 	wg.Wait()
+	h.cancel()
+}
+
+// forget drops what a delivered request left in its session: a waiter whose turn will not end (it was withdrawn),
+// and a start callback for a turn never written.
+func (h *hostedHost) forget(sessionID, turnID, requestID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if e, ok := h.sessions[sessionID]; ok {
+		delete(e.waiters, turnID)
+		delete(e.early, turnID)
+		delete(e.starting, requestID)
+	}
 }
 
 func newSessionUUID() (string, error) {

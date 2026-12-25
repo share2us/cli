@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	clicore "github.com/share2us/cli-core"
@@ -24,14 +25,10 @@ func (rt *Runtime) deliverHosted(ctx context.Context, client AgentClient, deps D
 	}
 	// Waiting until it is written to Claude: a restart before then hands it back, and it runs once (hopheld.go).
 	rt.parkHop(deps, req)
-	owner := hosted.Owner{Kind: hosted.OwnerTask, RequestID: req.ID, From: senderName}
-	text := deliveredPromptText(req, senderName, prompt)
-	onStart := func() {
-		if _, err := rt.hopStarting(deps, req); err != nil {
-			deps.logf("hosted: could not record that %s started (a restart could hand it back): %v", req.ID, err)
-		}
-	}
-	turn, result, err := h.enqueue(req.TargetSessionID, owner, text, onStart)
+	d := &hostedDelivery{rt: rt, client: client, deps: deps, req: req, shown: shown, waited: waited,
+		owner: hosted.Owner{Kind: hosted.OwnerTask, RequestID: req.ID, From: senderName},
+		text:  deliveredPromptText(req, senderName, prompt)}
+	turn, result, err := h.enqueue(req.TargetSessionID, d.owner, d.text, d.onStart)
 	if err != nil {
 		rt.unpark(req)
 		return false
@@ -41,61 +38,155 @@ func (rt *Runtime) deliverHosted(ctx context.Context, client AgentClient, deps D
 	rt.holding.Add(1)
 	go func() {
 		defer rt.holding.Add(-1)
-		rt.awaitHosted(ctx, client, deps, req, shown, turn, result, waited)
+		d.await(ctx, turn, result)
 	}()
 	return true
 }
 
-func (rt *Runtime) awaitHosted(ctx context.Context, client AgentClient, deps Deps, req clicore.AgentRequest, shown string, turn hosted.Turn, result <-chan hosted.Result, waited time.Duration) {
+// hostedDelivery is one delivered request on its way through a hosted session.
+type hostedDelivery struct {
+	rt     *Runtime
+	client AgentClient
+	deps   Deps
+	req    clicore.AgentRequest
+	shown  string
+	text   string
+	owner  hosted.Owner
+	waited time.Duration
+
+	mu      sync.Mutex
+	started bool   // its turn was written to Claude
+	release func() // ends its tie to the approvals store
+}
+
+// onStart runs as the turn is about to be written to Claude (session lock held, so only quick work). It records
+// the start, so a later hand-back of this request is refused as a replay; if that cannot be recorded, the turn is
+// refused instead of risking a second run after a restart. It also ties the session's approvals to the request,
+// so an owner approval reaches its sender and a late one continues the task.
+func (d *hostedDelivery) onStart() bool {
+	if _, err := d.rt.hopStarting(d.deps, d.req); err != nil {
+		d.deps.logf("hosted: could not record that %s started, so it is not run: %v", d.req.ID, err)
+		return false
+	}
+	release := d.rt.runningHeadless(d.req.TargetSessionID, d.req.ID)
+	d.mu.Lock()
+	d.started, d.release = true, release
+	d.mu.Unlock()
+	return true
+}
+
+func (d *hostedDelivery) wasStarted() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.started
+}
+
+// settle ends the request's hop: no longer parked or held, its approvals no longer tied to it.
+func (d *hostedDelivery) settle(turnID string) {
+	d.mu.Lock()
+	release := d.release
+	d.release = nil
+	d.mu.Unlock()
+	if release != nil {
+		release()
+	}
+	d.rt.hostedSessions().forget(d.req.TargetSessionID, turnID, d.req.ID)
+	d.rt.hopSettled(d.deps, d.req)
+}
+
+// hostedRequeuePoll is how often a request whose session is being restarted checks whether it runs again.
+var hostedRequeuePoll = 250 * time.Millisecond
+
+func (d *hostedDelivery) await(ctx context.Context, turn hosted.Turn, result <-chan hosted.Result) {
+	req, h := d.req, d.rt.hostedSessions()
 	hop := HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
-		Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "hosted", Prompt: shown}
-	if waited > 0 {
-		hop.Waited = waited.Round(time.Second).String()
+		Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "hosted", Prompt: d.shown}
+	if d.waited > 0 {
+		hop.Waited = d.waited.Round(time.Second).String()
 	}
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	defer stopWatch()
-	cancelled := watchCancel(watchCtx, client, req.ID)
+	cancelled := watchCancel(watchCtx, d.client, req.ID)
 	deadline := time.NewTimer(time.Until(requestDeadline(req)))
 	defer deadline.Stop()
-	select {
-	case r := <-result:
-		rt.reportHosted(ctx, client, deps, req, hop, r)
-	case <-cancelled:
-		rt.cancelHostedTurn(req.TargetSessionID, turn.ID)
-		hop.Status = "cancelled"
-		_ = AppendHop(hop)
-	case <-deadline.C:
-		rt.cancelHostedTurn(req.TargetSessionID, turn.ID)
-		hop.Status = "failed"
-		_ = AppendHop(hop)
-		_ = client.AgentReportResult(ctx, req.ID, "failed", "The hosted session did not finish this request before its deadline; it was stopped.")
-	case <-ctx.Done():
-		// The daemon is stopping. A turn not yet written stays parked and is handed back to the next daemon; one
-		// already running ends with this daemon's Claude and is not run twice.
+	var retry <-chan time.Time
+	var ticker *time.Ticker
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	for {
+		select {
+		case r := <-result:
+			if r.Subtype == hosted.Exited && !d.wasStarted() && h.hosts(req.TargetSessionID) {
+				// Claude exited before this request reached it: it waits for the restart and is queued again.
+				d.rt.hostedSessions().forget(req.TargetSessionID, turn.ID, "")
+				result = nil
+				ticker = time.NewTicker(hostedRequeuePoll)
+				retry = ticker.C
+				continue
+			}
+			d.report(ctx, hop, r)
+			d.settle(turn.ID)
+			return
+		case <-retry:
+			if !h.hosts(req.TargetSessionID) {
+				hop.Status = "failed"
+				_ = AppendHop(hop)
+				_ = d.client.AgentReportResult(ctx, req.ID, "failed", "The hosted session stopped before this request started.")
+				d.settle(turn.ID)
+				return
+			}
+			t, ch, err := h.enqueue(req.TargetSessionID, d.owner, d.text, d.onStart)
+			if err != nil {
+				continue // still being restarted
+			}
+			ticker.Stop()
+			ticker, retry = nil, nil
+			turn, result = t, ch
+		case <-cancelled:
+			d.cancelTurn(turn.ID)
+			hop.Status = "cancelled"
+			_ = AppendHop(hop)
+			d.settle(turn.ID)
+			return
+		case <-deadline.C:
+			d.cancelTurn(turn.ID)
+			hop.Status = "failed"
+			_ = AppendHop(hop)
+			_ = d.client.AgentReportResult(ctx, req.ID, "failed", "The hosted session did not finish this request before its deadline; it was stopped.")
+			d.settle(turn.ID)
+			return
+		case <-ctx.Done():
+			// The daemon is stopping. A turn not yet written stays parked and is handed back to the next daemon; one
+			// already running ends with this daemon's Claude and is not run twice.
+			return
+		}
 	}
 }
 
-// cancelHostedTurn takes a turn out of the queue, or interrupts it when it is the one running.
-func (rt *Runtime) cancelHostedTurn(sessionID, turnID string) {
-	_, sess, ok := rt.hostedSessions().entry(sessionID)
+// cancelTurn stops this request's turn and no other: it is withdrawn if queued, interrupted if written or running.
+func (d *hostedDelivery) cancelTurn(turnID string) {
+	_, sess, ok := d.rt.hostedSessions().entry(d.req.TargetSessionID)
 	if !ok {
-		return
+		return // being restarted: the turn never reached the new Claude
 	}
-	if sess.Withdraw(turnID) {
-		return
-	}
-	if cur, running := sess.Current(); running && cur.ID == turnID {
-		ctx, cancel := context.WithTimeout(context.Background(), hostedCancelWait)
-		defer cancel()
-		_, _ = sess.Interrupt(ctx)
+	ctx, cancel := context.WithTimeout(context.Background(), hostedCancelWait)
+	defer cancel()
+	if _, err := sess.Cancel(ctx, turnID); err != nil {
+		d.deps.logf("hosted: could not stop request %s: %v", d.req.ID, err)
 	}
 }
 
-// reportHosted sends a finished turn's result to the request's sender.
-func (rt *Runtime) reportHosted(ctx context.Context, client AgentClient, deps Deps, req clicore.AgentRequest, hop HopRecord, r hosted.Result) {
+// report sends a finished turn's result to the request's sender.
+func (d *hostedDelivery) report(ctx context.Context, hop HopRecord, r hosted.Result) {
+	req := d.req
 	status, out := "done", replyForSender(r.Text)
 	switch {
-	case r.Subtype == "exited":
+	case r.Subtype == hosted.NotStarted:
+		status, out = "failed", "Share2Us could not record that this request started, so it was not run."
+	case r.Subtype == hosted.Exited:
 		status, out = "failed", "The hosted session ended before this request finished."
 	case r.Interrupted:
 		status, out = "failed", "The request was interrupted in the hosted session."
@@ -110,9 +201,9 @@ func (rt *Runtime) reportHosted(ctx context.Context, client AgentClient, deps De
 	}
 	hop.Status = status
 	_ = AppendHop(hop)
-	deps.logf("agent-bridge: hosted request %s finished (%s)", req.ID, status)
+	d.deps.logf("agent-bridge: hosted request %s finished (%s)", req.ID, status)
 	if status == "done" {
-		rt.notify("Share2Us", "A delivered request finished in your hosted "+req.Tool+" session")
+		d.rt.notify("Share2Us", "A delivered request finished in your hosted "+req.Tool+" session")
 	}
-	_ = client.AgentReportResult(ctx, req.ID, status, out)
+	_ = d.client.AgentReportResult(ctx, req.ID, status, out)
 }

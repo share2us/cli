@@ -108,3 +108,22 @@ func TestWindowHooksStepAsideOnlyForTheHostedSession(t *testing.T) {
 		t.Fatalf("the hosted session's own window hook ran: %q", out)
 	}
 }
+
+// Input the hook cannot read (too large, malformed, no session) is refused, not let through unchecked.
+func TestTheHostedHookFailsClosedOnUnreadableInput(t *testing.T) {
+	previous := os.Stdin
+	defer func() { os.Stdin = previous }()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	_, _ = writer.WriteString(`{"session_id": "x", "tool_input": {"content": "` + "\n")
+	writer.Close()
+	os.Stdin = reader
+	var out bytes.Buffer
+	(app{stdout: &out}).agentHook([]string{daemon.HostedPreToolUseHook})
+	if !denied(out.String()) {
+		t.Fatalf("unreadable input was let through: %q", out.String())
+	}
+}

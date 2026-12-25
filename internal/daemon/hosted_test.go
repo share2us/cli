@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -57,6 +58,10 @@ func fakeHostedAgent() {
 			emit(map[string]any{"type": "command_lifecycle", "command_uuid": uuid, "state": "started"})
 			emit(map[string]any{"type": "system", "subtype": "init", "session_id": "fake"})
 			if strings.Contains(text, "EXIT") {
+				os.Exit(3)
+			}
+			if strings.Contains(text, "DIE") {
+				time.Sleep(400 * time.Millisecond) // long enough to queue another turn behind it
 				os.Exit(3)
 			}
 			if strings.Contains(text, "SLOW") {
@@ -145,7 +150,19 @@ func TestADeliveredRequestRunsAsAGuardedHostedTurn(t *testing.T) {
 		guarded, request, ok := h.guard(id)
 		return ok && guarded && request == "req-1"
 	})
+	headless := func() string {
+		s := rt.approvals()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.headless[id]
+	}
+	if got := headless(); got != "req-1" {
+		t.Fatalf("approvals filed during the turn are tied to %q, want req-1", got)
+	}
 	waitUntil(t, "the report", func() bool { return client.last()[0] == "done" })
+	if got := headless(); got != "" {
+		t.Fatalf("approvals still tied to %q after the turn", got)
+	}
 	if got := client.last()[1]; !strings.Contains(got, "SLOW look at the code") || !strings.Contains(got, "request req-1") {
 		t.Fatalf("reported %q, want the answer to the framed prompt", got)
 	}
@@ -322,6 +339,12 @@ func TestACancelledQueuedHostedRequestNeverRuns(t *testing.T) {
 			t.Fatal("the cancelled request ran")
 		}
 	}
+	rt.parkMu.Lock()
+	parked, started := rt.parked[req.ID], rt.started[req.ID]
+	rt.parkMu.Unlock()
+	if parked || started {
+		t.Fatalf("the cancelled request was not settled: parked %v, started %v", parked, started)
+	}
 }
 
 // A guarded tool call that asks to run in the background is recognised.
@@ -374,3 +397,144 @@ func (c *hostedCancelClient) AgentInjectStatus(_ context.Context, id string) (cl
 }
 
 func (c *hostedCancelClient) reports() []string { return c.statuses() }
+
+// A session whose Claude exits during its first turn has saved the session under its id: it is resumed, not
+// started again with --session-id (Claude would refuse that id).
+func TestAHostedSessionThatExitsInItsFirstTurnIsResumed(t *testing.T) {
+	starts := useFakeHosted(t)
+	_, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "EXIT", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the restart", func() bool { h.list(); return len(starts()) == 2 })
+	if cfg := starts()[1]; cfg.SessionID != id || contains(cfg.Args, "--session-id") {
+		t.Fatalf("restart: resume %q, --session-id given %v; want --resume %s", cfg.SessionID, contains(cfg.Args, "--session-id"), id)
+	}
+}
+
+// A delivered request still queued when Claude exits never reached it: it runs after the restart instead of failing.
+func TestARequestQueuedWhenClaudeExitsRunsAfterTheRestart(t *testing.T) {
+	useFakeHosted(t)
+	rt, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "DIE", nil); err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeAgentClient{}
+	req := clicore.AgentRequest{ID: "req-q", Tool: "claude", TargetSessionID: id}
+	if !rt.deliverHosted(context.Background(), client, Deps{Logf: t.Logf}, req, "x", "queued behind", "", 0) {
+		t.Fatal("not delivered")
+	}
+	end := time.Now().Add(10 * time.Second)
+	for client.last()[0] != "done" && client.last()[0] != "failed" && time.Now().Before(end) {
+		h.list() // races a restart (run with -race)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if st := client.last(); st[0] != "done" || !strings.Contains(st[1], "queued behind") {
+		t.Fatalf("report %v, want the request run after the restart", st)
+	}
+}
+
+// A request whose start cannot be recorded is not run: after a restart its hand-back would be accepted again.
+func TestAHostedRequestWhoseStartCannotBeRecordedIsNotRun(t *testing.T) {
+	useFakeHosted(t)
+	prompts := filepath.Join(t.TempDir(), "prompts")
+	t.Setenv("S2U_FAKE_PROMPTS_FILE", prompts)
+	rt, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := filepath.Join(t.TempDir(), "pinned_senders.json")
+	if err := os.WriteFile(pins, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeAgentClient{}
+	req := clicore.AgentRequest{ID: "req-n", Tool: "claude", TargetSessionID: id, SenderDeviceID: "dev", Nonce: "n-1"}
+	deps := Deps{Logf: t.Logf, SenderPins: &SenderPins{path: pins}}
+	if !rt.deliverHosted(context.Background(), client, deps, req, "x", "must not run", "", 0) {
+		t.Fatal("not delivered")
+	}
+	waitUntil(t, "the report", func() bool { return client.last()[0] == "failed" })
+	if raw, _ := os.ReadFile(prompts); strings.Contains(string(raw), "must not run") {
+		t.Fatal("the request reached Claude")
+	}
+}
+
+// A hosted Claude that cannot be launched at all is retried, then given up, so requests stop waiting for it.
+func TestAHostedSessionThatCannotLaunchIsGivenUp(t *testing.T) {
+	useFakeHosted(t)
+	_, h1 := newHostedRuntime(t)
+	id, err := h1.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1.closeAll(2 * time.Second)
+	var mu sync.Mutex
+	tries := 0
+	hostedStart = func(context.Context, hosted.Config) (*hosted.Session, error) {
+		mu.Lock()
+		tries++
+		mu.Unlock()
+		return nil, errors.New("claude: not found")
+	}
+	old := hostedMaxRestarts
+	hostedMaxRestarts = 2
+	defer func() { hostedMaxRestarts = old }()
+	_, h2 := newHostedRuntime(t)
+	if n := h2.restore(); n != 0 {
+		t.Fatalf("restored %d", n)
+	}
+	waitUntil(t, "giving up", func() bool { return !h2.hosts(id) })
+	mu.Lock()
+	defer mu.Unlock()
+	if tries != 3 {
+		t.Fatalf("launch tried %d times, want 1 + 2 retries", tries)
+	}
+}
+
+// Stopping the service closes hosted Claudes gracefully (input closed, then waited for); they are not killed the
+// moment the service's context ends.
+func TestStoppingTheServiceClosesHostedSessionsGracefully(t *testing.T) {
+	useFakeHosted(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	rt := &Runtime{life: ctx}
+	h := rt.hostedSessions()
+	h.logf = t.Logf
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sess, _ := h.entry(id)
+	cancel()
+	select {
+	case <-sess.Done():
+		t.Fatal("the hosted Claude was killed when the service's context ended")
+	case <-time.After(300 * time.Millisecond):
+	}
+	h.closeAll(2 * time.Second)
+	select {
+	case <-sess.Done():
+	default:
+		t.Fatal("closeAll returned with the session still running")
+	}
+	if err := sess.Err(); err != hosted.ErrClosed {
+		t.Fatalf("ended with %v, want a clean exit (not killed)", err)
+	}
+}
+
+// The daemon's working directory is not the caller's, so a relative folder is refused.
+func TestAHostedSessionNeedsAnAbsoluteFolder(t *testing.T) {
+	useFakeHosted(t)
+	_, h := newHostedRuntime(t)
+	if _, err := h.start(".", ""); err == nil {
+		t.Fatal("a relative folder was hosted")
+	}
+}

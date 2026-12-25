@@ -106,7 +106,7 @@ func (a app) agentHook(args []string) int {
 	dec.UseNumber()
 	if err := dec.Decode(&in); err != nil || in.SessionID == "" {
 		switch args[0] {
-		case "headless-pre-tool-use", daemon.CodexPreToolUseHook:
+		case "headless-pre-tool-use", daemon.CodexPreToolUseHook, daemon.HostedPreToolUseHook:
 			fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guard could not identify this tool call."))
 		case daemon.CodexStopHook:
 			fmt.Fprintln(a.stdout, "{}")
