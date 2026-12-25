@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/share2us/cli-core/daemonctl"
 	"github.com/share2us/cli/internal/daemon"
@@ -185,7 +186,21 @@ func (a app) agentHostedList() int {
 		if h.Queued > 0 {
 			queued = fmt.Sprintf("  %d queued", h.Queued)
 		}
-		fmt.Fprintf(a.stdout, "%s  %-5s  %s%s%s\n", h.SessionID, state, h.Project, queued, guard)
+		name := ""
+		if h.Name != "" {
+			name = "  " + printableName(h.Name)
+		}
+		fmt.Fprintf(a.stdout, "%s  %-5s  %s%s%s%s\n", h.SessionID, state, h.Project, name, queued, guard)
 	}
 	return 0
+}
+
+// printableName drops control and text-direction characters from a saved name before it is printed.
+func printableName(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return -1
+		}
+		return r
+	}, s)
 }

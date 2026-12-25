@@ -33,7 +33,7 @@ func (rt *Runtime) deliverHosted(ctx context.Context, client AgentClient, deps D
 		rt.unpark(req)
 		return false
 	}
-	deps.logf("agent-bridge: queued request %s as turn %s of hosted session %s", req.ID, turn.ID, req.TargetSessionID)
+	deps.logf("agent-bridge: queued request %s as turn %s of hosted session %s", req.ID, turn.id, req.TargetSessionID)
 	_ = client.AgentReportResult(ctx, req.ID, "running", "Queued in the hosted "+req.Tool+" session; it runs read-only, after the turns before it.")
 	rt.holding.Add(1)
 	go func() {
@@ -82,7 +82,7 @@ func (d *hostedDelivery) wasStarted() bool {
 }
 
 // settle ends the request's hop: no longer parked or held, its approvals no longer tied to it.
-func (d *hostedDelivery) settle(turnID string) {
+func (d *hostedDelivery) settle(turn hostedTurn) {
 	d.mu.Lock()
 	release := d.release
 	d.release = nil
@@ -90,14 +90,14 @@ func (d *hostedDelivery) settle(turnID string) {
 	if release != nil {
 		release()
 	}
-	d.rt.hostedSessions().forget(d.req.TargetSessionID, turnID, d.req.ID)
+	d.rt.hostedSessions().forget(d.req.TargetSessionID, turn, d.req.ID)
 	d.rt.hopSettled(d.deps, d.req)
 }
 
 // hostedRequeuePoll is how often a request whose session is being restarted checks whether it runs again.
 var hostedRequeuePoll = 250 * time.Millisecond
 
-func (d *hostedDelivery) await(ctx context.Context, turn hosted.Turn, result <-chan hosted.Result) {
+func (d *hostedDelivery) await(ctx context.Context, turn hostedTurn, result <-chan hosted.Result) {
 	req, h := d.req, d.rt.hostedSessions()
 	hop := HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 		Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "hosted", Prompt: d.shown}
@@ -121,21 +121,21 @@ func (d *hostedDelivery) await(ctx context.Context, turn hosted.Turn, result <-c
 		case r := <-result:
 			if r.Subtype == hosted.Exited && !d.wasStarted() && h.hosts(req.TargetSessionID) {
 				// Claude exited before this request reached it: it waits for the restart and is queued again.
-				d.rt.hostedSessions().forget(req.TargetSessionID, turn.ID, "")
+				d.rt.hostedSessions().forget(req.TargetSessionID, turn, "")
 				result = nil
 				ticker = time.NewTicker(hostedRequeuePoll)
 				retry = ticker.C
 				continue
 			}
 			d.report(ctx, hop, r)
-			d.settle(turn.ID)
+			d.settle(turn)
 			return
 		case <-retry:
 			if !h.hosts(req.TargetSessionID) {
 				hop.Status = "failed"
 				_ = AppendHop(hop)
 				_ = d.client.AgentReportResult(ctx, req.ID, "failed", "The hosted session stopped before this request started.")
-				d.settle(turn.ID)
+				d.settle(turn)
 				return
 			}
 			t, ch, err := h.enqueue(req.TargetSessionID, d.owner, d.text, d.onStart)
@@ -146,17 +146,17 @@ func (d *hostedDelivery) await(ctx context.Context, turn hosted.Turn, result <-c
 			ticker, retry = nil, nil
 			turn, result = t, ch
 		case <-cancelled:
-			d.cancelTurn(turn.ID)
+			d.cancelTurn(turn)
 			hop.Status = "cancelled"
 			_ = AppendHop(hop)
-			d.settle(turn.ID)
+			d.settle(turn)
 			return
 		case <-deadline.C:
-			d.cancelTurn(turn.ID)
+			d.cancelTurn(turn)
 			hop.Status = "failed"
 			_ = AppendHop(hop)
 			_ = d.client.AgentReportResult(ctx, req.ID, "failed", "The hosted session did not finish this request before its deadline; it was stopped.")
-			d.settle(turn.ID)
+			d.settle(turn)
 			return
 		case <-ctx.Done():
 			// The daemon is stopping. A turn not yet written stays parked and is handed back to the next daemon; one
@@ -167,11 +167,13 @@ func (d *hostedDelivery) await(ctx context.Context, turn hosted.Turn, result <-c
 }
 
 // cancelTurn stops this request's turn and no other: it is withdrawn if queued, interrupted if written or running.
-func (d *hostedDelivery) cancelTurn(turnID string) {
+// A turn of an earlier Claude process is gone already (the same id may name another turn of the current one).
+func (d *hostedDelivery) cancelTurn(turn hostedTurn) {
 	_, sess, ok := d.rt.hostedSessions().entry(d.req.TargetSessionID)
-	if !ok {
-		return // being restarted: the turn never reached the new Claude
+	if !ok || sess != turn.sess {
+		return
 	}
+	turnID := turn.id
 	ctx, cancel := context.WithTimeout(context.Background(), hostedCancelWait)
 	defer cancel()
 	if _, err := sess.Cancel(ctx, turnID); err != nil {

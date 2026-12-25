@@ -159,6 +159,7 @@ type Session struct {
 	ctx     context.Context
 	stop    context.CancelFunc
 	results *resultQueue
+	closing bool // Close ran: nothing more is written (under mu)
 
 	mu        sync.Mutex
 	sessionID string
@@ -594,6 +595,11 @@ func (s *Session) answerControl(ctx context.Context, id, subtype string, request
 // process is killed if it has not exited after grace. It takes no lock, so it works
 // even when the agent has stopped reading.
 func (s *Session) Close(grace time.Duration) error {
+	s.mu.Lock()
+	// From now on nothing more is written: no queued turn starts (OnStart is not called for it), and it ends Exited
+	// with the process.
+	s.closing = true
+	s.mu.Unlock()
 	s.out.closeInput()
 	select {
 	case <-s.done:
@@ -609,7 +615,7 @@ func (s *Session) closedLocked() bool {
 	case <-s.done:
 		return true
 	default:
-		return s.exitErr != nil
+		return s.closing || s.exitErr != nil
 	}
 }
 

@@ -438,6 +438,9 @@ func (a app) followFolderAgent(sessionID string) {
 	if !ok || b.SessionID == "" || b.SessionID == sessionID {
 		return
 	}
+	if daemon.IsHostedSession(b.SessionID) {
+		return // the folder's agent is a session the service hosts (ADR-062): it has no window to lose
+	}
 	if live, err := (daemon.ClaudeRunner{}).Discover(ctx); err == nil {
 		for _, d := range live {
 			if d.SessionID == b.SessionID && d.Live {

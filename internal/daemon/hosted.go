@@ -84,16 +84,25 @@ type hostedHost struct {
 	closing  bool // closeAll ran: nothing is restarted
 }
 
+// hostedTurn names one turn of one Claude process. Turn ids restart at t1 in every process, so after a restart
+// "t3" alone could name another turn.
+type hostedTurn struct {
+	sess *hosted.Session
+	id   string
+}
+
 type hostedEntry struct {
 	rec  hostedRecord
 	sess *hosted.Session
-	// waiters get the result of a turn, by turn id.
-	waiters map[string]chan hosted.Result
+	// waiters get the result of a turn.
+	waiters map[hostedTurn]chan hosted.Result
 	// starting is called when a delivered request's turn is about to be written to Claude, by request id; false
 	// refuses the turn.
 	starting map[string]func() bool
 	// early keeps a result that came before its waiter was registered (the turn ran at once).
-	early    map[string]hosted.Result
+	early map[hostedTurn]hosted.Result
+	// gone are turns whose request no longer waits (cancelled, overdue): their results are dropped.
+	gone     map[hostedTurn]bool
 	stopped  bool // the owner stopped it: not restarted
 	gaveUp   bool // it kept exiting and is left stopped until the next daemon start
 	restarts []time.Time
@@ -117,6 +126,21 @@ func hostedPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(base, "share2us", "agents", "hosted.json"), nil
+}
+
+// IsHostedSession reports whether the service hosts sessionID (it is saved as a hosted session). It reads the saved
+// list, so it answers while the service is down too: a hosted session's binding must not move to a terminal window.
+func IsHostedSession(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	list, _ := loadHostedRecords()
+	for _, r := range list {
+		if r.SessionID == sessionID {
+			return true
+		}
+	}
+	return false
 }
 
 func loadHostedRecords() ([]hostedRecord, error) {
@@ -176,7 +200,7 @@ func (h *hostedHost) restore() int {
 	n := 0
 	for _, rec := range list {
 		h.mu.Lock()
-		e := &hostedEntry{rec: rec, waiters: map[string]chan hosted.Result{}, starting: map[string]func() bool{}, early: map[string]hosted.Result{}}
+		e := &hostedEntry{rec: rec, waiters: map[hostedTurn]chan hosted.Result{}, starting: map[string]func() bool{}, early: map[hostedTurn]hosted.Result{}, gone: map[hostedTurn]bool{}}
 		h.sessions[rec.SessionID] = e
 		err := h.launchLocked(e)
 		if err != nil {
@@ -209,7 +233,7 @@ func (h *hostedHost) start(project, name string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e := &hostedEntry{rec: hostedRecord{SessionID: id, Project: abs, Name: name, Created: time.Now().UTC()},
-		waiters: map[string]chan hosted.Result{}, starting: map[string]func() bool{}, early: map[string]hosted.Result{}}
+		waiters: map[hostedTurn]chan hosted.Result{}, starting: map[string]func() bool{}, early: map[hostedTurn]hosted.Result{}, gone: map[hostedTurn]bool{}}
 	if err := h.launchLocked(e); err != nil {
 		return "", err
 	}
@@ -228,6 +252,7 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 	if err != nil {
 		return err
 	}
+	self := &hostedSelf{} // which process a result comes from; set below, read under h.mu
 	cfg := hosted.Config{
 		Dir:  e.rec.Project,
 		Args: append([]string{"--settings", settings}, hostedExtraArgs...),
@@ -237,6 +262,11 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 			h.mu.Lock()
 			f := e.starting[t.Owner.RequestID]
 			delete(e.starting, t.Owner.RequestID)
+			h.mu.Unlock()
+			if f != nil && !f() {
+				return false // refused: nothing reaches Claude
+			}
+			h.mu.Lock()
 			if !e.rec.Used {
 				// From now on Claude may have saved the session under this id: a restart resumes it (a second
 				// --session-id for it would be refused).
@@ -244,9 +274,9 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 				h.saveLocked()
 			}
 			h.mu.Unlock()
-			return f == nil || f()
+			return true
 		},
-		OnResult: func(r hosted.Result) { h.finished(e, r) },
+		OnResult: func(r hosted.Result) { h.finished(e, self, r) },
 	}
 	if e.rec.Used {
 		cfg.SessionID = e.rec.SessionID
@@ -257,7 +287,18 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 	if err != nil {
 		return err
 	}
-	e.sess = sess
+	e.sess, self.sess = sess, sess
+	// Results still kept for an earlier process can never be claimed now.
+	for k := range e.early {
+		if k.sess != sess {
+			delete(e.early, k)
+		}
+	}
+	for k := range e.gone {
+		if k.sess != sess {
+			delete(e.gone, k)
+		}
+	}
 	go h.watch(e, sess)
 	return nil
 }
@@ -324,14 +365,21 @@ func (h *hostedHost) retryLocked(e *hostedEntry, prev *hosted.Session) {
 }
 
 // finished hands a turn's result to whoever waits for it.
-func (h *hostedHost) finished(e *hostedEntry, r hosted.Result) {
+// hostedSelf is the process a launch's callbacks belong to.
+type hostedSelf struct{ sess *hosted.Session }
+
+func (h *hostedHost) finished(e *hostedEntry, self *hostedSelf, r hosted.Result) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if ch, ok := e.waiters[r.Turn.ID]; ok {
-		delete(e.waiters, r.Turn.ID)
+	k := hostedTurn{self.sess, r.Turn.ID}
+	switch ch, ok := e.waiters[k]; {
+	case ok:
+		delete(e.waiters, k)
 		ch <- r // buffered
-	} else if r.Turn.Owner.Kind != hosted.OwnerAgent {
-		e.early[r.Turn.ID] = r // its enqueue has not registered a waiter yet
+	case e.gone[k]:
+		delete(e.gone, k) // nobody waits for it any more
+	case r.Turn.Owner.Kind != hosted.OwnerAgent && k.sess == e.sess:
+		e.early[k] = r // its enqueue has not registered a waiter yet
 	}
 }
 
@@ -361,10 +409,10 @@ func (h *hostedHost) hosts(sessionID string) bool {
 
 // enqueue queues a turn and returns a channel for its result. onStart, for a delivered request, runs when the turn is
 // written to Claude.
-func (h *hostedHost) enqueue(sessionID string, owner hosted.Owner, prompt string, onStart func() bool) (hosted.Turn, <-chan hosted.Result, error) {
+func (h *hostedHost) enqueue(sessionID string, owner hosted.Owner, prompt string, onStart func() bool) (hostedTurn, <-chan hosted.Result, error) {
 	e, sess, ok := h.entry(sessionID)
 	if !ok {
-		return hosted.Turn{}, nil, errors.New("no such hosted session")
+		return hostedTurn{}, nil, errors.New("no such hosted session")
 	}
 	if onStart != nil && owner.RequestID != "" {
 		h.mu.Lock()
@@ -378,16 +426,17 @@ func (h *hostedHost) enqueue(sessionID string, owner hosted.Owner, prompt string
 	defer h.mu.Unlock()
 	if err != nil {
 		delete(e.starting, owner.RequestID)
-		return hosted.Turn{}, nil, err
+		return hostedTurn{}, nil, err
 	}
+	k := hostedTurn{sess, t.ID}
 	ch := make(chan hosted.Result, 1)
-	if r, ok := e.early[t.ID]; ok {
-		delete(e.early, t.ID)
+	if r, ok := e.early[k]; ok {
+		delete(e.early, k)
 		ch <- r
 	} else {
-		e.waiters[t.ID] = ch
+		e.waiters[k] = ch
 	}
-	return t, ch, nil
+	return k, ch, nil
 }
 
 // guard reports whether the running (or next) turn of a hosted session is guarded, and the delivered request it is
@@ -480,13 +529,18 @@ func (h *hostedHost) closeAll(grace time.Duration) {
 
 // forget drops what a delivered request left in its session: a waiter whose turn will not end (it was withdrawn),
 // and a start callback for a turn never written.
-func (h *hostedHost) forget(sessionID, turnID, requestID string) {
+func (h *hostedHost) forget(sessionID string, turn hostedTurn, requestID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e, ok := h.sessions[sessionID]; ok {
-		delete(e.waiters, turnID)
-		delete(e.early, turnID)
-		delete(e.starting, requestID)
+		if _, waiting := e.waiters[turn]; waiting {
+			e.gone[turn] = true // a result may still come (an interrupted turn): drop it
+		}
+		delete(e.waiters, turn)
+		delete(e.early, turn)
+		if requestID != "" {
+			delete(e.starting, requestID)
+		}
 	}
 }
 
@@ -512,8 +566,11 @@ func (rt *Runtime) hostedControl(req daemonctl.Request) daemonctl.Response {
 			return daemonctl.Response{Err: err.Error()}
 		}
 		// The hosted session is this folder's Claude agent from now on: delivered tasks go to it.
-		if _, _, err := BindSession(h.projectOf(sid), "claude", req.Args["label"], sid); err != nil {
-			h.logf("hosted: could not bind session %s: %v", sid, err)
+		if _, _, err := BindSession(h.projectOf(sid), "claude", "", sid); err != nil {
+			// Not bound, deliveries would still go elsewhere: undo the start rather than report a host that does
+			// nothing.
+			h.stop(sid)
+			return daemonctl.Response{Err: "could not make it this folder's Claude agent: " + err.Error()}
 		}
 		b, _ := json.Marshal(map[string]string{"session_id": sid})
 		return daemonctl.Response{OK: true, Data: b}
@@ -533,7 +590,7 @@ func (rt *Runtime) hostedControl(req daemonctl.Request) daemonctl.Response {
 		if err != nil {
 			return daemonctl.Response{Err: err.Error()}
 		}
-		b, _ := json.Marshal(map[string]string{"turn": t.ID})
+		b, _ := json.Marshal(map[string]string{"turn": t.id})
 		return daemonctl.Response{OK: true, Data: b}
 	case "hosted-interrupt":
 		_, sess, ok := h.entry(id)

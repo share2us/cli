@@ -538,3 +538,127 @@ func TestAHostedSessionNeedsAnAbsoluteFolder(t *testing.T) {
 		t.Fatal("a relative folder was hosted")
 	}
 }
+
+// Turn ids restart in every Claude process: a result kept from an earlier process is never handed to a turn of the
+// current one, and a cancel for an earlier process's turn leaves the current one alone.
+func TestATurnOfAnEarlierProcessIsNotConfusedWithACurrentOne(t *testing.T) {
+	useFakeHosted(t)
+	rt, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _, _ := h.entry(id)
+	old := &hostedSelf{sess: new(hosted.Session)}
+	h.finished(e, old, hosted.Result{Turn: hosted.Turn{ID: "t1", Owner: hosted.Owner{Kind: hosted.OwnerTask}}, Text: "stale"})
+	turn, ch, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "SLOW fresh", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.id != "t1" {
+		t.Fatalf("the test needs the current process's first turn, got %s", turn.id)
+	}
+	d := &hostedDelivery{rt: rt, deps: Deps{Logf: t.Logf}, req: clicore.AgentRequest{ID: "r", TargetSessionID: id}}
+	d.cancelTurn(hostedTurn{sess: old.sess, id: "t1"})
+	select {
+	case r := <-ch:
+		if r.Text != "done: SLOW fresh" || r.Interrupted {
+			t.Fatalf("got %q (interrupted %v), want the current turn's own answer", r.Text, r.Interrupted)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no result")
+	}
+}
+
+// A closing session starts no queued turn: a delivered request behind the running turn is not marked started (the
+// next daemon takes its hand-back) and never reaches Claude.
+func TestAClosingHostedSessionStartsNoQueuedRequest(t *testing.T) {
+	useFakeHosted(t)
+	prompts := filepath.Join(t.TempDir(), "prompts")
+	t.Setenv("S2U_FAKE_PROMPTS_FILE", prompts)
+	rt, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "SLOW mine", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the owner's turn", func() bool { _, s, ok := h.entry(id); _, busy := s.Current(); return ok && busy })
+	req := clicore.AgentRequest{ID: "req-c", Tool: "claude", TargetSessionID: id}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if !rt.deliverHosted(ctx, &fakeAgentClient{}, Deps{Logf: t.Logf}, req, "x", "behind the close", "", 0) {
+		t.Fatal("not delivered")
+	}
+	h.closeAll(5 * time.Second)
+	rt.parkMu.Lock()
+	started := rt.started[req.ID]
+	rt.parkMu.Unlock()
+	if started {
+		t.Fatal("the queued request was marked started while the session closed")
+	}
+	if raw, _ := os.ReadFile(prompts); strings.Contains(string(raw), "behind the close") {
+		t.Fatal("the queued request reached Claude")
+	}
+}
+
+// A first turn that is refused leaves the session unused: Claude never saved it, so a restart must not --resume it.
+func TestARefusedFirstTurnLeavesTheSessionUnused(t *testing.T) {
+	useFakeHosted(t)
+	rt, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := filepath.Join(t.TempDir(), "pinned_senders.json")
+	if err := os.WriteFile(pins, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeAgentClient{}
+	req := clicore.AgentRequest{ID: "req-u", Tool: "claude", TargetSessionID: id, SenderDeviceID: "dev", Nonce: "n-1"}
+	if !rt.deliverHosted(context.Background(), client, Deps{Logf: t.Logf, SenderPins: &SenderPins{path: pins}}, req, "x", "refused", "", 0) {
+		t.Fatal("not delivered")
+	}
+	waitUntil(t, "the report", func() bool { return client.last()[0] == "failed" })
+	if list, _ := loadHostedRecords(); len(list) != 1 || list[0].Used {
+		t.Fatalf("after a refused first turn the session is marked used (%d records)", len(list))
+	}
+}
+
+// When the folder cannot be bound to the hosted session, hosting fails and nothing is left running.
+func TestHostingFailsWhenTheFolderCannotBeBound(t *testing.T) {
+	useFakeHosted(t)
+	rt, h := newHostedRuntime(t)
+	p, err := BindingsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(p, 0o700); err != nil { // a directory where the file should be: it cannot be written
+		t.Fatal(err)
+	}
+	resp := rt.hostedControl(daemonctl.Request{Op: "hosted-start", Args: map[string]string{"project": t.TempDir()}})
+	if resp.OK {
+		t.Fatal("hosting reported success without a binding")
+	}
+	if len(h.list()) != 0 {
+		t.Fatal("a session was left running")
+	}
+}
+
+// IsHostedSession answers from the saved list (the service may be down): a hosted session's binding must not move.
+func TestIsHostedSessionReadsTheSavedList(t *testing.T) {
+	useFakeHosted(t)
+	_, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsHostedSession(id) || IsHostedSession("other") || IsHostedSession("") {
+		t.Fatal("IsHostedSession wrong while hosted")
+	}
+	h.stop(id)
+	if IsHostedSession(id) {
+		t.Fatal("a stopped session still counts as hosted")
+	}
+}
