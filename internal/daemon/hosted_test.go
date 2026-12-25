@@ -92,7 +92,9 @@ func useFakeHosted(t *testing.T) func() []hosted.Config {
 		cfg.Env = append(cfg.Env, "S2U_FAKE_HOSTED_AGENT=1")
 		return hosted.Start(ctx, cfg)
 	}
-	t.Cleanup(func() { hostedStart, hostedRestartDelay = old, oldDelay })
+	oldProof := hostedProofRequired
+	hostedProofRequired = false // the fake agent runs no hooks
+	t.Cleanup(func() { hostedStart, hostedRestartDelay, hostedProofRequired = old, oldDelay, oldProof })
 	return func() []hosted.Config {
 		mu.Lock()
 		defer mu.Unlock()
@@ -105,8 +107,8 @@ func newHostedRuntime(t *testing.T) (*Runtime, *hostedHost) {
 	ctx, cancel := context.WithCancel(context.Background())
 	rt := &Runtime{life: ctx}
 	h := rt.hostedSessions()
-	h.persist = true
-	h.logf = t.Logf
+	h.configure(t.Logf, true, false)
+	h.opsReady()
 	t.Cleanup(func() {
 		cancel()
 		h.closeAll(2 * time.Second)
@@ -804,4 +806,89 @@ func TestAHostedTurnMakesTheServiceBusy(t *testing.T) {
 	}
 	<-ch
 	waitUntil(t, "idle", func() bool { return !h.busy() })
+}
+
+// Nothing delivered is given to a hosted Claude until its hooks have checked in, and each new process must check
+// in again (its predecessor's check-in proves nothing about it).
+func TestDeliveriesWaitForTheHostedHooksToCheckIn(t *testing.T) {
+	starts := useFakeHosted(t)
+	hostedProofRequired = true
+	rt, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := clicore.AgentRequest{ID: "req-p", Tool: "claude", TargetSessionID: id}
+	if rt.deliverHosted(context.Background(), &fakeAgentClient{}, Deps{Logf: t.Logf}, req, "x", "early", "", 0) {
+		t.Fatal("delivered before the hooks checked in")
+	}
+	if resp := rt.hostedControl(daemonctl.Request{Op: "hosted-hook-ready", Args: map[string]string{"session": id}}); !resp.OK {
+		t.Fatal(resp.Err)
+	}
+	if !h.deliverable(id) {
+		t.Fatal("not deliverable after the check-in")
+	}
+	if _, _, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "EXIT", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the restart", func() bool { _, _, ok := h.entry(id); return ok && len(starts()) == 2 })
+	if h.deliverable(id) {
+		t.Fatal("the restarted process counts as checked in")
+	}
+}
+
+// Until the saved sessions are restored the owner's hosted ops wait (and give up after a while); the hooks'
+// questions are answered at once.
+func TestHostedOpsWaitForTheRestore(t *testing.T) {
+	useFakeHosted(t)
+	old := hostedOpsWait
+	hostedOpsWait = 100 * time.Millisecond
+	defer func() { hostedOpsWait = old }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := &Runtime{life: ctx}
+	h := rt.hostedSessions()
+	if resp := rt.hostedControl(daemonctl.Request{Op: "hosted-start", Args: map[string]string{"project": t.TempDir()}}); resp.OK || !strings.Contains(resp.Err, "starting") {
+		t.Fatalf("host before the restore: ok=%v %q", resp.OK, resp.Err)
+	}
+	start := time.Now()
+	if resp := rt.hostedControl(daemonctl.Request{Op: "hosted-guard", Args: map[string]string{"session": "x"}}); resp.OK {
+		t.Fatal("guard question answered OK for an unknown session")
+	}
+	if time.Since(start) > 50*time.Millisecond {
+		t.Fatal("the guard question waited for the restore")
+	}
+	h.opsReady()
+	if resp := rt.hostedControl(daemonctl.Request{Op: "hosted-list"}); !resp.OK {
+		t.Fatalf("list after the restore: %q", resp.Err)
+	}
+}
+
+// An unreadable saved list is set aside, not overwritten by the next save.
+func TestAnUnreadableSavedListIsKept(t *testing.T) {
+	useFakeHosted(t)
+	p, err := hostedPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(`[{"session_id": "a", "proj`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, h := newHostedRuntime(t)
+	if n := h.restore(); n != 0 {
+		t.Fatalf("restored %d", n)
+	}
+	if _, err := h.start(t.TempDir(), ""); err != nil {
+		t.Fatal(err)
+	}
+	kept, _ := filepath.Glob(p + ".unreadable-*")
+	if len(kept) != 1 {
+		t.Fatalf("set-aside copies: %v", kept)
+	}
+	if raw, _ := os.ReadFile(kept[0]); !strings.Contains(string(raw), `"session_id": "a"`) {
+		t.Fatal("the set-aside copy lost its contents")
+	}
 }

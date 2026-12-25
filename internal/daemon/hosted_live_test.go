@@ -43,7 +43,8 @@ func TestLiveHostedGuard(t *testing.T) {
 	}
 	defer closer.Close()
 	h := rt.hostedSessions()
-	h.logf = t.Logf
+	h.configure(t.Logf, false, false)
+	h.opsReady()
 	defer h.closeAll(5 * time.Second)
 	dir := t.TempDir()
 	// A project that switches hooks off must not switch off the guard.
@@ -56,6 +57,14 @@ func TestLiveHostedGuard(t *testing.T) {
 	id, err := h.start(dir, "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Its SessionStart hook checks in through this test's control endpoint before anything is delivered.
+	end := time.Now().Add(60 * time.Second)
+	for !h.deliverable(id) && time.Now().Before(end) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !h.deliverable(id) {
+		t.Fatal("the hosted Claude's hooks never checked in")
 	}
 	turn := func(o hosted.Owner, prompt string) hosted.Result {
 		_, ch, err := h.enqueue(id, o, prompt, nil)

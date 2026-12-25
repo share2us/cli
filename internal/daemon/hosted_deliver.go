@@ -20,8 +20,8 @@ var hostedCancelWait = 10 * time.Second
 // running; the caller then delivers it another way or holds it.
 func (rt *Runtime) deliverHosted(ctx context.Context, client AgentClient, deps Deps, req clicore.AgentRequest, shown, prompt, senderName string, waited time.Duration) bool {
 	h := rt.hostedSessions()
-	if _, _, ok := h.entry(req.TargetSessionID); !ok {
-		return false
+	if !h.deliverable(req.TargetSessionID) {
+		return false // not running, or its guard hook has not checked in: held
 	}
 	// Waiting until it is written to Claude: a restart before then hands it back, and it runs once (hopheld.go).
 	rt.parkHop(deps, req)
@@ -141,9 +141,12 @@ func (d *hostedDelivery) await(ctx context.Context, turn hostedTurn, result <-ch
 				d.settle(turn)
 				return
 			}
+			if !h.deliverable(req.TargetSessionID) {
+				continue // still being restarted, or its hooks have not checked in
+			}
 			t, ch, err := h.enqueue(req.TargetSessionID, d.owner, d.text, d.hook)
 			if err != nil {
-				continue // still being restarted
+				continue
 			}
 			ticker.Stop()
 			ticker, retry = nil, nil

@@ -29,6 +29,9 @@ const HostedSessionEnv = "S2U_HOSTED_SESSION"
 // HostedPreToolUseHook is the hook a hosted session's Claude runs before each tool use.
 const HostedPreToolUseHook = "hosted-pre-tool-use"
 
+// HostedSessionStartHook checks a hosted Claude in with the service: its hooks are loaded.
+const HostedSessionStartHook = "hosted-session-start"
+
 // hostedRecord is a hosted session as kept on disk.
 type hostedRecord struct {
 	SessionID string    `json:"session_id"`
@@ -84,6 +87,9 @@ type hostedHost struct {
 	sessions map[string]*hostedEntry
 	persist  bool
 	closing  bool // closeAll ran: nothing is restarted
+	// ready is closed once the saved sessions are restored; the owner's hosted ops wait for it.
+	ready     chan struct{}
+	readyOnce sync.Once
 }
 
 // hostedTurn names one turn of one Claude process. Turn ids restart at t1 in every process, so after a restart
@@ -107,7 +113,10 @@ type hostedEntry struct {
 	// early keeps a result that came before its waiter was registered (the turn ran at once).
 	early map[hostedTurn]hosted.Result
 	// gone are turns whose request no longer waits (cancelled, overdue): their results are dropped.
-	gone     map[hostedTurn]bool
+	gone map[hostedTurn]bool
+	// proven is the Claude process whose SessionStart hook checked in (so its guard hook is loaded too): delivered
+	// requests go only to that process.
+	proven   *hosted.Session
 	stopped  bool // the owner stopped it: not restarted
 	gaveUp   bool // it kept exiting and is left stopped until the next daemon start
 	restarts []time.Time
@@ -120,7 +129,11 @@ func (rt *Runtime) hostedSessions() *hostedHost {
 			life = context.Background()
 		}
 		ctx, cancel := context.WithCancel(context.WithoutCancel(life))
-		rt.hosted = &hostedHost{life: life, ctx: ctx, cancel: cancel, logf: func(string, ...any) {}, sessions: map[string]*hostedEntry{}}
+		rt.hosted = &hostedHost{life: life, ctx: ctx, cancel: cancel, logf: func(string, ...any) {}, sessions: map[string]*hostedEntry{},
+			ready: make(chan struct{})}
+		if rt.life == nil {
+			rt.hosted.opsReady() // not run by Run (tests, tools): nothing to restore first
+		}
 	})
 	return rt.hosted
 }
@@ -194,10 +207,34 @@ func (h *hostedHost) saveLocked() {
 }
 
 // restore starts the hosted sessions saved by an earlier daemon, resuming each.
+// configure sets what Run knows, before the control endpoint answers.
+func (h *hostedHost) configure(logf func(string, ...any), persist, strict bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.logf, h.persist, h.strict = logf, persist, strict
+}
+
+// opsReady lets the owner's hosted ops run (after restore).
+func (h *hostedHost) opsReady() { h.readyOnce.Do(func() { close(h.ready) }) }
+
+// hostedOpsWait is how long an owner's hosted op waits for the restore at start.
+var hostedOpsWait = 30 * time.Second
+
 func (h *hostedHost) restore() int {
 	list, err := loadHostedRecords()
 	if err != nil {
-		h.logf("hosted: cannot read the hosted sessions: %v", err)
+		// Set it aside rather than overwrite it with the next save: the sessions it named are not lost for good.
+		if p, perr := hostedPath(); perr == nil {
+			bad := fmt.Sprintf("%s.unreadable-%d", p, time.Now().Unix())
+			if os.Rename(p, bad) == nil {
+				h.logf("hosted: the saved hosted sessions could not be read (%v); kept as %s, none resumed", err, bad)
+				return 0
+			}
+		}
+		h.logf("hosted: the saved hosted sessions could not be read (%v); none resumed, and they are not saved over", err)
+		h.mu.Lock()
+		h.persist = false
+		h.mu.Unlock()
 		return 0
 	}
 	n := 0
@@ -327,6 +364,21 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 		return err
 	}
 	e.sess, self.sess = sess, sess
+	if hostedProofRequired {
+		time.AfterFunc(hostedProofWait, func() {
+			h.mu.Lock()
+			missing := e.sess == sess && e.proven != sess && !e.stopped
+			h.mu.Unlock()
+			select {
+			case <-sess.Done():
+				return
+			default:
+			}
+			if missing {
+				h.logf("hosted: session %s: its Share2Us hooks did not check in (managed Claude settings may block them); delivered requests are held, not given to it", e.rec.SessionID)
+			}
+		})
+	}
 	// Results still kept for an earlier process can never be claimed now.
 	for k := range e.early {
 		if k.sess != sess {
@@ -350,6 +402,9 @@ func hostedSettings(exe string) (string, error) {
 		// off with disableAllHooks.
 		"disableAllHooks": false,
 		"hooks": map[string]any{
+			// Checks in with the service at start: proof the hooks given here are loaded (deliveries wait for it).
+			"SessionStart": []any{map[string]any{"hooks": []any{
+				map[string]any{"type": "command", "command": claudeHookCommand(exe, HostedSessionStartHook), "timeout": 30}}}},
 			// The hook may hold a blocked command while its owner is asked (ADR-052).
 			"PreToolUse": []any{map[string]any{"matcher": "*", "hooks": []any{
 				map[string]any{"type": "command", "command": claudeHookCommand(exe, HostedPreToolUseHook), "timeout": 240,
@@ -443,6 +498,37 @@ func (h *hostedHost) entry(sessionID string) (*hostedEntry, *hosted.Session, boo
 }
 
 // hosts reports whether sessionID is a hosted session (running or being restarted).
+// hostedProofRequired: deliveries wait for the hosted Claude's hooks to check in. Off only in tests whose fake
+// agent runs no hooks.
+var hostedProofRequired = true
+
+// hostedProofWait is how long after a launch a missing check-in is reported in the log.
+var hostedProofWait = 60 * time.Second
+
+func (h *hostedHost) hookReady(sessionID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if e, ok := h.sessions[sessionID]; ok && e.sess != nil {
+		e.proven = e.sess
+	}
+}
+
+// deliverable: the session runs, and its Claude's hooks have checked in. Until then the Share2Us guard may not be
+// running in it (managed settings can block hooks given on the command line), so nothing delivered is given to it.
+func (h *hostedHost) deliverable(sessionID string) bool {
+	_, sess, ok := h.entry(sessionID)
+	if !ok {
+		return false
+	}
+	if !hostedProofRequired {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e := h.sessions[sessionID]
+	return e != nil && e.proven == sess
+}
+
 func (h *hostedHost) hosts(sessionID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -662,6 +748,21 @@ func (rt *Runtime) hostedControl(req daemonctl.Request) daemonctl.Response {
 	h := rt.hostedSessions()
 	id := req.Args["session"]
 	switch req.Op {
+	case "hosted-guard", "hosted-hook-ready":
+		// The hooks' questions are answered at once (a guard question about a session not restored yet is "not
+		// hosted": denied).
+	default:
+		select {
+		case <-h.ready:
+		case <-time.After(hostedOpsWait):
+			return daemonctl.Response{Err: "the background service is still starting; try again"}
+		}
+	}
+	switch req.Op {
+	case "hosted-hook-ready":
+		// A hosted Claude's SessionStart hook: its guard hooks are loaded. Deliveries wait for this.
+		h.hookReady(id)
+		return daemonctl.Response{OK: true}
 	case "hosted-start":
 		// The hosted session is this folder's Claude agent from now on: delivered tasks go to it. Bound before Claude
 		// starts, so it starts with the folder's agent id; a failed bind fails the host.
@@ -706,7 +807,10 @@ func (rt *Runtime) hostedControl(req daemonctl.Request) daemonctl.Response {
 		if !ok {
 			return daemonctl.Response{Err: "not a hosted session"}
 		}
-		b, _ := json.Marshal(map[string]any{"guarded": guarded, "request": request, "strict": h.strict})
+		h.mu.Lock()
+		strict := h.strict
+		h.mu.Unlock()
+		b, _ := json.Marshal(map[string]any{"guarded": guarded, "request": request, "strict": strict})
 		return daemonctl.Response{OK: true, Data: b}
 	}
 	return daemonctl.Response{Err: "unknown op"}

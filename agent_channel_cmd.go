@@ -113,6 +113,13 @@ func (a app) agentHook(args []string) int {
 		}
 		return 0
 	}
+	if args[0] == daemon.HostedSessionStartHook {
+		// A hosted Claude checks in: the hooks the service gave it are loaded (deliveries wait for this).
+		if hostedID := os.Getenv(daemon.HostedSessionEnv); hostedID != "" && hostedID == in.SessionID {
+			_, _ = daemonctl.Call(daemonctl.Request{Op: "hosted-hook-ready", Args: map[string]string{"session": in.SessionID}})
+		}
+		return 0
+	}
 	if args[0] == daemon.HostedPreToolUseHook {
 		a.hostedPreToolUse(in, daemonctl.Call)
 		return 0
