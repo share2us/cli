@@ -275,8 +275,13 @@ func TestAnExitedHostedSessionIsRestartedButAStoppedOneIsNot(t *testing.T) {
 	if len(starts()) != 2 || h.hosts(id) {
 		t.Fatalf("starts %d, hosted %v after stop", len(starts()), h.hosts(id))
 	}
-	if list, _ := loadHostedRecords(); len(list) != 0 {
-		t.Fatalf("stopped session still saved: %+v", list)
+	if list, _ := loadHostedRecords(); len(list) != 1 || !list[0].Stopped {
+		t.Fatalf("the stopped session is not kept as stopped (%d records)", len(list))
+	}
+	// The next service does not start it again.
+	_, h2 := newHostedRuntime(t)
+	if n := h2.restore(); n != 0 || h2.hosts(id) || h2.state(id) != hostedStoppedOne {
+		t.Fatalf("restored %d, hosted %v, state %v", n, h2.hosts(id), h2.state(id))
 	}
 }
 
@@ -359,9 +364,17 @@ func TestLaunchesBackgroundWork(t *testing.T) {
 		{map[string]any{"run_in_background": "true"}, true},
 		{map[string]any{"run_in_background": json.Number("1")}, true},
 	} {
-		if got := LaunchesBackgroundWork(c.in); got != c.want {
+		if got := LaunchesBackgroundWork("Bash", c.in); got != c.want {
 			t.Errorf("%v: %v", c.in, got)
 		}
+	}
+	for _, tool := range []string{"Monitor", "ScheduleWakeup", "CronCreate", "RemoteTrigger"} {
+		if !LaunchesBackgroundWork(tool, map[string]any{}) {
+			t.Errorf("%s is not refused in a delivered turn", tool)
+		}
+	}
+	if LaunchesBackgroundWork("Read", map[string]any{"file_path": "x"}) {
+		t.Error("a plain read counts as background work")
 	}
 }
 
@@ -661,4 +674,134 @@ func TestIsHostedSessionReadsTheSavedList(t *testing.T) {
 	if IsHostedSession(id) {
 		t.Fatal("a stopped session still counts as hosted")
 	}
+}
+
+// The guard hook cannot be switched off by the project: the inline settings keep hooks on.
+func TestHostedSettingsKeepHooksOn(t *testing.T) {
+	raw, err := hostedSettings("/usr/bin/s2u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := m["disableAllHooks"].(bool); !ok || v {
+		t.Fatalf("disableAllHooks = %v, want false", m["disableAllHooks"])
+	}
+}
+
+// Two deliveries of one request (a continuation after an approval) each keep their own start hook: settling the
+// first does not remove the second's, so the second is recorded and tied to the request when it starts.
+func TestDeliveriesSharingARequestKeepTheirOwnStartHooks(t *testing.T) {
+	useFakeHosted(t)
+	rt, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeAgentClient{}
+	req := clicore.AgentRequest{ID: "req-r", Tool: "claude", TargetSessionID: id}
+	// The first ends (and settles) while the owner's turn runs and the second still waits in the queue.
+	if !rt.deliverHosted(context.Background(), client, Deps{Logf: t.Logf}, req, "x", "one", "", 0) {
+		t.Fatal("not delivered")
+	}
+	if _, _, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "SLOW mine", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !rt.deliverHosted(context.Background(), client, Deps{Logf: t.Logf}, req, "x", "SLOW two", "", 0) {
+		t.Fatal("not delivered")
+	}
+	waitUntil(t, "the second turn", func() bool {
+		_, s, ok := h.entry(id)
+		if !ok {
+			return false
+		}
+		cur, busy := s.Current()
+		return busy && strings.Contains(cur.Prompt, "SLOW two")
+	})
+	s := rt.approvals()
+	s.mu.Lock()
+	tied := s.headless[id]
+	s.mu.Unlock()
+	if tied != "req-r" {
+		t.Fatalf("the second delivery's approvals are tied to %q, want req-r", tied)
+	}
+}
+
+// A folder hosts one session at a time: a second would take the binding and strand the first.
+func TestAFolderHostsOneSessionAtATime(t *testing.T) {
+	useFakeHosted(t)
+	_, h := newHostedRuntime(t)
+	dir := t.TempDir()
+	id, err := h.start(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.start(dir, ""); err == nil {
+		t.Fatal("a second hosted session was started in the same folder")
+	}
+	h.stop(id)
+	if _, err := h.start(dir, ""); err != nil {
+		t.Fatalf("after stopping the first: %v", err)
+	}
+}
+
+// A hosted Claude starts with its folder's agent id (ADR-050), and a failed launch puts the folder's binding back.
+func TestAHostedSessionStartsWithItsFoldersAgentID(t *testing.T) {
+	starts := useFakeHosted(t)
+	t.Setenv(AgentEnvVar, "inherited-wrong-id")
+	rt, _ := newHostedRuntime(t)
+	dir := t.TempDir()
+	resp := rt.hostedControl(daemonctl.Request{Op: "hosted-start", Args: map[string]string{"project": dir}})
+	if !resp.OK {
+		t.Fatalf("host: %s", resp.Err)
+	}
+	list, _ := LoadBindings()
+	b, ok := BindingFor(list, dir, "claude")
+	if !ok || b.AgentID == "" {
+		t.Fatal("the folder was not bound")
+	}
+	var got []string
+	for _, kv := range starts()[0].Env {
+		if strings.HasPrefix(kv, AgentEnvVar+"=") {
+			got = append(got, kv)
+		}
+	}
+	if len(got) != 1 || got[0] != AgentEnvVar+"="+b.AgentID {
+		t.Fatalf("agent id in the hosted env: %d entries, want exactly the folder's", len(got))
+	}
+
+	// A launch that fails leaves an unbound folder unbound.
+	other := t.TempDir()
+	hostedStart = func(context.Context, hosted.Config) (*hosted.Session, error) { return nil, errors.New("no claude") }
+	if resp := rt.hostedControl(daemonctl.Request{Op: "hosted-start", Args: map[string]string{"project": other}}); resp.OK {
+		t.Fatal("host succeeded without Claude")
+	}
+	list, _ = LoadBindings()
+	if _, ok := BindingFor(list, other, "claude"); ok {
+		t.Fatal("a failed host left the folder bound")
+	}
+}
+
+// While a hosted turn runs the service reports busy, so an update does not restart it mid-turn.
+func TestAHostedTurnMakesTheServiceBusy(t *testing.T) {
+	useFakeHosted(t)
+	_, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.busy() {
+		t.Fatal("busy while idle")
+	}
+	_, ch, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "SLOW mine", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.busy() {
+		t.Fatal("not busy with a turn under way")
+	}
+	<-ch
+	waitUntil(t, "idle", func() bool { return !h.busy() })
 }

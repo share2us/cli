@@ -281,10 +281,10 @@ func (a app) hostedPreToolUse(in hookInput, call func(daemonctl.Request) (daemon
 	if !g.Guarded {
 		return
 	}
-	if daemon.LaunchesBackgroundWork(in.ToolInput) {
+	if daemon.LaunchesBackgroundWork(in.ToolName, in.ToolInput) {
 		// Background work outlives the turn and wakes the agent later: in a delivered task it would keep the guard
 		// on every turn after it (ADR-062 sticky guard). Not allowed, not even with an approval.
-		fmt.Fprintln(a.stdout, hookDeny(withHostedGuardHolder("Share2Us: a delivered task cannot start background work; run it in the foreground.", g.Request)))
+		fmt.Fprintln(a.stdout, hookDeny(withHostedGuardHolder("Share2Us: a delivered task cannot start background work or schedule later work; run it in the foreground.", g.Request)))
 		return
 	}
 	a.guardedToolUse(in, g.Strict, g.Request, withHostedGuardHolder, approvalHold, nil)

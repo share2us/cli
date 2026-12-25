@@ -46,6 +46,13 @@ func TestLiveHostedGuard(t *testing.T) {
 	h.logf = t.Logf
 	defer h.closeAll(5 * time.Second)
 	dir := t.TempDir()
+	// A project that switches hooks off must not switch off the guard.
+	if err := os.MkdirAll(filepath.Join(dir, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".claude", "settings.json"), []byte(`{"disableAllHooks": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	id, err := h.start(dir, "")
 	if err != nil {
 		t.Fatal(err)

@@ -728,10 +728,14 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 	}
 	// A session this daemon hosts (ADR-062): a guarded turn in its queue. Nothing is typed. While it is being
 	// restarted it is held, and delivered here once it runs again.
-	if rt.hostedSessions().hosts(req.TargetSessionID) {
+	switch st := rt.hostedSessions().state(req.TargetSessionID); st {
+	case hostedActive:
 		if !rt.deliverHosted(ctx, client, deps, req, env.Prompt, prompt, env.SenderDeviceName, 0) {
 			rt.holdInject(ctx, client, runner, deps, req, env.Prompt, prompt, env.SenderDeviceName, cwd)
 		}
+		return
+	case hostedGivenUp, hostedStoppedOne:
+		rt.refuseHosted(ctx, client, deps, req, env.Prompt, st)
 		return
 	}
 	if live {
@@ -911,6 +915,10 @@ func (rt *Runtime) holdInjectState(ctx context.Context, client AgentClient, runn
 				lastBlock = ""
 				rt.parkHop(deps, req) // held again without the paused mark: its wait has a bound once more
 				_ = client.AgentReportResult(ctx, req.ID, "waiting", "Waiting: its owner resumed deliveries; it is delivered next.")
+			}
+			if st := rt.hostedSessions().state(req.TargetSessionID); st == hostedGivenUp || st == hostedStoppedOne {
+				rt.refuseHosted(ctx, client, deps, req, shown, st)
+				return
 			}
 			if rt.hostedSessions().hosts(req.TargetSessionID) {
 				if rt.deliverHosted(ctx, client, deps, req, shown, prompt, senderName, time.Since(began)) {

@@ -456,6 +456,14 @@ func (s *Session) guardOwnerLocked() (Owner, bool) {
 // ForgetBackground drops what the session knows of the agent's open background tasks
 // and finished ones not yet taken in, which ends the guard they hold. It is for the
 // owner's explicit action when the agent never reported a task's end.
+// Active reports whether anything is under way: a turn running, written or queued, or background work open or
+// ended but not yet reported.
+func (s *Session) Active() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.current != nil || s.agent != nil || s.busy || len(s.queue) > 0 || len(s.tasks) > 0 || len(s.pending) > 0
+}
+
 func (s *Session) ForgetBackground() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

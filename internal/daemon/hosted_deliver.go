@@ -28,9 +28,10 @@ func (rt *Runtime) deliverHosted(ctx context.Context, client AgentClient, deps D
 	d := &hostedDelivery{rt: rt, client: client, deps: deps, req: req, shown: shown, waited: waited,
 		owner: hosted.Owner{Kind: hosted.OwnerTask, RequestID: req.ID, From: senderName},
 		text:  deliveredPromptText(req, senderName, prompt)}
-	turn, result, err := h.enqueue(req.TargetSessionID, d.owner, d.text, d.onStart)
+	d.hook = &startHook{f: d.onStart}
+	turn, result, err := h.enqueue(req.TargetSessionID, d.owner, d.text, d.hook)
 	if err != nil {
-		rt.unpark(req)
+		// Left parked: the caller holds it (a hold already waiting keeps its own park).
 		return false
 	}
 	deps.logf("agent-bridge: queued request %s as turn %s of hosted session %s", req.ID, turn.id, req.TargetSessionID)
@@ -53,6 +54,8 @@ type hostedDelivery struct {
 	text   string
 	owner  hosted.Owner
 	waited time.Duration
+
+	hook *startHook // its turn's start callback, its own even when another delivery shares the request id
 
 	mu      sync.Mutex
 	started bool   // its turn was written to Claude
@@ -90,7 +93,7 @@ func (d *hostedDelivery) settle(turn hostedTurn) {
 	if release != nil {
 		release()
 	}
-	d.rt.hostedSessions().forget(d.req.TargetSessionID, turn, d.req.ID)
+	d.rt.hostedSessions().forget(d.req.TargetSessionID, turn, d.req.ID, d.hook)
 	d.rt.hopSettled(d.deps, d.req)
 }
 
@@ -121,7 +124,7 @@ func (d *hostedDelivery) await(ctx context.Context, turn hostedTurn, result <-ch
 		case r := <-result:
 			if r.Subtype == hosted.Exited && !d.wasStarted() && h.hosts(req.TargetSessionID) {
 				// Claude exited before this request reached it: it waits for the restart and is queued again.
-				d.rt.hostedSessions().forget(req.TargetSessionID, turn, "")
+				d.rt.hostedSessions().forget(req.TargetSessionID, turn, req.ID, d.hook)
 				result = nil
 				ticker = time.NewTicker(hostedRequeuePoll)
 				retry = ticker.C
@@ -138,7 +141,7 @@ func (d *hostedDelivery) await(ctx context.Context, turn hostedTurn, result <-ch
 				d.settle(turn)
 				return
 			}
-			t, ch, err := h.enqueue(req.TargetSessionID, d.owner, d.text, d.onStart)
+			t, ch, err := h.enqueue(req.TargetSessionID, d.owner, d.text, d.hook)
 			if err != nil {
 				continue // still being restarted
 			}
@@ -208,4 +211,18 @@ func (d *hostedDelivery) report(ctx context.Context, hop HopRecord, r hosted.Res
 		d.rt.notify("Share2Us", "A delivered request finished in your hosted "+req.Tool+" session")
 	}
 	_ = d.client.AgentReportResult(ctx, req.ID, status, out)
+}
+
+// refuseHosted ends a request addressed to a hosted session that will not run it (stopped by its owner, or given up
+// after failing to start). It is never run some other way, such as headless.
+func (rt *Runtime) refuseHosted(ctx context.Context, client AgentClient, deps Deps, req clicore.AgentRequest, shown string, st hostedState) {
+	why := "The hosted session this request was sent to was stopped by its owner, so it did not run."
+	if st == hostedGivenUp {
+		why = "The hosted session this request was sent to could not be started, so it did not run."
+	}
+	deps.logf("agent-bridge: request %s refused: hosted session %s is not running", req.ID, req.TargetSessionID)
+	rt.hopSettled(deps, req)
+	_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
+		Target: req.TargetSessionID, Mode: "hosted", Status: "failed", Prompt: shown})
+	_ = client.AgentReportResult(ctx, req.ID, "failed", why)
 }
