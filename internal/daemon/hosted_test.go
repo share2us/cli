@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -930,11 +931,16 @@ func TestAQuickExitTriesTheOtherWayOfStarting(t *testing.T) {
 // interrupt, list and stop must all answer within it (stop and interrupt finish in the background).
 func TestHostedCommandsAnswerOverTheControlSocket(t *testing.T) {
 	useFakeHosted(t)
-	rtDir, err := os.MkdirTemp("/tmp", "s2u-ctl-")
-	if err != nil {
-		t.Fatal(err)
+	rtDir := t.TempDir() // Windows: the endpoint is not a socket file, so any directory does
+	if runtime.GOOS != "windows" {
+		// A Unix socket path has a short length limit: keep it under /tmp.
+		d, err := os.MkdirTemp("/tmp", "s2u-ctl-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(d) })
+		rtDir = d
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(rtDir) })
 	t.Setenv("XDG_RUNTIME_DIR", rtDir)
 	rt, h := newHostedRuntime(t)
 	closer, err := daemonctl.Listen(rt.control())
