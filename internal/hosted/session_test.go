@@ -1676,6 +1676,26 @@ func TestAFoldedPromptWithALostEndDoesNotStallTheQueue(t *testing.T) {
 	written(t, s, "NEXTPROMPT")
 }
 
+// OnStart sees each prompt, in order, before it is written to the agent.
+func TestOnStartRunsBeforeEachPromptIsWritten(t *testing.T) {
+	var mu sync.Mutex
+	var started []string
+	s, r := start(t, Config{OnStart: func(tu Turn) {
+		mu.Lock()
+		started = append(started, tu.Prompt)
+		mu.Unlock()
+	}})
+	s.Enqueue(owner, "one")
+	s.Enqueue(owner, "two")
+	r.next(t)
+	r.next(t)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(started) != 2 || started[0] != "one" || started[1] != "two" {
+		t.Fatalf("OnStart saw %v", started)
+	}
+}
+
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
 	end := time.Now().Add(10 * time.Second)

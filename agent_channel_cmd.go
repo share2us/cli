@@ -113,6 +113,15 @@ func (a app) agentHook(args []string) int {
 		}
 		return 0
 	}
+	if args[0] == daemon.HostedPreToolUseHook {
+		a.hostedPreToolUse(in, daemonctl.Call)
+		return 0
+	}
+	if hostedID := os.Getenv(daemon.HostedSessionEnv); hostedID != "" && hostedID == in.SessionID {
+		// A session the daemon hosts (ADR-062) has its own guard hook (hosted-pre-tool-use) and no window: the
+		// window hooks from the user's settings have nothing to do for it.
+		return 0
+	}
 	if args[0] == "headless-pre-tool-use" {
 		if deny, reason := daemon.HeadlessGitDecision(os.Getenv("S2U_HEADLESS_GUARD_PROJECT"), in.ToolName, in.ToolInput); deny {
 			fmt.Fprintln(a.stdout, hookDeny(reason))
@@ -184,32 +193,16 @@ func (a app) agentHook(args []string) int {
 			Channel bool   `json:"channel"`
 		}
 		_ = json.Unmarshal(resp.Data, &g)
-		if deny, reason := daemon.HookDecision(in.CWD, in.ToolName, in.ToolInput, g.Strict); deny {
-			reason = withGuardHolder(reason, g.Request)
-			// Anything but self-protection can be allowed by the agent's owner (ADR-052): a
-			// grant covers it, or the owner is asked and the command waits for the answer.
-			awaiting := ""
-			if !daemon.SelfProtected(in.CWD, in.ToolName, in.ToolInput) {
-				hold := approvalHoldShort
-				if args[0] == daemon.PreToolUseHookV2 {
-					hold = approvalHold
-				}
-				allowed, why, url := askOwner(in, reason, hold, daemonctl.Call, time.Sleep)
-				if allowed {
-					if why != "" { // allowed by the owner just now: say so in the window
-						out, _ := json.Marshal(map[string]any{"systemMessage": why})
-						fmt.Fprintln(a.stdout, string(out))
-					}
-					return 0
-				}
-				reason, awaiting = why, url
-			}
+		hold := approvalHoldShort
+		if args[0] == daemon.PreToolUseHookV2 {
+			hold = approvalHold
+		}
+		a.guardedToolUse(in, g.Strict, g.Request, withGuardHolder, hold, func(awaiting string) {
 			// The sender must learn its request hit a wall, not just read a vague "done" — and,
 			// when the owner is still deciding, that it continues by itself if allowed.
 			_, _ = daemonctl.Call(daemonctl.Request{Op: "channel-denied", Args: map[string]string{
 				"session": in.SessionID, "what": daemon.DescribeToolUse(in.ToolName, in.ToolInput), "approval": awaiting}})
-			fmt.Fprintln(a.stdout, hookDeny(reason))
-		}
+		})
 	case "stop":
 		a.proveTerminalHook(in.SessionID)
 		request := daemon.TypedGuardRequest(in.SessionID)
@@ -238,6 +231,63 @@ func (a app) agentHook(args []string) int {
 		a.endTerminalSession(in.SessionID)
 	}
 	return 0
+}
+
+// guardedToolUse applies the read-only policy to a tool call in a guarded turn. Anything but self-protection can be
+// allowed by the agent's owner (ADR-052): a grant covers it, or the owner is asked and the command waits for the answer
+// (up to hold). denied is told when the call is refused, with the approval link when the owner is still deciding.
+func (a app) guardedToolUse(in hookInput, strict bool, request string, holder func(reason, request string) string, hold time.Duration, denied func(awaiting string)) {
+	deny, reason := daemon.HookDecision(in.CWD, in.ToolName, in.ToolInput, strict)
+	if !deny {
+		return
+	}
+	reason = holder(reason, request)
+	awaiting := ""
+	if !daemon.SelfProtected(in.CWD, in.ToolName, in.ToolInput) {
+		allowed, why, url := askOwner(in, reason, hold, daemonctl.Call, time.Sleep)
+		if allowed {
+			if why != "" { // allowed by the owner just now: say so in the window
+				out, _ := json.Marshal(map[string]any{"systemMessage": why})
+				fmt.Fprintln(a.stdout, string(out))
+			}
+			return
+		}
+		reason, awaiting = why, url
+	}
+	if denied != nil {
+		denied(awaiting)
+	}
+	fmt.Fprintln(a.stdout, hookDeny(reason))
+}
+
+// hostedPreToolUse is the guard of a session the daemon hosts (ADR-062). The daemon knows whose turn runs: the
+// owner's own turns are not guarded; a delivered task's turn, and every turn while its background work is open or
+// unreported, is. It fails closed: when the daemon cannot answer, nothing runs.
+func (a app) hostedPreToolUse(in hookInput, call func(daemonctl.Request) (daemonctl.Response, bool)) {
+	resp, ok := call(daemonctl.Request{Op: "hosted-guard", Args: map[string]string{"session": in.SessionID}})
+	if !ok || !resp.OK {
+		fmt.Fprintln(a.stdout, hookDeny("Share2Us: the hosted session's guard cannot be checked (the background service is not answering), so tool use is blocked."))
+		return
+	}
+	var g struct {
+		Guarded bool   `json:"guarded"`
+		Request string `json:"request"`
+		Strict  bool   `json:"strict"`
+	}
+	if err := json.Unmarshal(resp.Data, &g); err != nil {
+		fmt.Fprintln(a.stdout, hookDeny("Share2Us: the hosted session's guard answer could not be read, so tool use is blocked."))
+		return
+	}
+	if !g.Guarded {
+		return
+	}
+	if daemon.LaunchesBackgroundWork(in.ToolInput) {
+		// Background work outlives the turn and wakes the agent later: in a delivered task it would keep the guard
+		// on every turn after it (ADR-062 sticky guard). Not allowed, not even with an approval.
+		fmt.Fprintln(a.stdout, hookDeny(withHostedGuardHolder("Share2Us: a delivered task cannot start background work; run it in the foreground.", g.Request)))
+		return
+	}
+	a.guardedToolUse(in, g.Strict, g.Request, withHostedGuardHolder, approvalHold, nil)
 }
 
 // Claude may invoke SessionStart before its process appears in `claude agents`.
@@ -570,6 +620,15 @@ func shellJoin(args []string) string {
 
 // withGuardHolder says which request is holding the guard and how its owner ends it, so a refusal that outlives
 // its request is diagnosable instead of reading as the agent being unhelpful.
+// withHostedGuardHolder names the delivered request a hosted session's turn is guarded for. The guard ends with the
+// turn (or, for background work, when Claude reports it); there is nothing to release.
+func withHostedGuardHolder(reason, request string) string {
+	if request == "" {
+		return reason + " (This turn runs read-only for a delivered request.)"
+	}
+	return reason + " (This turn runs read-only for delivered request " + request + ".)"
+}
+
 func withGuardHolder(reason, request string) string {
 	if request == "" {
 		return reason

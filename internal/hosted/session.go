@@ -123,6 +123,10 @@ type Config struct {
 	Env     []string // the process environment; nil inherits the daemon's
 	// SessionID resumes that session; empty starts a new one.
 	SessionID string
+	// OnStart is called for each prompt right before it is written to the agent, with
+	// the session's lock held: it must be quick and must not call the session's methods.
+	// A caller records there that the turn has started (it may run from now on).
+	OnStart func(Turn)
 	// OnResult is called once per finished turn, in order, on a goroutine of its own:
 	// it may call the session's methods, including Interrupt.
 	OnResult func(Result)
@@ -585,6 +589,9 @@ func (s *Session) dispatchLocked() {
 	s.current = &t
 	s.curStarted, s.curInit, s.curResult, s.curEnded = false, false, nil, ""
 	s.curQueued, s.curFolded, s.curGuarded = false, nil, false
+	if s.cfg.OnStart != nil {
+		s.cfg.OnStart(t)
+	}
 	s.out.send(map[string]any{"type": "user", "uuid": t.UUID,
 		"message": map[string]any{"role": "user", "content": t.Prompt}})
 }

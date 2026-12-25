@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hassan Khurram
+
+package daemon
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	clicore "github.com/share2us/cli-core"
+	"github.com/share2us/cli-core/daemonctl"
+	"github.com/share2us/cli/internal/hosted"
+)
+
+// fakeHostedAgent is a minimal stream-json Claude: each prompt is one turn with lifecycle events, answered with
+// "done: <prompt>". A prompt containing SLOW takes a second; one containing EXIT ends the process.
+func fakeHostedAgent() {
+	if f := os.Getenv("S2U_FAKE_ARGS_FILE"); f != "" {
+		_ = os.WriteFile(f, []byte(strings.Join(os.Args[1:], "\n")), 0o600)
+	}
+	var mu sync.Mutex
+	emit := func(v map[string]any) {
+		b, _ := json.Marshal(v)
+		mu.Lock()
+		fmt.Println(string(b))
+		mu.Unlock()
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	for sc.Scan() {
+		var in map[string]any
+		if json.Unmarshal(sc.Bytes(), &in) != nil {
+			continue
+		}
+		switch in["type"] {
+		case "control_request":
+			emit(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": in["request_id"]}})
+		case "user":
+			uuid, _ := in["uuid"].(string)
+			msg, _ := in["message"].(map[string]any)
+			text, _ := msg["content"].(string)
+			if f := os.Getenv("S2U_FAKE_PROMPTS_FILE"); f != "" {
+				if fh, err := os.OpenFile(f, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+					_, _ = fh.WriteString(text + "\n")
+					_ = fh.Close()
+				}
+			}
+			emit(map[string]any{"type": "command_lifecycle", "command_uuid": uuid, "state": "queued"})
+			emit(map[string]any{"type": "command_lifecycle", "command_uuid": uuid, "state": "started"})
+			emit(map[string]any{"type": "system", "subtype": "init", "session_id": "fake"})
+			if strings.Contains(text, "EXIT") {
+				os.Exit(3)
+			}
+			if strings.Contains(text, "SLOW") {
+				time.Sleep(time.Second)
+			}
+			emit(map[string]any{"type": "result", "subtype": "success", "result": "done: " + text, "session_id": "fake",
+				"user_message_uuids": []string{uuid}})
+			emit(map[string]any{"type": "command_lifecycle", "command_uuid": uuid, "state": "completed"})
+		}
+	}
+}
+
+// useFakeHosted makes hosted sessions run fakeHostedAgent, and records each start's config (read with the returned
+// snapshot function).
+func useFakeHosted(t *testing.T) func() []hosted.Config {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	var mu sync.Mutex
+	var starts []hosted.Config
+	old, oldDelay := hostedStart, hostedRestartDelay
+	hostedRestartDelay = 50 * time.Millisecond
+	hostedStart = func(ctx context.Context, cfg hosted.Config) (*hosted.Session, error) {
+		mu.Lock()
+		starts = append(starts, cfg)
+		mu.Unlock()
+		exe, _ := os.Executable()
+		cfg.Command = exe
+		cfg.Env = append(cfg.Env, "S2U_FAKE_HOSTED_AGENT=1")
+		return hosted.Start(ctx, cfg)
+	}
+	t.Cleanup(func() { hostedStart, hostedRestartDelay = old, oldDelay })
+	return func() []hosted.Config {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]hosted.Config(nil), starts...)
+	}
+}
+
+func newHostedRuntime(t *testing.T) (*Runtime, *hostedHost) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	rt := &Runtime{life: ctx}
+	h := rt.hostedSessions()
+	h.persist = true
+	h.logf = t.Logf
+	t.Cleanup(func() {
+		cancel()
+		h.closeAll(2 * time.Second)
+	})
+	return rt, h
+}
+
+func (f *fakeAgentClient) statuses() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.reports))
+	for i, r := range f.reports {
+		out[i] = r[0]
+	}
+	return out
+}
+
+func (f *fakeAgentClient) last() [2]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.reports) == 0 {
+		return [2]string{}
+	}
+	return f.reports[len(f.reports)-1]
+}
+
+// A delivered request for a hosted session runs as a guarded turn and its answer goes back to the sender.
+func TestADeliveredRequestRunsAsAGuardedHostedTurn(t *testing.T) {
+	useFakeHosted(t)
+	rt, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeAgentClient{}
+	req := clicore.AgentRequest{ID: "req-1", Tool: "claude", TargetSessionID: id, SenderDeviceID: "dev-a"}
+	if !rt.deliverHosted(context.Background(), client, Deps{Logf: t.Logf}, req, "look", "SLOW look at the code", "laptop", 0) {
+		t.Fatal("not delivered to the hosted session")
+	}
+	waitUntil(t, "the turn to run", func() bool {
+		guarded, request, ok := h.guard(id)
+		return ok && guarded && request == "req-1"
+	})
+	waitUntil(t, "the report", func() bool { return client.last()[0] == "done" })
+	if got := client.last()[1]; !strings.Contains(got, "SLOW look at the code") || !strings.Contains(got, "request req-1") {
+		t.Fatalf("reported %q, want the answer to the framed prompt", got)
+	}
+	if guarded, _, _ := h.guard(id); guarded {
+		t.Fatal("guard still on after the delivered turn")
+	}
+	if st := client.statuses(); st[0] != "running" {
+		t.Fatalf("statuses %v", st)
+	}
+}
+
+// The owner's own prompt is not guarded; the hook's question is answered per session.
+func TestTheHostedGuardOpAnswersPerTurn(t *testing.T) {
+	useFakeHosted(t)
+	rt, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func() (guarded bool, ok bool) {
+		resp := rt.hostedControl(daemonctl.Request{Op: "hosted-guard", Args: map[string]string{"session": id}})
+		var g struct{ Guarded bool }
+		_ = json.Unmarshal(resp.Data, &g)
+		return g.Guarded, resp.OK
+	}
+	if _, ch, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "SLOW mine", nil); err != nil {
+		t.Fatal(err)
+	} else {
+		waitUntil(t, "the owner's turn to run", func() bool {
+			_, sess, _ := h.entry(id)
+			_, busy := sess.Current()
+			return busy
+		})
+		if g, ok := ask(); !ok || g {
+			t.Fatalf("owner's turn: guarded=%v ok=%v", g, ok)
+		}
+		<-ch
+	}
+	if _, ok := ask(); ok {
+		// fine: hosted, idle
+	} else {
+		t.Fatal("hosted session not recognised")
+	}
+	resp := rt.hostedControl(daemonctl.Request{Op: "hosted-guard", Args: map[string]string{"session": "nope"}})
+	if resp.OK {
+		t.Fatal("an unknown session was answered as hosted")
+	}
+}
+
+// Hosted sessions are saved and resumed by the next daemon: fresh ones under the same id (--session-id), used ones
+// with --resume.
+func TestHostedSessionsAreResumedByTheNextDaemon(t *testing.T) {
+	starts := useFakeHosted(t)
+	_, h := newHostedRuntime(t)
+	dir := t.TempDir()
+	id, err := h.start(dir, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Never print a Config: its Env is the process environment, secrets included.
+	if cfg := starts()[0]; cfg.SessionID != "" || !contains(cfg.Args, "--session-id") || !contains(cfg.Args, id) {
+		t.Fatalf("first start: resume %q, --session-id given %v; want --session-id %s", cfg.SessionID, contains(cfg.Args, "--session-id"), id)
+	}
+	_, ch, _ := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "hi", nil)
+	<-ch
+	h.closeAll(2 * time.Second)
+
+	_, h2 := newHostedRuntime(t)
+	if n := h2.restore(); n != 1 {
+		t.Fatalf("restored %d", n)
+	}
+	all := starts()
+	cfg := all[len(all)-1]
+	if cfg.SessionID != id || contains(cfg.Args, "--session-id") || cfg.Dir != dir {
+		t.Fatalf("resumed with resume %q, --session-id given %v, dir %q; want --resume %s in %s", cfg.SessionID, contains(cfg.Args, "--session-id"), cfg.Dir, id, dir)
+	}
+	if !contains(cfg.Env, HostedSessionEnv+"="+id) {
+		t.Fatal("the hosted session id is not in its environment")
+	}
+}
+
+// A Claude that exits unexpectedly is started again; a stopped session is not, and is forgotten.
+func TestAnExitedHostedSessionIsRestartedButAStoppedOneIsNot(t *testing.T) {
+	starts := useFakeHosted(t)
+	_, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ch, _ := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "EXIT", nil)
+	if r := <-ch; r.Subtype != "exited" {
+		t.Fatalf("result %+v", r)
+	}
+	waitUntil(t, "the restart", func() bool {
+		_, sess, ok := h.entry(id)
+		if !ok {
+			return false
+		}
+		select {
+		case <-sess.Done():
+			return false
+		default:
+			return len(starts()) == 2
+		}
+	})
+	if !h.stop(id) {
+		t.Fatal("stop failed")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if len(starts()) != 2 || h.hosts(id) {
+		t.Fatalf("starts %d, hosted %v after stop", len(starts()), h.hosts(id))
+	}
+	if list, _ := loadHostedRecords(); len(list) != 0 {
+		t.Fatalf("stopped session still saved: %+v", list)
+	}
+}
+
+// A session that keeps exiting is left stopped, and delivered requests are no longer held for it.
+func TestAHostedSessionThatKeepsExitingIsGivenUp(t *testing.T) {
+	useFakeHosted(t)
+	old := hostedMaxRestarts
+	hostedMaxRestarts = 1
+	defer func() { hostedMaxRestarts = old }()
+	_, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		waitUntil(t, "the session to run", func() bool { _, _, ok := h.entry(id); return ok })
+		_, ch, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "EXIT", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-ch
+	}
+	waitUntil(t, "giving up", func() bool { return !h.hosts(id) })
+	if list, _ := loadHostedRecords(); len(list) != 1 {
+		t.Fatalf("a given-up session is no longer saved (the next start would not retry it): %+v", len(list))
+	}
+}
+
+// A cancelled request that has not started is taken out of the queue and never runs.
+func TestACancelledQueuedHostedRequestNeverRuns(t *testing.T) {
+	useFakeHosted(t)
+	old := cancelPoll
+	cancelPoll = 50 * time.Millisecond
+	defer func() { cancelPoll = old }()
+	prompts := filepath.Join(t.TempDir(), "prompts")
+	t.Setenv("S2U_FAKE_PROMPTS_FILE", prompts)
+	rt, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, first, _ := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "SLOW owner first", nil)
+	client := &hostedCancelClient{cancelled: map[string]bool{"req-2": true}}
+	req := clicore.AgentRequest{ID: "req-2", Tool: "claude", TargetSessionID: id}
+	if !rt.deliverHosted(context.Background(), client, Deps{Logf: t.Logf}, req, "x", "never run me", "", 0) {
+		t.Fatal("not delivered")
+	}
+	waitUntil(t, "the withdrawal", func() bool {
+		_, sess, _ := h.entry(id)
+		return len(sess.Queued()) == 0
+	})
+	<-first
+	time.Sleep(300 * time.Millisecond)
+	raw, _ := os.ReadFile(prompts)
+	if strings.Contains(string(raw), "never run me") {
+		t.Fatal("the cancelled request reached Claude")
+	}
+	for _, r := range client.reports() {
+		if r == "done" {
+			t.Fatal("the cancelled request ran")
+		}
+	}
+}
+
+// A guarded tool call that asks to run in the background is recognised.
+func TestLaunchesBackgroundWork(t *testing.T) {
+	for _, c := range []struct {
+		in   map[string]any
+		want bool
+	}{
+		{map[string]any{"command": "ls"}, false},
+		{map[string]any{"run_in_background": false}, false},
+		{map[string]any{"run_in_background": true}, true},
+		{map[string]any{"run_in_background": "true"}, true},
+		{map[string]any{"run_in_background": json.Number("1")}, true},
+	} {
+		if got := LaunchesBackgroundWork(c.in); got != c.want {
+			t.Errorf("%v: %v", c.in, got)
+		}
+	}
+}
+
+// The hosted commands are the owner's: a guarded turn cannot run them.
+func TestHostedCommandsAreSelfProtected(t *testing.T) {
+	for _, cmd := range []string{"s2u agent host", "s2u agent hosted clear-guard abc", "share2us agent hosted prompt abc hi"} {
+		if !SelfProtected(t.TempDir(), "Bash", map[string]any{"command": cmd}) {
+			t.Errorf("%q is not self-protected", cmd)
+		}
+	}
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// hostedCancelClient reports the listed requests as cancelled by their sender.
+type hostedCancelClient struct {
+	fakeAgentClient
+	cancelled map[string]bool
+}
+
+func (c *hostedCancelClient) AgentInjectStatus(_ context.Context, id string) (clicore.AgentInjectState, error) {
+	if c.cancelled[id] {
+		return clicore.AgentInjectState{Status: "cancelled"}, nil
+	}
+	return clicore.AgentInjectState{Status: "running"}, nil
+}
+
+func (c *hostedCancelClient) reports() []string { return c.statuses() }

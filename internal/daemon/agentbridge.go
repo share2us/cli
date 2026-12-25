@@ -726,6 +726,14 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 		rt.holdInject(ctx, client, runner, deps, req, env.Prompt, prompt, env.SenderDeviceName, cwd)
 		return
 	}
+	// A session this daemon hosts (ADR-062): a guarded turn in its queue. Nothing is typed. While it is being
+	// restarted it is held, and delivered here once it runs again.
+	if rt.hostedSessions().hosts(req.TargetSessionID) {
+		if !rt.deliverHosted(ctx, client, deps, req, env.Prompt, prompt, env.SenderDeviceName, 0) {
+			rt.holdInject(ctx, client, runner, deps, req, env.Prompt, prompt, env.SenderDeviceName, cwd)
+		}
+		return
+	}
 	if live {
 		if discovered.Status == "available" && rt.hub().channelReady(req.TargetSessionID) {
 			rt.deliverViaChannel(ctx, client, runner, deps, req, env.Prompt, prompt, env.SenderDeviceName, cwd, 0, false)
@@ -903,6 +911,12 @@ func (rt *Runtime) holdInjectState(ctx context.Context, client AgentClient, runn
 				lastBlock = ""
 				rt.parkHop(deps, req) // held again without the paused mark: its wait has a bound once more
 				_ = client.AgentReportResult(ctx, req.ID, "waiting", "Waiting: its owner resumed deliveries; it is delivered next.")
+			}
+			if rt.hostedSessions().hosts(req.TargetSessionID) {
+				if rt.deliverHosted(ctx, client, deps, req, shown, prompt, senderName, time.Since(began)) {
+					return
+				}
+				continue // being restarted: wait for it
 			}
 			// Prefer a proven channel; if the organisation blocks it, a verified
 			// Zellij pane and hook proof provide the local fallback.
