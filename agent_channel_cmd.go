@@ -116,7 +116,7 @@ func (a app) agentHook(args []string) int {
 	if args[0] == daemon.HostedSessionStartHook {
 		// A hosted Claude checks in: the hooks the service gave it are loaded (deliveries wait for this).
 		if hostedID := os.Getenv(daemon.HostedSessionEnv); hostedID != "" && hostedID == in.SessionID {
-			_, _ = daemonctl.Call(daemonctl.Request{Op: "hosted-hook-ready", Args: map[string]string{"session": in.SessionID}})
+			hostedCheckIn(in.SessionID, daemonctl.Call, time.Sleep)
 		}
 		return 0
 	}
@@ -286,6 +286,22 @@ func (a app) guardedToolUse(in hookInput, strict bool, request string, holder fu
 // hostedPreToolUse is the guard of a session the daemon hosts (ADR-062). The daemon knows whose turn runs: the
 // owner's own turns are not guarded; a delivered task's turn, and every turn while its background work is open or
 // unreported, is. It fails closed: when the daemon cannot answer, nothing runs.
+// hostedCheckIn tells the service a hosted Claude's hooks are loaded, retrying (the service may be busy restoring
+// sessions) for up to about 20 seconds: deliveries to it wait for this.
+func hostedCheckIn(sessionID string, call func(daemonctl.Request) (daemonctl.Response, bool), sleep func(time.Duration)) bool {
+	wait := 200 * time.Millisecond
+	for i := 0; i < 12; i++ {
+		if resp, ok := call(daemonctl.Request{Op: "hosted-hook-ready", Args: map[string]string{"session": sessionID}}); ok && resp.OK {
+			return true
+		}
+		sleep(wait)
+		if wait < 3*time.Second {
+			wait *= 2
+		}
+	}
+	return false
+}
+
 func (a app) hostedPreToolUse(in hookInput, call func(daemonctl.Request) (daemonctl.Response, bool)) {
 	resp, ok := call(daemonctl.Request{Op: "hosted-guard", Args: map[string]string{"session": in.SessionID}})
 	if !ok || !resp.OK {

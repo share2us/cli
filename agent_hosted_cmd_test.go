@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/share2us/cli-core/daemonctl"
 	"github.com/share2us/cli/internal/daemon"
@@ -151,5 +152,24 @@ func TestTheHostedHookAllowsWhatTheOwnerAllowed(t *testing.T) {
 		ToolInput: map[string]any{"command": "npm test"}}, false, "req-1", withGuardHolder, 0, call, false, nil)
 	if strings.Contains(buf.String(), `"permissionDecision"`) {
 		t.Fatalf("the window path answered for Claude's own permission check: %q", buf.String())
+	}
+}
+
+// The check-in is retried until the service answers (it may be busy restoring other sessions).
+func TestTheHostedCheckInIsRetried(t *testing.T) {
+	calls := 0
+	call := func(req daemonctl.Request) (daemonctl.Response, bool) {
+		calls++
+		if req.Op != "hosted-hook-ready" || calls < 3 {
+			return daemonctl.Response{}, false
+		}
+		return daemonctl.Response{OK: true}, true
+	}
+	if !hostedCheckIn("s", call, func(time.Duration) {}) || calls != 3 {
+		t.Fatalf("checked in after %d calls", calls)
+	}
+	never := func(daemonctl.Request) (daemonctl.Response, bool) { return daemonctl.Response{}, false }
+	if hostedCheckIn("s", never, func(time.Duration) {}) {
+		t.Fatal("reported a check-in nobody answered")
 	}
 }

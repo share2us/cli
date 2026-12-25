@@ -334,6 +334,12 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 		OnStart: func(t hosted.Turn) bool {
 			// Called with the session's lock held: only look the callback up and run it.
 			h.mu.Lock()
+			if h.closing || h.life.Err() != nil {
+				// The service is stopping: nothing more starts. A delivered request stays parked, so the next service
+				// takes its hand-back and runs it then.
+				h.mu.Unlock()
+				return false
+			}
 			var f func() bool
 			if hook := e.starting[t.Owner.Ref]; t.Owner.Ref != "" && hook != nil {
 				f = hook.f
@@ -802,13 +808,15 @@ func (rt *Runtime) hostedControl(req daemonctl.Request) daemonctl.Response {
 		}
 		// Sent in the background: the control op must answer within its short deadline, and Claude's reply to an
 		// interrupt can take longer. The turn ends interrupted (see `s2u agent hosted list`).
-		if _, busy := sess.Current(); !busy {
+		cur, busy := sess.Current()
+		if !busy {
 			return daemonctl.Response{Err: "nothing is running in it"}
 		}
 		go func() {
 			ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
 			defer cancel()
-			if _, err := sess.Interrupt(ctx); err != nil {
+			// That turn only: if it ends first, the next one is not interrupted instead.
+			if _, err := sess.Cancel(ctx, cur.ID); err != nil {
 				h.logf("hosted: interrupt of session %s: %v", id, err)
 			}
 		}()

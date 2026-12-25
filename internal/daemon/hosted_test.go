@@ -1010,3 +1010,39 @@ func TestAHostedSessionIsAdvertisedAsLive(t *testing.T) {
 		t.Fatalf("not hosted: %q", got)
 	}
 }
+
+// Once the service is stopping, a queued delivered request is not started (it stays parked for the next service).
+func TestNothingStartsOnceTheServiceIsStopping(t *testing.T) {
+	useFakeHosted(t)
+	prompts := filepath.Join(t.TempDir(), "prompts")
+	t.Setenv("S2U_FAKE_PROMPTS_FILE", prompts)
+	ctx, cancel := context.WithCancel(context.Background())
+	rt := &Runtime{life: ctx}
+	h := rt.hostedSessions()
+	h.configure(t.Logf, true, false)
+	h.opsReady()
+	defer h.closeAll(2 * time.Second)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "SLOW mine", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the owner's turn", func() bool { _, s, ok := h.entry(id); _, busy := s.Current(); return ok && busy })
+	req := clicore.AgentRequest{ID: "req-x", Tool: "claude", TargetSessionID: id}
+	if !rt.deliverHosted(context.Background(), &fakeAgentClient{}, Deps{Logf: t.Logf}, req, "x", "after the stop", "", 0) {
+		t.Fatal("not delivered")
+	}
+	cancel() // the service stops; the owner's turn ends before closeAll
+	time.Sleep(1500 * time.Millisecond)
+	rt.parkMu.Lock()
+	started := rt.started[req.ID]
+	rt.parkMu.Unlock()
+	if started {
+		t.Fatal("a queued request started while the service was stopping")
+	}
+	if raw, _ := os.ReadFile(prompts); strings.Contains(string(raw), "after the stop") {
+		t.Fatal("it reached Claude")
+	}
+}
