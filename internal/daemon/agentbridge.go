@@ -345,6 +345,10 @@ func (rt *Runtime) agentRegisterLoop(ctx context.Context, client AgentClient, ru
 			if !bound {
 				continue
 			}
+			hstate := rt.hostedSessions().state(s.SessionID)
+			if hstate == hostedStoppedOne || hstate == hostedGivenUp {
+				continue // not advertised (so it is deregistered): nothing would run a prompt sent to it
+			}
 			seen[s.SessionID] = true
 			// Keep the bound zellij pane in step with where the session's process
 			// actually lives, so a recreated/rearranged zellij session recovers
@@ -358,7 +362,7 @@ func (rt *Runtime) agentRegisterLoop(ctx context.Context, client AgentClient, ru
 				// for a direct LAN agent-file transfer (the directory returns it).
 				LANFingerprint: lanid.Fingerprint(),
 				// How it can take a prompt now, so a sender is told up front (§ZW item 2).
-				Delivery: deliveryState(b, s, rt.hub().channelReady(s.SessionID)),
+				Delivery: advertisedDelivery(b, s, rt.hub().channelReady(s.SessionID), hstate),
 			}); err != nil {
 				if clicore.IsAgentRetired(err) && b.AgentID != "" {
 					// Its owner retired this agent (portal or another machine): the server
@@ -787,6 +791,15 @@ func (rt *Runtime) paneRebindNeeded(ctx context.Context, runner AgentRunner, req
 		return false
 	}
 	return false
+}
+
+// advertisedDelivery is deliveryState, except that a hosted session (ADR-062) takes a prompt at once, as a turn in
+// its queue (unless its owner paused deliveries).
+func advertisedDelivery(b Binding, s DiscoveredSession, channelReady bool, hosted hostedState) string {
+	if hosted == hostedActive && !b.Paused {
+		return clicore.DeliveryLive
+	}
+	return deliveryState(b, s, channelReady)
 }
 
 // deliveryState is how a bound session can take a prompt right now, using the same

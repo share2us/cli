@@ -93,7 +93,7 @@ func (d *hostedDelivery) settle(turn hostedTurn) {
 	if release != nil {
 		release()
 	}
-	d.rt.hostedSessions().forget(d.req.TargetSessionID, turn, d.req.ID, d.hook)
+	d.rt.hostedSessions().forget(d.req.TargetSessionID, turn)
 	d.rt.hopSettled(d.deps, d.req)
 }
 
@@ -124,7 +124,7 @@ func (d *hostedDelivery) await(ctx context.Context, turn hostedTurn, result <-ch
 		case r := <-result:
 			if r.Subtype == hosted.Exited && !d.wasStarted() && h.hosts(req.TargetSessionID) {
 				// Claude exited before this request reached it: it waits for the restart and is queued again.
-				d.rt.hostedSessions().forget(req.TargetSessionID, turn, req.ID, d.hook)
+				d.rt.hostedSessions().forget(req.TargetSessionID, turn)
 				result = nil
 				ticker = time.NewTicker(hostedRequeuePoll)
 				retry = ticker.C
@@ -165,8 +165,16 @@ func (d *hostedDelivery) await(ctx context.Context, turn hostedTurn, result <-ch
 			d.settle(turn)
 			return
 		case <-ctx.Done():
-			// The daemon is stopping. A turn not yet written stays parked and is handed back to the next daemon; one
-			// already running ends with this daemon's Claude and is not run twice.
+			// The daemon is stopping. A turn not yet written stays parked and is handed back to the next daemon. One
+			// already written ends with this daemon's Claude and is not run twice: its sender is told so now.
+			if d.wasStarted() {
+				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				hop.Status = "failed"
+				_ = AppendHop(hop)
+				_ = d.client.AgentReportResult(rctx, req.ID, "failed", "The Share2Us service on the target device stopped while this request was running in its hosted session; it did not finish.")
+				cancel()
+				d.settle(turn)
+			}
 			return
 		}
 	}

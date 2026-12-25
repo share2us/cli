@@ -61,6 +61,8 @@ type Owner struct {
 	From      string `json:"from,omitempty"`       // who sent it, for display
 	// Inherited is set on an OwnerAgent turn: the owner of the turn that caused it.
 	Inherited *Owner `json:"inherited,omitempty"`
+	// Ref is the caller's own reference for the turn (OnStart sees it); the session does not use it.
+	Ref string `json:"-"`
 }
 
 // Guarded reports whether the read-only guard applies to a turn with this owner. It

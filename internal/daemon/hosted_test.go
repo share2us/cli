@@ -24,6 +24,13 @@ import (
 // fakeHostedAgent is a minimal stream-json Claude: each prompt is one turn with lifecycle events, answered with
 // "done: <prompt>". A prompt containing SLOW takes a second; one containing EXIT ends the process.
 func fakeHostedAgent() {
+	if os.Getenv("S2U_FAKE_FAIL_RESUME") == "1" {
+		for _, a := range os.Args {
+			if a == "--resume" {
+				os.Exit(1) // "no conversation found"
+			}
+		}
+	}
 	if f := os.Getenv("S2U_FAKE_ARGS_FILE"); f != "" {
 		_ = os.WriteFile(f, []byte(strings.Join(os.Args[1:], "\n")), 0o600)
 	}
@@ -837,19 +844,20 @@ func TestDeliveriesWaitForTheHostedHooksToCheckIn(t *testing.T) {
 	}
 }
 
-// Until the saved sessions are restored the owner's hosted ops wait (and give up after a while); the hooks'
-// questions are answered at once.
+// Until the saved sessions are restored the owner's hosted ops are refused at once (a control op must answer within
+// its short deadline); the hooks' questions are answered.
 func TestHostedOpsWaitForTheRestore(t *testing.T) {
 	useFakeHosted(t)
-	old := hostedOpsWait
-	hostedOpsWait = 100 * time.Millisecond
-	defer func() { hostedOpsWait = old }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	rt := &Runtime{life: ctx}
 	h := rt.hostedSessions()
+	began := time.Now()
 	if resp := rt.hostedControl(daemonctl.Request{Op: "hosted-start", Args: map[string]string{"project": t.TempDir()}}); resp.OK || !strings.Contains(resp.Err, "starting") {
 		t.Fatalf("host before the restore: ok=%v %q", resp.OK, resp.Err)
+	}
+	if time.Since(began) > 200*time.Millisecond {
+		t.Fatal("the host waited for the restore (a control op has 400 ms)")
 	}
 	start := time.Now()
 	if resp := rt.hostedControl(daemonctl.Request{Op: "hosted-guard", Args: map[string]string{"session": "x"}}); resp.OK {
@@ -890,5 +898,115 @@ func TestAnUnreadableSavedListIsKept(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(kept[0]); !strings.Contains(string(raw), `"session_id": "a"`) {
 		t.Fatal("the set-aside copy lost its contents")
+	}
+}
+
+// A Claude that exits at once without finishing a turn is started the other way next time: a --resume of a session
+// Claude never saved is followed by --session-id, and the other way round.
+func TestAQuickExitTriesTheOtherWayOfStarting(t *testing.T) {
+	starts := useFakeHosted(t)
+	t.Setenv("S2U_FAKE_FAIL_RESUME", "1")
+	_, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "EXIT", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "two restarts", func() bool { return len(starts()) >= 3 })
+	all := starts()
+	if all[1].SessionID != id || all[2].SessionID != "" || !contains(all[2].Args, "--session-id") {
+		t.Fatalf("starts: resume %q then resume %q (--session-id %v); want --resume, then --session-id after it failed",
+			all[1].SessionID, all[2].SessionID, contains(all[2].Args, "--session-id"))
+	}
+	waitUntil(t, "it runs", func() bool { _, _, ok := h.entry(id); return ok })
+	if !h.hosts(id) {
+		t.Fatal("given up")
+	}
+}
+
+// The owner's commands go through the real control socket, where cli-core gives each op 400 ms: start, prompt,
+// interrupt, list and stop must all answer within it (stop and interrupt finish in the background).
+func TestHostedCommandsAnswerOverTheControlSocket(t *testing.T) {
+	useFakeHosted(t)
+	rtDir, err := os.MkdirTemp("/tmp", "s2u-ctl-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rtDir) })
+	t.Setenv("XDG_RUNTIME_DIR", rtDir)
+	rt, h := newHostedRuntime(t)
+	closer, err := daemonctl.Listen(rt.control())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	call := func(op string, args map[string]string) daemonctl.Response {
+		t.Helper()
+		resp, ok := daemonctl.Call(daemonctl.Request{Op: op, Args: args})
+		if !ok {
+			t.Fatalf("%s: no answer within the control deadline", op)
+		}
+		return resp
+	}
+	resp := call("hosted-start", map[string]string{"project": t.TempDir()})
+	if !resp.OK {
+		t.Fatalf("start: %s", resp.Err)
+	}
+	var started struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(resp.Data, &started)
+	id := started.SessionID
+	if resp := call("hosted-prompt", map[string]string{"session": id, "text": "SLOW mine"}); !resp.OK {
+		t.Fatalf("prompt: %s", resp.Err)
+	}
+	waitUntil(t, "the turn", func() bool { _, s, ok := h.entry(id); _, busy := s.Current(); return ok && busy })
+	if resp := call("hosted-interrupt", map[string]string{"session": id}); !resp.OK {
+		t.Fatalf("interrupt: %s", resp.Err)
+	}
+	if resp := call("hosted-list", nil); !resp.OK {
+		t.Fatalf("list: %s", resp.Err)
+	}
+	if resp := call("hosted-stop", map[string]string{"session": id}); !resp.OK {
+		t.Fatalf("stop: %s", resp.Err)
+	}
+}
+
+// When the service stops during a delivered turn, its sender is told it did not finish (the next service refuses
+// its hand-back as a replay, so nothing else would tell them).
+func TestTheSenderIsToldWhenTheServiceStopsMidTurn(t *testing.T) {
+	useFakeHosted(t)
+	rt, h := newHostedRuntime(t)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeAgentClient{}
+	ctx, cancel := context.WithCancel(context.Background())
+	req := clicore.AgentRequest{ID: "req-s", Tool: "claude", TargetSessionID: id}
+	if !rt.deliverHosted(ctx, client, Deps{Logf: t.Logf}, req, "x", "SLOW working", "", 0) {
+		t.Fatal("not delivered")
+	}
+	waitUntil(t, "the turn", func() bool { g, r, _ := h.guard(id); return g && r == "req-s" })
+	cancel()
+	waitUntil(t, "the report", func() bool { return client.last()[0] == "failed" })
+	if !strings.Contains(client.last()[1], "stopped") {
+		t.Fatalf("report %q", client.last()[1])
+	}
+}
+
+// A running hosted session is advertised as taking prompts at once, unless its owner paused deliveries.
+func TestAHostedSessionIsAdvertisedAsLive(t *testing.T) {
+	s := DiscoveredSession{SessionID: "h", Tool: "claude", Live: false}
+	if got := advertisedDelivery(Binding{}, s, false, hostedActive); got != clicore.DeliveryLive {
+		t.Fatalf("hosted: %q", got)
+	}
+	if got := advertisedDelivery(Binding{Paused: true}, s, false, hostedActive); got != clicore.DeliveryPaused {
+		t.Fatalf("paused hosted: %q", got)
+	}
+	if got := advertisedDelivery(Binding{}, s, false, hostedNone); got != clicore.DeliveryBackground {
+		t.Fatalf("not hosted: %q", got)
 	}
 }

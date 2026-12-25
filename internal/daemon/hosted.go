@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/share2us/cli-core/daemonctl"
@@ -97,6 +99,7 @@ type hostedHost struct {
 type hostedTurn struct {
 	sess *hosted.Session
 	id   string
+	ref  string // its start hook's key, if it has one
 }
 
 // startHook is one delivery's start callback: run as its turn is about to be written; false refuses the turn.
@@ -107,9 +110,14 @@ type hostedEntry struct {
 	sess *hosted.Session
 	// waiters get the result of a turn.
 	waiters map[hostedTurn]chan hosted.Result
-	// starting holds the start hooks of delivered requests' turns not yet written to Claude, by request id, in queue
-	// order (a continuation after an approval shares its request's id). A hook returning false refuses the turn.
-	starting map[string][]*startHook
+	// starting holds the start hooks of delivered requests' turns not yet written to Claude, by the turn's
+	// Owner.Ref (one per enqueue, so deliveries sharing a request id never take each other's). A hook returning
+	// false refuses the turn.
+	starting map[string]*startHook
+	// answered: the current process finished a turn (so its session is on disk); launched is when it started.
+	answered bool
+	launched time.Time
+	resumed  bool // the current process was started with --resume
 	// early keeps a result that came before its waiter was registered (the turn ran at once).
 	early map[hostedTurn]hosted.Result
 	// gone are turns whose request no longer waits (cancelled, overdue): their results are dropped.
@@ -217,9 +225,6 @@ func (h *hostedHost) configure(logf func(string, ...any), persist, strict bool) 
 // opsReady lets the owner's hosted ops run (after restore).
 func (h *hostedHost) opsReady() { h.readyOnce.Do(func() { close(h.ready) }) }
 
-// hostedOpsWait is how long an owner's hosted op waits for the restore at start.
-var hostedOpsWait = 30 * time.Second
-
 func (h *hostedHost) restore() int {
 	list, err := loadHostedRecords()
 	if err != nil {
@@ -306,7 +311,7 @@ func (h *hostedHost) startBound(project, name string, bind func(project, session
 }
 
 func newHostedEntry(rec hostedRecord) *hostedEntry {
-	return &hostedEntry{rec: rec, waiters: map[hostedTurn]chan hosted.Result{}, starting: map[string][]*startHook{},
+	return &hostedEntry{rec: rec, waiters: map[hostedTurn]chan hosted.Result{}, starting: map[string]*startHook{},
 		early: map[hostedTurn]hosted.Result{}, gone: map[hostedTurn]bool{}}
 }
 
@@ -330,13 +335,9 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 			// Called with the session's lock held: only look the callback up and run it.
 			h.mu.Lock()
 			var f func() bool
-			if hooks := e.starting[t.Owner.RequestID]; len(hooks) > 0 {
-				f = hooks[0].f
-				if len(hooks) == 1 {
-					delete(e.starting, t.Owner.RequestID)
-				} else {
-					e.starting[t.Owner.RequestID] = hooks[1:]
-				}
+			if hook := e.starting[t.Owner.Ref]; t.Owner.Ref != "" && hook != nil {
+				f = hook.f
+				delete(e.starting, t.Owner.Ref)
 			}
 			h.mu.Unlock()
 			if f != nil && !f() {
@@ -364,6 +365,7 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 		return err
 	}
 	e.sess, self.sess = sess, sess
+	e.answered, e.launched, e.resumed = false, time.Now(), e.rec.Used
 	if hostedProofRequired {
 		time.AfterFunc(hostedProofWait, func() {
 			h.mu.Lock()
@@ -423,6 +425,12 @@ func (h *hostedHost) watch(e *hostedEntry, sess *hosted.Session) {
 		return
 	}
 	h.logf("hosted: session %s exited (%v)", e.rec.SessionID, exitErr)
+	if !e.answered && time.Since(e.launched) < hostedQuickExit {
+		// It ended at once without finishing a turn: maybe it was started the wrong way for what Claude has on disk
+		// (--resume of a session Claude never saved, or --session-id of one it did). The next try uses the other way.
+		e.rec.Used = !e.resumed
+		h.saveLocked()
+	}
 	h.retryLocked(e, sess)
 }
 
@@ -469,7 +477,10 @@ type hostedSelf struct{ sess *hosted.Session }
 func (h *hostedHost) finished(e *hostedEntry, self *hostedSelf, r hosted.Result) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	k := hostedTurn{self.sess, r.Turn.ID}
+	k := hostedTurn{self.sess, r.Turn.ID, r.Turn.Owner.Ref}
+	if self.sess == e.sess && r.Subtype != hosted.Exited && r.Subtype != hosted.NotStarted {
+		e.answered = true
+	}
 	switch ch, ok := e.waiters[k]; {
 	case ok:
 		delete(e.waiters, k)
@@ -498,6 +509,9 @@ func (h *hostedHost) entry(sessionID string) (*hostedEntry, *hosted.Session, boo
 }
 
 // hosts reports whether sessionID is a hosted session (running or being restarted).
+// hostedQuickExit: a Claude that exits sooner than this without finishing a turn is started the other way next time.
+var hostedQuickExit = 15 * time.Second
+
 // hostedProofRequired: deliveries wait for the hosted Claude's hooks to check in. Off only in tests whose fake
 // agent runs no hooks.
 var hostedProofRequired = true
@@ -543,9 +557,10 @@ func (h *hostedHost) enqueue(sessionID string, owner hosted.Owner, prompt string
 	if !ok {
 		return hostedTurn{}, nil, errors.New("no such hosted session")
 	}
-	if onStart != nil && owner.RequestID != "" {
+	if onStart != nil {
+		owner.Ref = newTurnRef()
 		h.mu.Lock()
-		e.starting[owner.RequestID] = append(e.starting[owner.RequestID], onStart)
+		e.starting[owner.Ref] = onStart
 		h.mu.Unlock()
 	}
 	// Not under h.mu: Enqueue may write the turn at once, and OnStart takes h.mu. A result that comes before the
@@ -554,10 +569,10 @@ func (h *hostedHost) enqueue(sessionID string, owner hosted.Owner, prompt string
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err != nil {
-		h.dropHookLocked(e, owner.RequestID, onStart)
+		delete(e.starting, owner.Ref)
 		return hostedTurn{}, nil, err
 	}
-	k := hostedTurn{sess, t.ID}
+	k := hostedTurn{sess, t.ID, owner.Ref}
 	ch := make(chan hosted.Result, 1)
 	if r, ok := e.early[k]; ok {
 		delete(e.early, k)
@@ -630,7 +645,8 @@ func (h *hostedHost) stop(sessionID string) bool {
 	sess := e.sess
 	h.mu.Unlock()
 	if sess != nil {
-		_ = sess.Close(5 * time.Second)
+		// In the background: the control op answers within its short deadline, and Claude gets its grace to exit.
+		go func() { _ = sess.Close(5 * time.Second) }()
 	}
 	return true
 }
@@ -657,7 +673,7 @@ func (h *hostedHost) closeAll(grace time.Duration) {
 
 // forget drops what a delivered request left in its session: a waiter whose turn will not end (it was withdrawn),
 // and a start callback for a turn never written.
-func (h *hostedHost) forget(sessionID string, turn hostedTurn, requestID string, hook *startHook) {
+func (h *hostedHost) forget(sessionID string, turn hostedTurn) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e, ok := h.sessions[sessionID]; ok {
@@ -666,28 +682,15 @@ func (h *hostedHost) forget(sessionID string, turn hostedTurn, requestID string,
 		}
 		delete(e.waiters, turn)
 		delete(e.early, turn)
-		h.dropHookLocked(e, requestID, hook)
+		if turn.ref != "" {
+			delete(e.starting, turn.ref) // its own hook only
+		}
 	}
 }
 
-// dropHookLocked removes one delivery's start hook, and no other delivery's for the same request.
-func (h *hostedHost) dropHookLocked(e *hostedEntry, requestID string, hook *startHook) {
-	if hook == nil {
-		return
-	}
-	hooks := e.starting[requestID]
-	for i, x := range hooks {
-		if x == hook {
-			hooks = append(hooks[:i:i], hooks[i+1:]...)
-			break
-		}
-	}
-	if len(hooks) == 0 {
-		delete(e.starting, requestID)
-	} else {
-		e.starting[requestID] = hooks
-	}
-}
+var turnRefs atomic.Uint64
+
+func newTurnRef() string { return "d" + strconv.FormatUint(turnRefs.Add(1), 10) }
 
 // hostedState is what a request addressed to a session can expect from the service.
 type hostedState int
@@ -752,10 +755,12 @@ func (rt *Runtime) hostedControl(req daemonctl.Request) daemonctl.Response {
 		// The hooks' questions are answered at once (a guard question about a session not restored yet is "not
 		// hosted": denied).
 	default:
+		// Not waited for: a control op must answer within its short deadline (cli-core daemonctl), or the caller
+		// reports a failure for something done afterwards.
 		select {
 		case <-h.ready:
-		case <-time.After(hostedOpsWait):
-			return daemonctl.Response{Err: "the background service is still starting; try again"}
+		default:
+			return daemonctl.Response{Err: "the background service is still starting; try again in a moment"}
 		}
 	}
 	switch req.Op {
@@ -795,13 +800,19 @@ func (rt *Runtime) hostedControl(req daemonctl.Request) daemonctl.Response {
 		if !ok {
 			return daemonctl.Response{Err: "no such hosted session"}
 		}
-		ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
-		defer cancel()
-		did, err := sess.Interrupt(ctx)
-		if err != nil {
-			return daemonctl.Response{Err: err.Error()}
+		// Sent in the background: the control op must answer within its short deadline, and Claude's reply to an
+		// interrupt can take longer. The turn ends interrupted (see `s2u agent hosted list`).
+		if _, busy := sess.Current(); !busy {
+			return daemonctl.Response{Err: "nothing is running in it"}
 		}
-		return daemonctl.Response{OK: did}
+		go func() {
+			ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
+			defer cancel()
+			if _, err := sess.Interrupt(ctx); err != nil {
+				h.logf("hosted: interrupt of session %s: %v", id, err)
+			}
+		}()
+		return daemonctl.Response{OK: true}
 	case "hosted-guard":
 		guarded, request, ok := h.guard(id)
 		if !ok {
