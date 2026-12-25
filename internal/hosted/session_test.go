@@ -1676,6 +1676,27 @@ func TestAFoldedPromptWithALostEndDoesNotStallTheQueue(t *testing.T) {
 	written(t, s, "NEXTPROMPT")
 }
 
+// OnStart sees each prompt, in order, before it is written to the agent.
+func TestOnStartRunsBeforeEachPromptIsWritten(t *testing.T) {
+	var mu sync.Mutex
+	var started []string
+	s, r := start(t, Config{OnStart: func(tu Turn) bool {
+		mu.Lock()
+		started = append(started, tu.Prompt)
+		mu.Unlock()
+		return true
+	}})
+	s.Enqueue(owner, "one")
+	s.Enqueue(owner, "two")
+	r.next(t)
+	r.next(t)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(started) != 2 || started[0] != "one" || started[1] != "two" {
+		t.Fatalf("OnStart saw %v", started)
+	}
+}
+
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
 	end := time.Now().Add(10 * time.Second)
@@ -1686,4 +1707,71 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("condition not met within 10s")
+}
+
+// Cancel acts on its own turn only: queued, written-but-not-started, or running. It never interrupts another turn.
+func TestCancelStopsOnlyItsOwnTurn(t *testing.T) {
+	s, r := start(t, Config{})
+	slow, _ := s.Enqueue(owner, "SLOW")
+	queued, _ := s.Enqueue(Owner{Kind: OwnerTask, RequestID: "req-q"}, "never")
+	waitFor(t, func() bool { cur, ok := s.Current(); return ok && cur.ID == slow.ID })
+	if ok, err := s.Cancel(context.Background(), "t-none"); ok || err != nil {
+		t.Fatalf("cancel of an unknown turn = %v, %v", ok, err)
+	}
+	if ok, _ := s.Cancel(context.Background(), queued.ID); !ok || len(s.Queued()) != 0 {
+		t.Fatal("the queued turn was not withdrawn")
+	}
+	if ok, err := s.Cancel(context.Background(), slow.ID); !ok || err != nil {
+		t.Fatalf("cancel of the running turn = %v, %v", ok, err)
+	}
+	if res := r.next(t); res.Turn.ID != slow.ID || !res.Interrupted {
+		t.Fatalf("result %+v", res)
+	}
+	// The turn has ended: cancelling it again must not interrupt the next one.
+	next, _ := s.Enqueue(owner, "SLOW next")
+	waitFor(t, func() bool { cur, ok := s.Current(); return ok && cur.ID == next.ID })
+	if ok, _ := s.Cancel(context.Background(), slow.ID); ok {
+		t.Fatal("cancel of an ended turn acted")
+	}
+	if cur, ok := s.Current(); !ok || cur.ID != next.ID {
+		t.Fatal("the next turn stopped")
+	}
+	select {
+	case res := <-r.ch:
+		t.Fatalf("the next turn ended: %+v", res)
+	case <-time.After(300 * time.Millisecond):
+	}
+	_, _ = s.Interrupt(context.Background())
+}
+
+// A turn written to the agent but not started yet is cancelled as it starts.
+func TestCancelOfAWrittenTurnIsSentWhenItStarts(t *testing.T) {
+	s, r := newTestSession(t)
+	p, _ := s.Enqueue(owner, "p")
+	u := s.current.UUID
+	if _, running := s.Current(); running {
+		t.Fatal("the test needs a turn that has not started")
+	}
+	if ok, err := s.Cancel(context.Background(), p.ID); !ok || err != nil {
+		t.Fatalf("cancel = %v, %v", ok, err)
+	}
+	feed(s, lc(u, "queued"), lc(u, "started"))
+	written(t, s, `"interrupt"`)
+	feed(s, initLine, `{"type":"result","subtype":"error_during_execution","is_error":true,"user_message_uuids":["`+u+`"]}`, lc(u, "cancelled"))
+	if res := r.next(t); res.Turn.ID != p.ID || !res.Interrupted {
+		t.Fatalf("result %+v", res)
+	}
+}
+
+// OnStart may refuse a turn: it is never written and ends NotStarted, and the next turn runs.
+func TestOnStartCanRefuseATurn(t *testing.T) {
+	s, r := start(t, Config{OnStart: func(tu Turn) bool { return tu.Prompt != "refuse me" }})
+	a, _ := s.Enqueue(owner, "refuse me")
+	b, _ := s.Enqueue(owner, "fine")
+	if res := r.next(t); res.Turn.ID != a.ID || res.Subtype != NotStarted || !res.IsError {
+		t.Fatalf("refused turn: %+v", res)
+	}
+	if res := r.next(t); res.Turn.ID != b.ID || res.Text != "done: fine" {
+		t.Fatalf("next turn: %+v", res)
+	}
 }

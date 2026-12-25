@@ -106,11 +106,27 @@ func (a app) agentHook(args []string) int {
 	dec.UseNumber()
 	if err := dec.Decode(&in); err != nil || in.SessionID == "" {
 		switch args[0] {
-		case "headless-pre-tool-use", daemon.CodexPreToolUseHook:
+		case "headless-pre-tool-use", daemon.CodexPreToolUseHook, daemon.HostedPreToolUseHook:
 			fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guard could not identify this tool call."))
 		case daemon.CodexStopHook:
 			fmt.Fprintln(a.stdout, "{}")
 		}
+		return 0
+	}
+	if args[0] == daemon.HostedSessionStartHook {
+		// A hosted Claude checks in: the hooks the service gave it are loaded (deliveries wait for this).
+		if hostedID := os.Getenv(daemon.HostedSessionEnv); hostedID != "" && hostedID == in.SessionID {
+			hostedCheckIn(in.SessionID, daemonctl.Call, time.Sleep)
+		}
+		return 0
+	}
+	if args[0] == daemon.HostedPreToolUseHook {
+		a.hostedPreToolUse(in, daemonctl.Call)
+		return 0
+	}
+	if hostedID := os.Getenv(daemon.HostedSessionEnv); hostedID != "" && hostedID == in.SessionID {
+		// A session the daemon hosts (ADR-062) has its own guard hook (hosted-pre-tool-use) and no window: the
+		// window hooks from the user's settings have nothing to do for it.
 		return 0
 	}
 	if args[0] == "headless-pre-tool-use" {
@@ -184,32 +200,16 @@ func (a app) agentHook(args []string) int {
 			Channel bool   `json:"channel"`
 		}
 		_ = json.Unmarshal(resp.Data, &g)
-		if deny, reason := daemon.HookDecision(in.CWD, in.ToolName, in.ToolInput, g.Strict); deny {
-			reason = withGuardHolder(reason, g.Request)
-			// Anything but self-protection can be allowed by the agent's owner (ADR-052): a
-			// grant covers it, or the owner is asked and the command waits for the answer.
-			awaiting := ""
-			if !daemon.SelfProtected(in.CWD, in.ToolName, in.ToolInput) {
-				hold := approvalHoldShort
-				if args[0] == daemon.PreToolUseHookV2 {
-					hold = approvalHold
-				}
-				allowed, why, url := askOwner(in, reason, hold, daemonctl.Call, time.Sleep)
-				if allowed {
-					if why != "" { // allowed by the owner just now: say so in the window
-						out, _ := json.Marshal(map[string]any{"systemMessage": why})
-						fmt.Fprintln(a.stdout, string(out))
-					}
-					return 0
-				}
-				reason, awaiting = why, url
-			}
+		hold := approvalHoldShort
+		if args[0] == daemon.PreToolUseHookV2 {
+			hold = approvalHold
+		}
+		a.guardedToolUse(in, g.Strict, g.Request, withGuardHolder, hold, daemonctl.Call, false, func(awaiting string) {
 			// The sender must learn its request hit a wall, not just read a vague "done" — and,
 			// when the owner is still deciding, that it continues by itself if allowed.
 			_, _ = daemonctl.Call(daemonctl.Request{Op: "channel-denied", Args: map[string]string{
 				"session": in.SessionID, "what": daemon.DescribeToolUse(in.ToolName, in.ToolInput), "approval": awaiting}})
-			fmt.Fprintln(a.stdout, hookDeny(reason))
-		}
+		})
 	case "stop":
 		a.proveTerminalHook(in.SessionID)
 		request := daemon.TypedGuardRequest(in.SessionID)
@@ -238,6 +238,95 @@ func (a app) agentHook(args []string) int {
 		a.endTerminalSession(in.SessionID)
 	}
 	return 0
+}
+
+// guardedToolUse applies the read-only policy to a tool call in a guarded turn. Anything but self-protection can be
+// allowed by the agent's owner (ADR-052): a grant covers it, or the owner is asked and the command waits for the answer
+// (up to hold). denied is told when the call is refused, with the approval link when the owner is still deciding.
+// guardedToolUse applies the read-only policy to a guarded turn's tool call and asks the owner about a blocked one.
+// grantAllow: when the owner allows it (now, or by a grant), answer "allow" so Claude runs it without its own
+// permission prompt. A hosted session needs that: it runs with no terminal, so nobody could answer that prompt.
+func (a app) guardedToolUse(in hookInput, strict bool, request string, holder func(reason, request string) string, hold time.Duration,
+	call func(daemonctl.Request) (daemonctl.Response, bool), grantAllow bool, denied func(awaiting string)) {
+	deny, reason := daemon.HookDecision(in.CWD, in.ToolName, in.ToolInput, strict)
+	if !deny {
+		return
+	}
+	reason = holder(reason, request)
+	awaiting := ""
+	if !daemon.SelfProtected(in.CWD, in.ToolName, in.ToolInput) {
+		allowed, why, url := askOwner(in, reason, hold, call, time.Sleep)
+		if allowed {
+			out := map[string]any{}
+			if why != "" { // allowed by the owner just now: say so in the window
+				out["systemMessage"] = why
+			}
+			if grantAllow {
+				msg := why
+				if msg == "" {
+					msg = "Share2Us: allowed by its owner."
+				}
+				out["hookSpecificOutput"] = map[string]any{"hookEventName": "PreToolUse",
+					"permissionDecision": "allow", "permissionDecisionReason": msg}
+			}
+			if len(out) > 0 {
+				raw, _ := json.Marshal(out)
+				fmt.Fprintln(a.stdout, string(raw))
+			}
+			return
+		}
+		reason, awaiting = why, url
+	}
+	if denied != nil {
+		denied(awaiting)
+	}
+	fmt.Fprintln(a.stdout, hookDeny(reason))
+}
+
+// hostedPreToolUse is the guard of a session the daemon hosts (ADR-062). The daemon knows whose turn runs: the
+// owner's own turns are not guarded; a delivered task's turn, and every turn while its background work is open or
+// unreported, is. It fails closed: when the daemon cannot answer, nothing runs.
+// hostedCheckIn tells the service a hosted Claude's hooks are loaded, retrying (the service may be busy restoring
+// sessions) for up to about 20 seconds: deliveries to it wait for this.
+func hostedCheckIn(sessionID string, call func(daemonctl.Request) (daemonctl.Response, bool), sleep func(time.Duration)) bool {
+	wait := 200 * time.Millisecond
+	for i := 0; i < 12; i++ {
+		if resp, ok := call(daemonctl.Request{Op: "hosted-hook-ready", Args: map[string]string{"session": sessionID}}); ok && resp.OK {
+			return true
+		}
+		sleep(wait)
+		if wait < 3*time.Second {
+			wait *= 2
+		}
+	}
+	return false
+}
+
+func (a app) hostedPreToolUse(in hookInput, call func(daemonctl.Request) (daemonctl.Response, bool)) {
+	resp, ok := call(daemonctl.Request{Op: "hosted-guard", Args: map[string]string{"session": in.SessionID}})
+	if !ok || !resp.OK {
+		fmt.Fprintln(a.stdout, hookDeny("Share2Us: the hosted session's guard cannot be checked (the background service is not answering), so tool use is blocked."))
+		return
+	}
+	var g struct {
+		Guarded bool   `json:"guarded"`
+		Request string `json:"request"`
+		Strict  bool   `json:"strict"`
+	}
+	if err := json.Unmarshal(resp.Data, &g); err != nil {
+		fmt.Fprintln(a.stdout, hookDeny("Share2Us: the hosted session's guard answer could not be read, so tool use is blocked."))
+		return
+	}
+	if !g.Guarded {
+		return
+	}
+	if daemon.LaunchesBackgroundWork(in.ToolName, in.ToolInput) {
+		// Background work outlives the turn and wakes the agent later: in a delivered task it would keep the guard
+		// on every turn after it (ADR-062 sticky guard). Not allowed, not even with an approval.
+		fmt.Fprintln(a.stdout, hookDeny(withHostedGuardHolder("Share2Us: a delivered task cannot start background work or schedule later work; run it in the foreground.", g.Request)))
+		return
+	}
+	a.guardedToolUse(in, g.Strict, g.Request, withHostedGuardHolder, approvalHold, call, true, nil)
 }
 
 // Claude may invoke SessionStart before its process appears in `claude agents`.
@@ -387,6 +476,9 @@ func (a app) followFolderAgent(sessionID string) {
 	b, ok := daemon.BindingFor(list, s.Project, "claude")
 	if !ok || b.SessionID == "" || b.SessionID == sessionID {
 		return
+	}
+	if daemon.IsHostedSession(b.SessionID) {
+		return // the folder's agent is a session the service hosts (ADR-062): it has no window to lose
 	}
 	if live, err := (daemon.ClaudeRunner{}).Discover(ctx); err == nil {
 		for _, d := range live {
@@ -570,6 +662,15 @@ func shellJoin(args []string) string {
 
 // withGuardHolder says which request is holding the guard and how its owner ends it, so a refusal that outlives
 // its request is diagnosable instead of reading as the agent being unhelpful.
+// withHostedGuardHolder names the delivered request a hosted session's turn is guarded for. The guard ends with the
+// turn (or, for background work, when Claude reports it); there is nothing to release.
+func withHostedGuardHolder(reason, request string) string {
+	if request == "" {
+		return reason + " (This turn runs read-only for a delivered request.)"
+	}
+	return reason + " (This turn runs read-only for delivered request " + request + ".)"
+}
+
 func withGuardHolder(reason, request string) string {
 	if request == "" {
 		return reason
