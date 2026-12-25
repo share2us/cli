@@ -127,3 +127,29 @@ func TestTheHostedHookFailsClosedOnUnreadableInput(t *testing.T) {
 		t.Fatalf("unreadable input was let through: %q", out.String())
 	}
 }
+
+// In a hosted session nobody can answer Claude's own permission prompt, so an action the owner allows is answered
+// "allow" by the hook; in a window (the channel path) Claude's own prompt still applies.
+func TestTheHostedHookAllowsWhatTheOwnerAllowed(t *testing.T) {
+	call := func(req daemonctl.Request) (daemonctl.Response, bool) {
+		switch req.Op {
+		case "hosted-guard":
+			b, _ := json.Marshal(map[string]any{"guarded": true, "request": "req-1"})
+			return daemonctl.Response{OK: true, Data: b}, true
+		case "approval-check":
+			b, _ := json.Marshal(map[string]any{"decision": "allow"})
+			return daemonctl.Response{OK: true, Data: b}, true
+		}
+		return daemonctl.Response{}, false
+	}
+	out := hostedHook(t, call, "Bash", map[string]any{"command": "npm test"})
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("an owner-allowed call was not answered allow: %q", out)
+	}
+	var buf bytes.Buffer
+	(app{stdout: &buf}).guardedToolUse(hookInput{SessionID: "s", CWD: t.TempDir(), ToolName: "Bash",
+		ToolInput: map[string]any{"command": "npm test"}}, false, "req-1", withGuardHolder, 0, call, false, nil)
+	if strings.Contains(buf.String(), `"permissionDecision"`) {
+		t.Fatalf("the window path answered for Claude's own permission check: %q", buf.String())
+	}
+}

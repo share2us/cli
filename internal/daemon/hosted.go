@@ -628,8 +628,7 @@ func (h *hostedHost) state(sessionID string) hostedState {
 	return hostedActive
 }
 
-// busy: a hosted session has a turn running or queued, or background work open. A restart (after an update) would
-// cut it off.
+// busy: a hosted session has a turn running or queued. A restart (after an update) would cut it off.
 func (h *hostedHost) busy() bool {
 	h.mu.Lock()
 	var list []*hosted.Session

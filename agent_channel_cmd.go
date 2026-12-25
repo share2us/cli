@@ -197,7 +197,7 @@ func (a app) agentHook(args []string) int {
 		if args[0] == daemon.PreToolUseHookV2 {
 			hold = approvalHold
 		}
-		a.guardedToolUse(in, g.Strict, g.Request, withGuardHolder, hold, func(awaiting string) {
+		a.guardedToolUse(in, g.Strict, g.Request, withGuardHolder, hold, daemonctl.Call, false, func(awaiting string) {
 			// The sender must learn its request hit a wall, not just read a vague "done" — and,
 			// when the owner is still deciding, that it continues by itself if allowed.
 			_, _ = daemonctl.Call(daemonctl.Request{Op: "channel-denied", Args: map[string]string{
@@ -236,7 +236,11 @@ func (a app) agentHook(args []string) int {
 // guardedToolUse applies the read-only policy to a tool call in a guarded turn. Anything but self-protection can be
 // allowed by the agent's owner (ADR-052): a grant covers it, or the owner is asked and the command waits for the answer
 // (up to hold). denied is told when the call is refused, with the approval link when the owner is still deciding.
-func (a app) guardedToolUse(in hookInput, strict bool, request string, holder func(reason, request string) string, hold time.Duration, denied func(awaiting string)) {
+// guardedToolUse applies the read-only policy to a guarded turn's tool call and asks the owner about a blocked one.
+// grantAllow: when the owner allows it (now, or by a grant), answer "allow" so Claude runs it without its own
+// permission prompt. A hosted session needs that: it runs with no terminal, so nobody could answer that prompt.
+func (a app) guardedToolUse(in hookInput, strict bool, request string, holder func(reason, request string) string, hold time.Duration,
+	call func(daemonctl.Request) (daemonctl.Response, bool), grantAllow bool, denied func(awaiting string)) {
 	deny, reason := daemon.HookDecision(in.CWD, in.ToolName, in.ToolInput, strict)
 	if !deny {
 		return
@@ -244,11 +248,23 @@ func (a app) guardedToolUse(in hookInput, strict bool, request string, holder fu
 	reason = holder(reason, request)
 	awaiting := ""
 	if !daemon.SelfProtected(in.CWD, in.ToolName, in.ToolInput) {
-		allowed, why, url := askOwner(in, reason, hold, daemonctl.Call, time.Sleep)
+		allowed, why, url := askOwner(in, reason, hold, call, time.Sleep)
 		if allowed {
+			out := map[string]any{}
 			if why != "" { // allowed by the owner just now: say so in the window
-				out, _ := json.Marshal(map[string]any{"systemMessage": why})
-				fmt.Fprintln(a.stdout, string(out))
+				out["systemMessage"] = why
+			}
+			if grantAllow {
+				msg := why
+				if msg == "" {
+					msg = "Share2Us: allowed by its owner."
+				}
+				out["hookSpecificOutput"] = map[string]any{"hookEventName": "PreToolUse",
+					"permissionDecision": "allow", "permissionDecisionReason": msg}
+			}
+			if len(out) > 0 {
+				raw, _ := json.Marshal(out)
+				fmt.Fprintln(a.stdout, string(raw))
 			}
 			return
 		}
@@ -287,7 +303,7 @@ func (a app) hostedPreToolUse(in hookInput, call func(daemonctl.Request) (daemon
 		fmt.Fprintln(a.stdout, hookDeny(withHostedGuardHolder("Share2Us: a delivered task cannot start background work or schedule later work; run it in the foreground.", g.Request)))
 		return
 	}
-	a.guardedToolUse(in, g.Strict, g.Request, withHostedGuardHolder, approvalHold, nil)
+	a.guardedToolUse(in, g.Strict, g.Request, withHostedGuardHolder, approvalHold, call, true, nil)
 }
 
 // Claude may invoke SessionStart before its process appears in `claude agents`.
