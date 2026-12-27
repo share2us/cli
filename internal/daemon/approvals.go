@@ -471,12 +471,21 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 	if !ok {
 		return jsonResp(map[string]string{"decision": "deny"})
 	}
-	requestID := rt.hub().activeRequest(session)
+	requestID := ""
 	s := rt.approvals()
-	s.mu.Lock()
-	if requestID == "" {
-		requestID = s.headless[session]
+	if explicit, ok := args["for_request"]; ok {
+		// The caller knows whose turn asked (a hosted session): "" is the owner's own turn, never a delivered request
+		// that happens to be settling.
+		requestID = explicit
+	} else {
+		requestID = rt.hub().activeRequest(session)
+		s.mu.Lock()
+		if requestID == "" {
+			requestID = s.headless[session]
+		}
+		s.mu.Unlock()
 	}
+	s.mu.Lock()
 	sender := s.senders[requestID]
 	s.mu.Unlock()
 	display, why := actionDisplay(text)
@@ -496,7 +505,11 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 	}
 	if created {
 		// The owner may be at this machine: tell them here too.
-		rt.notify("Share2Us: approval needed", "An agent task wants to run "+display+". Approve or decline: "+url)
+		what := "An agent task wants to run "
+		if requestID == "" && args["owner_turn"] == "1" {
+			what = "Your hosted Claude session wants to run "
+		}
+		rt.notify("Share2Us: approval needed", what+display+". Approve or decline: "+url)
 	}
 	return jsonResp(map[string]string{"decision": "pending", "id": id, "url": url, "display": display, "agent": b.AgentID, "request": requestID})
 }

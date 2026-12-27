@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 // permitApprovals is the approvals API for the permission-prompt tests (safe for the prompt's own goroutine).
 type permitApprovals struct {
 	fakeAgentClient
+	grants  []clicore.ActionGrant
 	mu      sync.Mutex
 	created []clicore.ApprovalRequest
 	status  string
@@ -42,7 +44,7 @@ func (f *permitApprovals) ContinueApproval(context.Context, string) (string, err
 	return "", nil
 }
 func (f *permitApprovals) ListActionGrants(context.Context) ([]clicore.ActionGrant, error) {
-	return nil, nil
+	return f.grants, nil
 }
 
 func (f *permitApprovals) set(status, note string) {
@@ -131,7 +133,7 @@ func TestAnOwnerTurnsPermissionPromptAsksTheOwner(t *testing.T) {
 	ch := ownerTurn(t, h, id, "ASK Bash rm -rf build")
 	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
 	got := f.asked()[0]
-	if got.Tool != "Bash" || !strings.Contains(got.DisplayText, "rm -rf build") || !strings.Contains(got.Reason, "Your hosted Claude session") {
+	if got.Tool != "Bash" || !strings.Contains(got.DisplayText, "rm -rf build") || !strings.Contains(got.Reason, "Your own hosted Claude session") {
 		t.Fatalf("approval: %+v", got)
 	}
 	f.set("approved", "")
@@ -158,17 +160,18 @@ func TestADeliveredTurnsPromptFollowsTheGuard(t *testing.T) {
 	if !rt.deliverHosted(context.Background(), client, keyedDeps(), req, "x", "ASK Bash ls -la", "laptop", 0) {
 		t.Fatal("not delivered")
 	}
+	// Claude asks only when its own rules want a person: that is the owner's call even when the guard would allow it.
+	waitUntil(t, "the first approval", func() bool { return len(f.asked()) == 1 })
+	f.set("approved", "")
 	waitUntil(t, "the delivered turn to end", func() bool { return strings.Contains(client.last()[1], "allowed") })
-	if n := len(f.asked()); n != 0 {
-		t.Fatalf("a read the guard allows asked the owner %d times", n)
-	}
+	f.set("pending", "")
 
 	req2 := clicore.AgentRequest{ID: "req-q", Tool: "claude", TargetSessionID: id}
 	if !rt.deliverHosted(context.Background(), client, keyedDeps(), req2, "x", "ASK Bash rm -rf build", "laptop", 0) {
 		t.Fatal("not delivered")
 	}
-	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
-	if got := f.asked()[0]; got.RequestID != "req-q" || !strings.Contains(got.Reason, "delivered task") {
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 2 })
+	if got := f.asked()[1]; got.RequestID != "req-q" || !strings.Contains(got.Reason, "delivered task") {
 		t.Fatalf("approval not tied to the request: %+v", got)
 	}
 	f.set("denied", "")
@@ -268,5 +271,45 @@ func TestAPromptOfAnEndedTurnStopsWaiting(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("still waiting for the owner after its turn ended")
+	}
+}
+
+// An owner turn's prompt is the owner's own: never filed under a delivered request that is still settling, so its
+// sender is not shown the owner's command.
+func TestAnOwnerTurnsApprovalIsNeverADeliveredRequests(t *testing.T) {
+	rt, h, id, f := permitRuntime(t)
+	release := rt.runningHeadless(id, "req-settling") // a delivered request not yet settled
+	defer release()
+	rt.noteHopSender("req-settling", "laptop")
+	ch := ownerTurn(t, h, id, "ASK Bash rm -rf build")
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	if got := f.asked()[0]; got.RequestID != "" || got.SenderLabel != "" || !strings.Contains(got.Reason, "may also run it") {
+		t.Fatalf("owner approval: %+v", got)
+	}
+	f.set("approved", "")
+	resultOf(t, ch)
+}
+
+// The input goes back to Claude exactly as it came, large integers included.
+func TestAnAllowedPromptKeepsItsInputExact(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	b, _, err := BindSessionInPane(project, "claude", "", "sess-n", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{notifier: NoopNotifier{}}
+	future := time.Now().Add(time.Hour)
+	rt.setApprovalBridge(&permitApprovals{grants: []clicore.ActionGrant{{AgentID: b.AgentID, Scope: "all", ExpiresAt: &future}}}, nil, keyedDeps())
+	h := &hostedHost{}
+	e := newHostedEntry(hostedRecord{SessionID: "sess-n", Project: project})
+	raw := []byte(`{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"seq 1 3","n":9007199254740993}}}`)
+	got, err := rt.hostedControlRequest(context.Background(), h, e, &hostedSelf{}, "can_use_tool", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := json.Marshal(got)
+	if !strings.Contains(string(out), `"behavior":"allow"`) || !strings.Contains(string(out), "9007199254740993") {
+		t.Fatalf("answer: %s", out)
 	}
 }

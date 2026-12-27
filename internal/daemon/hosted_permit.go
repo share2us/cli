@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,8 +17,9 @@ import (
 // and waits, for as long as it takes, for the answer. Nobody watches a terminal for a hosted session, so the service
 // answers:
 //   - in a guarded turn (a delivered task, or any turn while the sticky guard holds) the guard hook has already
-//     run. An action it allowed without asking is allowed here too, so a delivered task does not stall on a prompt
-//     nobody would see. Self-protected files, background work and questions are refused. The rest goes to the owner.
+//     run. Self-protected files, background work and questions are refused; the rest goes to the owner, tied to the
+//     delivered request. Nothing is allowed here just because the guard allows it: Claude asks only when its own
+//     rules want a person to decide.
 //   - in the owner's own turn every prompt goes to the owner's approvals (ADR-052): phone, portal or email, with the
 //     same grants that cover guarded actions.
 // The turn waits while the owner decides. The wait ends when they answer, when the turn is no longer the running one
@@ -47,7 +49,6 @@ type hostedPermitRequest struct {
 	input   map[string]any
 	guarded bool   // the guard applied to the turn
 	request string // the delivered request the guard is for, if any
-	strict  bool
 	turnID  string // the running turn's id, "" when none was running
 	// running reports whether that turn is still the one running in the same process.
 	running func() bool
@@ -71,16 +72,18 @@ func (rt *Runtime) hostedControlRequest(ctx context.Context, h *hostedHost, e *h
 		return nil, errors.New("Share2Us does not answer " + subtype + " requests for a hosted session")
 	}
 	var in canUseTool
-	if err := json.Unmarshal(raw, &in); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // large integers reach the tool, and the approval's hash, exactly as Claude sent them
+	if err := dec.Decode(&in); err != nil {
 		return permitDeny("Share2Us could not read this permission request, so it is refused."), nil
 	}
 	h.mu.Lock()
-	sess, project, strict := self.sess, e.rec.Project, h.strict
+	sess, project := self.sess, e.rec.Project
 	sessionID := e.rec.SessionID
 	h.mu.Unlock()
 	// Fails closed: with no process to ask, the prompt is treated as a guarded turn's.
 	p := hostedPermitRequest{session: sessionID, project: project, tool: in.Request.ToolName, input: in.Request.Input,
-		strict: strict, guarded: true, running: func() bool { return false }}
+		guarded: true, running: func() bool { return false }}
 	if sess != nil {
 		t, guarded := sess.Guard()
 		p.guarded, p.request = guarded, t.Owner.RequestID
@@ -110,17 +113,20 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 		if SelfProtected(p.project, p.tool, p.input) {
 			return permitDeny("Share2Us: a delivered task cannot change this; it protects the machine owner's settings.")
 		}
-		if deny, _ := HookDecision(p.project, p.tool, p.input, p.strict); !deny {
-			// The guard allows it for a delivered task: the owner's policy already answered.
-			return permitAllow(p.input)
-		}
+		// Not allowed here just because the guard would allow it: Claude asks only when its own rules want a person
+		// to decide (the owner's ask rules, the paths Claude protects), and that answer is the owner's.
 	}
 	text := ActionText(p.tool, p.input)
-	reason := "Your hosted Claude session asked to use this tool."
+	args := map[string]string{"session": p.session, "tool": p.tool, "text": text, "for_request": ""}
 	if p.guarded {
-		reason = "A delivered task in your hosted Claude session asked to use this tool."
+		args["reason"] = "A delivered task in your hosted Claude session asked to use this tool."
+		args["for_request"] = p.request
+	} else {
+		args["owner_turn"] = "1"
+		args["reason"] = "Your own hosted Claude session asked to use this tool. If you allow it for a time or always, " +
+			"tasks delivered to this agent may also run it in that time."
 	}
-	resp := rt.approvalCheck(ctx, map[string]string{"session": p.session, "tool": p.tool, "text": text, "reason": reason})
+	resp := rt.approvalCheck(ctx, args)
 	var check struct{ Decision, ID, Display, Error string }
 	if json.Unmarshal(resp.Data, &check) != nil {
 		return permitDeny("Share2Us could not ask the owner of this machine, so this is refused.")
