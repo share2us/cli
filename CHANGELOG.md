@@ -12,6 +12,10 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+
+- Agents: hosted Claude sessions (preview). `s2u agent host [dir]` starts a Claude session that the background service runs itself and binds it as that folder's Claude agent. Tasks delivered to it run as read-only turns in its own queue, one after another; nothing is typed into a terminal, so a task can never be mixed into a turn of yours. A delivered task cannot start background work. If its finished background work has not yet been reported by Claude, every turn stays read-only until it is, or until you clear it with `s2u agent hosted clear-guard <session>`. Hosted sessions are resumed after the service restarts, and restarted if Claude exits. Manage them with `s2u agent hosted` (list, stop, prompt, interrupt). A full screen for working in a hosted session comes in a later release.
+
 ## [20261223073702] - 2026-12-23
 
 ### Security

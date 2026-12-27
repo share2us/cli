@@ -22,6 +22,11 @@ func SetAgentEnv(cmd *exec.Cmd, dir string) {
 	if base == nil {
 		base = os.Environ()
 	}
+	cmd.Env = AgentEnv(base, dir)
+}
+
+// AgentEnv is base with any inherited S2U_AGENT_ID removed and dir's agent id (if its folder is bound) set.
+func AgentEnv(base []string, dir string) []string {
 	env := make([]string, 0, len(base)+1)
 	for _, entry := range base {
 		// Case-insensitive: Windows environment names are, so s2u_agent_id is the same.
@@ -36,5 +41,5 @@ func SetAgentEnv(cmd *exec.Cmd, dir string) {
 			}
 		}
 	}
-	cmd.Env = env
+	return env
 }

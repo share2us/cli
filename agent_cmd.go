@@ -96,6 +96,10 @@ func (a app) agent(ctx context.Context, args []string) int {
 		return a.agentGuards()
 	case "release":
 		return a.agentRelease(args[1:])
+	case "host":
+		return a.agentHost(args[1:])
+	case "hosted":
+		return a.agentHosted(args[1:])
 	case "skill", "skills":
 		if len(args) > 1 && args[1] == "--after-update" {
 			a.skillUpdateHint()
@@ -123,7 +127,7 @@ func (a app) agent(ctx context.Context, args []string) int {
 }
 
 func (a app) agentUsage() int {
-	fmt.Fprintf(a.stderr, "usage: %s agent <list|pin|hide|rename|send|status|hops|pending|approve|allow|revoke|allowed|bind|unbind|retire|consent|suggest-run|terminal|typed|mentions|bindings|skill|goal|rules|policy>\n", commandName)
+	fmt.Fprintf(a.stderr, "usage: %s agent <list|pin|hide|rename|send|status|hops|pending|approve|allow|revoke|allowed|bind|unbind|retire|consent|suggest-run|terminal|typed|mentions|bindings|host|hosted|skill|goal|rules|policy>\n", commandName)
 	fmt.Fprintf(a.stderr, "  list [--all] [--sharenets]                 reachable agent sessions across your devices\n                                             (--all includes hidden ones; --sharenets adds the\n                                             agents in your sharenet projects, as sharenet.agent)\n")
 	fmt.Fprintf(a.stderr, "  pin|unpin <agent-id>                       pin an agent to the top of the list (or undo)\n")
 	fmt.Fprintf(a.stderr, "  hide|unhide <agent-id>                     hide an agent from the default list (or undo)\n")

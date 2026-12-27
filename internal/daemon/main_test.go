@@ -22,6 +22,10 @@ var (
 // s2u-daemon` acts on the unit by NAME, so a test calling ServiceUninstall used
 // to stop and disable the developer's own daemon.
 func TestMain(m *testing.M) {
+	if os.Getenv("S2U_FAKE_HOSTED_AGENT") == "1" {
+		fakeHostedAgent() // a hosted session's Claude, for hosted_test.go
+		os.Exit(0)
+	}
 	if marker := os.Getenv("S2U_TEST_FSMONITOR_MARKER"); marker != "" {
 		if err := os.WriteFile(marker, nil, 0o600); err != nil {
 			os.Exit(1)

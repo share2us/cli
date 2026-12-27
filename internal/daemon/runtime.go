@@ -180,6 +180,9 @@ type Runtime struct {
 	typedMu sync.Mutex
 	// life is the daemon's lifetime context (set by Run): terminal sessions close when it ends.
 	life context.Context
+	// hosted are the agent sessions this daemon runs itself (ADR-062, hosted.go).
+	hosted     *hostedHost
+	hostedOnce sync.Once
 	// termWG counts running interactive-terminal supervisors; Run waits briefly for them on shutdown.
 	termWG sync.WaitGroup
 	// termSigningKey returns the device's Ed25519 signing private key (tests inject one).
@@ -255,6 +258,17 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	rt.hub().restoreEnded(saved.Ended)
 	restoredHolds := rt.hub().restore(saved.Holds, processAlive, processStartTime)
 
+	// Hosted sessions (ADR-062): configured before the control endpoint answers, and their ops wait until the saved
+	// sessions are restored below (a host arriving first would not be saved, or would duplicate a saved one).
+	hs := rt.hostedSessions()
+	strict := false
+	for _, r := range deps.AgentRunners {
+		if c, ok := r.(ClaudeRunner); ok {
+			strict = c.Strict // --agent-strict: guarded turns are read-only without exceptions
+		}
+	}
+	hs.configure(deps.logf, true, strict)
+
 	// Single-instance lock + control endpoint. Binding it is the lock.
 	closer, err := daemonctl.Listen(rt.control())
 	if err != nil {
@@ -269,6 +283,12 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	if restoredHolds > 0 {
 		deps.logf("agent-bridge: %d request(s) still held by a running Claude session were restored after a restart", restoredHolds)
 	}
+	// Hosted sessions are resumed while this process holds the lock, so only one daemon runs them; after the endpoint
+	// is up, so each resumed Claude's guard hook can check in.
+	if n := hs.restore(); n > 0 {
+		deps.logf("hosted: resumed %d hosted session(s)", n)
+	}
+	hs.opsReady()
 
 	deps.logf("share2us daemon started (inbox=%v lan=%v notify=%v)", opts.RunInbox, opts.LANDiscoverable, opts.Notify)
 	if opts.AgentBridge && opts.LANDiscoverable && deps.Unseal != nil && deps.AgentClient != nil && len(deps.AgentRunners) > 0 && deps.AgentFiles == nil {
@@ -315,6 +335,8 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	// a report is still saved: the next daemon restores the hold, report included, and finishes it. The control
 	// endpoint stays up until the process exits, so the guard keeps answering.
 	rt.hub().stopPersistingRemovals()
+	// Hosted sessions stay on disk and are resumed by the next daemon; their Claude processes end with this one.
+	rt.hostedSessions().closeAll(5 * time.Second)
 	wg.Wait()
 	// Hold and delivery workers stop on ctx, and a few record on the way out that their hop is waiting again
 	// (hopheld.go), so the next daemon takes its hand-back. Give them a moment to finish.
@@ -373,7 +395,9 @@ func (rt *Runtime) control() func(daemonctl.Request) daemonctl.Response {
 		case "busy":
 			// OK means a hop is running or waiting right now (restarting would
 			// kill the run, or drop the waiting hop).
-			return daemonctl.Response{OK: rt.hopRunning.Load() || rt.holding.Load() > 0}
+			return daemonctl.Response{OK: rt.hopRunning.Load() || rt.holding.Load() > 0 || rt.hostedSessions().busy()}
+		case "hosted-start", "hosted-list", "hosted-stop", "hosted-clear-guard", "hosted-prompt", "hosted-interrupt", "hosted-guard", "hosted-hook-ready":
+			return rt.hostedControl(req)
 		case "guards":
 			// Requests holding a session's delivered-request guard (`s2u agent guards`).
 			b, _ := json.Marshal(rt.hub().Guards())

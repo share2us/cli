@@ -64,6 +64,12 @@ var selfProtection = []string{
 	// Releasing a delivered request's guard is the owner's decision, never the guarded agent's.
 	"Bash(s2u agent release:*)",
 	"Bash(share2us agent release:*)",
+	// Hosted sessions (ADR-062): starting one gives an unguarded session, and prompting or clearing one's guard is
+	// the owner's, never a guarded turn's.
+	"Bash(s2u agent host:*)",
+	"Bash(share2us agent host:*)",
+	"Bash(s2u agent hosted:*)",
+	"Bash(share2us agent hosted:*)",
 }
 
 // hopReadOnly is what an unattended hop may run without approval (owner,
