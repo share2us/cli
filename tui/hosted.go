@@ -83,6 +83,7 @@ type HostedModel struct {
 	answers   map[string]string
 	typing    bool // the owner is typing an answer of their own into the input
 	askShown  time.Time
+	fullShown bool            // the waiting action was shown in full in the conversation
 	answered  map[string]bool // asks answered here that the service may still list for a moment
 	confirmGC bool            // Ctrl+G pressed once: press again to clear the guard
 }
@@ -218,6 +219,7 @@ func (m *HostedModel) apply(v daemon.HostedView) {
 func (m *HostedModel) startAsk(a daemon.HostedAsk) {
 	m.askID, m.qIndex, m.picked, m.answers, m.typing = a.ID, 0, map[int]bool{}, map[string]string{}, false
 	m.askShown = hostedNow()
+	m.fullShown = false
 	m.questions = nil
 	if a.Kind == "question" {
 		_ = json.Unmarshal(a.Questions, &m.questions)
@@ -320,7 +322,14 @@ func (m HostedModel) answerKey(a daemon.HostedAsk, k tea.KeyMsg) (tea.Model, tea
 	if a.Kind != "question" {
 		switch k.String() {
 		case "y":
+			if !m.fits(a) && !m.fullShown {
+				m.status = "Press v to see the whole action before you allow it."
+				return m, nil
+			}
 			return m.send("Allowed", true, nil)
+		case "v":
+			m.showFull(a)
+			return m, nil
 		case "n", "esc":
 			return m.send("Declined", false, nil)
 		}
@@ -446,6 +455,8 @@ func (m HostedModel) render() string {
 			s = errorStyle.Render(indent(firstLines(l.Text, 6)))
 		case hosted.LineDone:
 			s = doneStyle.Render(l.Text) + "\n"
+		case lineAction:
+			s = askStyle.Render("The whole action Claude wants to run:") + "\n" + l.Text
 		case hosted.LineNote:
 			s = doneStyle.Render(l.Text)
 		default:
@@ -512,7 +523,14 @@ func (m HostedModel) panel() string {
 		for _, l := range shown {
 			rows = append(rows, "  "+l)
 		}
-		rows = append(rows, helpStyle.Render(m.answerHint("y allow   n or Esc decline")))
+		keys := "y allow   n or Esc decline"
+		if !m.fits(a) {
+			keys = "v show it all   n or Esc decline"
+			if m.fullShown {
+				keys = "y allow (shown in full above)   n or Esc decline"
+			}
+		}
+		rows = append(rows, helpStyle.Render(m.answerHint(keys)))
 	case len(m.questions) == 0:
 		rows = []string{askStyle.Render("Claude asked something this screen cannot show."), helpStyle.Render("Esc skip")}
 	case m.qIndex < len(m.questions):
@@ -606,4 +624,31 @@ func (m HostedModel) answerHint(keys string) string {
 		return "Read the question; its keys work in a moment"
 	}
 	return keys
+}
+
+// lineAction is a conversation line holding a waiting action in full (shown with v).
+const lineAction = "action"
+
+// fits: the waiting action shows whole in the panel, with nothing cut.
+func (m HostedModel) fits(a daemon.HostedAsk) bool {
+	lines := strings.Split(clean(a.Display), "\n")
+	if len(lines) > panelRows-2 {
+		return false
+	}
+	for _, l := range lines {
+		if lipgloss.Width("  "+l) > m.width {
+			return false
+		}
+	}
+	return true
+}
+
+// showFull puts the whole waiting action into the conversation, scrolled to its start.
+func (m *HostedModel) showFull(a daemon.HostedAsk) {
+	start := m.vp.TotalLineCount()
+	m.lines = append(m.lines, hosted.Line{Kind: lineAction, Text: clean(a.Display)})
+	m.vp.SetContent(m.render())
+	m.vp.SetYOffset(start)
+	m.fullShown = true
+	m.status = "The whole action is shown above. y allows it, n declines."
 }

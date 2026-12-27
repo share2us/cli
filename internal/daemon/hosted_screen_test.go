@@ -243,3 +243,17 @@ func TestAnEmptyQuestionIsNotPutOnTheScreen(t *testing.T) {
 		t.Fatalf("asks: %+v", v.Asks)
 	}
 }
+
+// An action too long to show is not put on the screen: it goes to the approvals, which refuse it.
+func TestAnActionTooLongToShowIsNotAllowedOnTheScreen(t *testing.T) {
+	_, h, id, f := permitRuntime(t)
+	keepScreenOpen(t, h, id)
+	ch := ownerTurn(t, h, id, "ASK Bash echo "+strings.Repeat("a", 5000))
+	r := resultOf(t, ch)
+	if r.Text == "allowed" {
+		t.Fatal("allowed an action nobody could see")
+	}
+	if v := screenView(t, h, id); len(v.Asks) != 0 || len(f.asked()) != 0 {
+		t.Fatalf("asks %+v approvals %d", v.Asks, len(f.asked()))
+	}
+}

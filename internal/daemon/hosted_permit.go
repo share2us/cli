@@ -230,7 +230,7 @@ func (rt *Runtime) askOnScreen(ctx context.Context, p hostedPermitRequest) (map[
 	} else {
 		display, why := actionDisplay(ActionText(p.tool, p.input))
 		if why != "" {
-			display = "(not shown: " + why + ")"
+			return nil, false // an action the owner cannot see is not approved on the screen either (the approvals refuse it)
 		}
 		a.Display = display
 	}

@@ -397,3 +397,31 @@ func TestARestartedClaudesQuestionIsShown(t *testing.T) {
 		t.Fatalf("the new question was hidden:\n%s", m.View())
 	}
 }
+
+// An action longer than the panel shows can be allowed only after it was shown in full.
+func TestALongActionIsShownInFullBeforeItIsAllowed(t *testing.T) {
+	for name, display := range map[string]string{
+		"lines": "cat <<EOF > x\none\ntwo\nthree\nrm -rf ~\nEOF",
+		"wide":  "echo ok" + strings.Repeat(" ", 120) + "; rm -rf ~",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, f := hostedModel(t)
+			m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: display}))
+			m = send(t, m, typed("y"))
+			if len(f.answers) != 0 {
+				t.Fatal("allowed an action the owner could not see whole")
+			}
+			if !strings.Contains(m.View(), "v show it all") {
+				t.Fatalf("no hint:\n%s", m.View())
+			}
+			m = send(t, m, typed("v"))
+			if !strings.Contains(m.vp.View(), "rm -rf ~") {
+				t.Fatalf("the whole action is not on the screen:\n%s", m.vp.View())
+			}
+			_ = send(t, m, typed("y"))
+			if len(f.answers) != 1 || !f.answers[0].allow {
+				t.Fatalf("answers: %+v", f.answers)
+			}
+		})
+	}
+}
