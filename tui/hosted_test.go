@@ -6,6 +6,7 @@ package tui
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -423,5 +424,45 @@ func TestALongActionIsShownInFullBeforeItIsAllowed(t *testing.T) {
 				t.Fatalf("answers: %+v", f.answers)
 			}
 		})
+	}
+}
+
+// Tabs count as the columns they take on the screen: a tab-padded command does not pass as fitting.
+func TestTabsDoNotHideTheEndOfAnAction(t *testing.T) {
+	m, f := hostedModel(t)
+	display := "echo hi" + strings.Repeat("\t", 19) + "x" + strings.Repeat("\t", 19) + "; rm -rf ~/important"
+	m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: display}))
+	_ = send(t, m, typed("y"))
+	if len(f.answers) != 0 {
+		t.Fatal("allowed a tab-padded action without showing it whole")
+	}
+}
+
+// An action taller than the conversation area is allowed only once its last line was on the screen.
+func TestATallActionMustBeScrolledToItsEnd(t *testing.T) {
+	m, f := hostedModel(t)
+	var b strings.Builder
+	for i := range 60 {
+		fmt.Fprintf(&b, "echo line%d\n", i)
+	}
+	b.WriteString("rm -rf ~/important")
+	m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: b.String()}))
+	m = send(t, m, typed("v"))
+	m = send(t, m, typed("y"))
+	if len(f.answers) != 0 {
+		t.Fatal("allowed before the end of the action was on the screen")
+	}
+	for range 20 {
+		if strings.Contains(m.vp.View(), "rm -rf ~/important") {
+			break
+		}
+		m = send(t, m, tea.KeyMsg{Type: tea.KeyPgDown})
+	}
+	if !strings.Contains(m.vp.View(), "rm -rf ~/important") {
+		t.Fatal("could not scroll to the end of the action")
+	}
+	_ = send(t, m, typed("y"))
+	if len(f.answers) != 1 || !f.answers[0].allow {
+		t.Fatalf("answers: %+v", f.answers)
 	}
 }

@@ -83,7 +83,9 @@ type HostedModel struct {
 	answers   map[string]string
 	typing    bool // the owner is typing an answer of their own into the input
 	askShown  time.Time
-	fullShown bool            // the waiting action was shown in full in the conversation
+	fullShown bool            // v put the waiting action in full into the conversation
+	actionEnd int             // the conversation line just after that action (0: none)
+	seenEnd   bool            // the conversation has shown the action's last line
 	answered  map[string]bool // asks answered here that the service may still list for a moment
 	confirmGC bool            // Ctrl+G pressed once: press again to clear the guard
 }
@@ -146,6 +148,7 @@ func (m HostedModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.layout()
+		m.fullShown, m.actionEnd, m.seenEnd = false, 0, false // rewrapped: show the action again
 		return m, nil
 	case hostedTickMsg:
 		return m, m.poll()
@@ -191,6 +194,7 @@ func (m *HostedModel) apply(v daemon.HostedView) {
 	m.lines = append(m.lines, v.Lines...)
 	if over := len(m.lines) - maxShownLines; over > 0 {
 		m.lines = slices.Clone(m.lines[over:])
+		m.fullShown, m.actionEnd, m.seenEnd = false, 0, false // the lines moved: show the action again
 	}
 	if m.askID != "" && !slices.ContainsFunc(v.Asks, func(a daemon.HostedAsk) bool { return a.ID == m.askID }) {
 		m.clearAsk() // answered, or withdrawn by Claude
@@ -214,12 +218,13 @@ func (m *HostedModel) apply(v daemon.HostedView) {
 	if atBottom || len(v.Lines) > 0 && m.vp.TotalLineCount() <= m.vp.Height {
 		m.vp.GotoBottom()
 	}
+	m.noteSeen()
 }
 
 func (m *HostedModel) startAsk(a daemon.HostedAsk) {
 	m.askID, m.qIndex, m.picked, m.answers, m.typing = a.ID, 0, map[int]bool{}, map[string]string{}, false
 	m.askShown = hostedNow()
-	m.fullShown = false
+	m.fullShown, m.actionEnd, m.seenEnd = false, 0, false
 	m.questions = nil
 	if a.Kind == "question" {
 		_ = json.Unmarshal(a.Questions, &m.questions)
@@ -252,9 +257,11 @@ func (m HostedModel) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "pgup":
 		m.vp.HalfPageUp()
+		m.noteSeen()
 		return m, nil
 	case "pgdown":
 		m.vp.HalfPageDown()
+		m.noteSeen()
 		return m, nil
 	case "ctrl+g":
 		if !m.view.Guarded {
@@ -324,6 +331,10 @@ func (m HostedModel) answerKey(a daemon.HostedAsk, k tea.KeyMsg) (tea.Model, tea
 		case "y":
 			if !m.fits(a) && !m.fullShown {
 				m.status = "Press v to see the whole action before you allow it."
+				return m, nil
+			}
+			if !m.fits(a) && !m.seenEnd {
+				m.status = "Scroll down (PgDn) to the end of the action before you allow it."
 				return m, nil
 			}
 			return m.send("Allowed", true, nil)
@@ -515,7 +526,7 @@ func (m HostedModel) panel() string {
 	case !ok:
 		rows = []string{helpStyle.Render("Nothing is waiting for you. Claude's permission prompts and questions appear here.")}
 	case a.Kind != "question":
-		shown := strings.Split(clean(a.Display), "\n")
+		shown := strings.Split(actionText(a.Display), "\n")
 		if len(shown) > panelRows-2 {
 			shown = append(shown[:panelRows-3], fmt.Sprintf("... (%d more lines)", len(shown)-(panelRows-3)))
 		}
@@ -526,7 +537,10 @@ func (m HostedModel) panel() string {
 		keys := "y allow   n or Esc decline"
 		if !m.fits(a) {
 			keys = "v show it all   n or Esc decline"
-			if m.fullShown {
+			if m.fullShown && !m.seenEnd {
+				keys = "PgDn to the end of the action   n or Esc decline"
+			}
+			if m.fullShown && m.seenEnd {
 				keys = "y allow (shown in full above)   n or Esc decline"
 			}
 		}
@@ -631,7 +645,7 @@ const lineAction = "action"
 
 // fits: the waiting action shows whole in the panel, with nothing cut.
 func (m HostedModel) fits(a daemon.HostedAsk) bool {
-	lines := strings.Split(clean(a.Display), "\n")
+	lines := strings.Split(actionText(a.Display), "\n")
 	if len(lines) > panelRows-2 {
 		return false
 	}
@@ -646,9 +660,24 @@ func (m HostedModel) fits(a daemon.HostedAsk) bool {
 // showFull puts the whole waiting action into the conversation, scrolled to its start.
 func (m *HostedModel) showFull(a daemon.HostedAsk) {
 	start := m.vp.TotalLineCount()
-	m.lines = append(m.lines, hosted.Line{Kind: lineAction, Text: clean(a.Display)})
+	m.lines = append(m.lines, hosted.Line{Kind: lineAction, Text: actionText(a.Display)})
 	m.vp.SetContent(m.render())
+	m.actionEnd = m.vp.TotalLineCount() - 1 // the content ends with a newline
 	m.vp.SetYOffset(start)
-	m.fullShown = true
-	m.status = "The whole action is shown above. y allows it, n declines."
+	m.fullShown, m.seenEnd = true, false
+	m.noteSeen()
+	m.status = "The whole action is shown above. Scroll to its end (PgDn), then y allows it."
+	if m.seenEnd {
+		m.status = "The whole action is shown above. y allows it, n declines."
+	}
+}
+
+// actionText is a waiting action as the screen draws it: tabs become spaces, so what is measured is what is shown.
+func actionText(s string) string { return strings.ReplaceAll(clean(s), "\t", "    ") }
+
+// noteSeen records that the conversation has shown the waiting action's last line.
+func (m *HostedModel) noteSeen() {
+	if m.actionEnd > 0 && m.vp.YOffset+m.vp.Height >= m.actionEnd {
+		m.seenEnd = true
+	}
 }
