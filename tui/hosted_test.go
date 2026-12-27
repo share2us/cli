@@ -524,3 +524,27 @@ func TestEveryHeightIsDrawnWholeOrRefused(t *testing.T) {
 		}
 	}
 }
+
+// In the full view, actions that differ only by a space where a line breaks, or by spaces at its end, look
+// different.
+func TestTheFullViewKeepsEverySpace(t *testing.T) {
+	shown := func(display string) string {
+		m, _ := hostedModel(t)
+		m = send(t, m, tea.WindowSizeMsg{Width: 40, Height: 20})
+		m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: display}))
+		m = send(t, m, typed("v"))
+		return m.vp.View()
+	}
+	pairs := [][2]string{
+		{"rm -rf\n" + strings.Repeat("x", 40) + "/", "rm -rf\n" + strings.Repeat("x", 40) + " /"},
+		{"rm -rf\n" + strings.Repeat("x", 38) + "/", "rm -rf\n" + strings.Repeat("x", 38) + " /"},
+		{"echo a\n" + strings.Repeat("y", 60), "echo a \n" + strings.Repeat("y", 60)},
+		// A line cut at the edge does not look like two lines.
+		{"cd /tmp\n" + strings.Repeat("z", 40) + "rm", "cd /tmp\n" + strings.Repeat("z", 40) + "\nrm"},
+	}
+	for i, p := range pairs {
+		if a, b := shown(p[0]), shown(p[1]); a == b {
+			t.Fatalf("pair %d looks the same:\n%s", i, a)
+		}
+	}
+}

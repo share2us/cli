@@ -474,7 +474,7 @@ func (m HostedModel) render() string {
 		case hosted.LineDone:
 			s = doneStyle.Render(l.Text) + "\n"
 		case lineAction:
-			s = askStyle.Render("The whole action Claude wants to run:") + "\n" + l.Text
+			s = askStyle.Render("The whole action Claude wants to run:") + "\n" + hardWrap(l.Text, w)
 		case hosted.LineNote:
 			s = doneStyle.Render(l.Text)
 		default:
@@ -692,7 +692,41 @@ func (m *HostedModel) showFull(a daemon.HostedAsk) {
 }
 
 // actionText is a waiting action as the screen draws it: tabs become spaces, so what is measured is what is shown.
-func actionText(s string) string { return strings.ReplaceAll(clean(s), "\t", "    ") }
+func actionText(s string) string {
+	lines := strings.Split(strings.ReplaceAll(clean(s), "\t", "    "), "\n")
+	for i, l := range lines {
+		// Spaces at the end of a line cannot be seen: mark each one.
+		body := strings.TrimRight(l, " ")
+		lines[i] = body + strings.Repeat(trailingSpace, len(l)-len(body))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// trailingSpace marks a space at the end of an action's line.
+const trailingSpace = "␣"
+
+// continued starts each row of an action's line that did not fit the width.
+const continued = "↪ "
+
+// hardWrap cuts each line of an action at exactly the width, keeping every space, and starts each continued row
+// with a marker, so two different actions never look the same (word wrapping drops the space it breaks at).
+func hardWrap(s string, width int) string {
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		row, rowW, limit := "", 0, width
+		for _, r := range line {
+			rw := lipgloss.Width(string(r))
+			if rowW+rw > limit && row != "" {
+				out = append(out, row)
+				row, rowW, limit = continued, lipgloss.Width(continued), width
+			}
+			row += string(r)
+			rowW += rw
+		}
+		out = append(out, row)
+	}
+	return strings.Join(out, "\n")
+}
 
 // noteSeen records that the conversation has shown the waiting action's last line.
 func (m *HostedModel) noteSeen() {
