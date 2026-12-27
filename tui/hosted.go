@@ -693,7 +693,10 @@ func (m *HostedModel) showFull(a daemon.HostedAsk) {
 
 // actionText is a waiting action as the screen draws it: tabs become spaces, so what is measured is what is shown.
 func actionText(s string) string {
-	lines := strings.Split(strings.ReplaceAll(clean(s), "\t", "    "), "\n")
+	// The screen's own marks, written in the action itself, are spelled out first (the service already spells out a
+	// literal "<U+...>", so these cannot be confused with text either).
+	s = markEscaper.Replace(clean(s))
+	lines := strings.Split(strings.ReplaceAll(s, "\t", "    "), "\n")
 	for i, l := range lines {
 		// Spaces at the end of a line cannot be seen: mark each one.
 		body := strings.TrimRight(l, " ")
@@ -703,10 +706,15 @@ func actionText(s string) string {
 }
 
 // trailingSpace marks a space at the end of an action's line.
-const trailingSpace = "␣"
+const trailingSpace = "\u2423"
 
 // continued starts each row of an action's line that did not fit the width.
-const continued = "↪ "
+const continued = "\u21aa "
+
+// filler fills the cell a wide character left empty at the end of a cut row: it would otherwise look like a space.
+const filler = "\u2591"
+
+var markEscaper = strings.NewReplacer(trailingSpace, "<U+2423>", "\u21aa", "<U+21AA>", filler, "<U+2591>")
 
 // hardWrap cuts each line of an action at exactly the width, keeping every space, and starts each continued row
 // with a marker, so two different actions never look the same (word wrapping drops the space it breaks at).
@@ -717,7 +725,7 @@ func hardWrap(s string, width int) string {
 		for _, r := range line {
 			rw := lipgloss.Width(string(r))
 			if rowW+rw > limit && row != "" {
-				out = append(out, row)
+				out = append(out, endRow(row, limit-rowW))
 				row, rowW, limit = continued, lipgloss.Width(continued), width
 			}
 			row += string(r)
@@ -734,4 +742,11 @@ func (m *HostedModel) noteSeen() {
 		m.seenEnd = true
 		m.status = "The whole action was shown. y allows it, n declines."
 	}
+}
+
+// endRow finishes a cut row: spaces at its end become visible marks, and cells a wide character could not use are
+// filled, so the row's end shows exactly where the text goes on.
+func endRow(row string, free int) string {
+	body := strings.TrimRight(row, " ")
+	return body + strings.Repeat(trailingSpace, len(row)-len(body)) + strings.Repeat(filler, free)
 }

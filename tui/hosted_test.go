@@ -541,10 +541,28 @@ func TestTheFullViewKeepsEverySpace(t *testing.T) {
 		{"echo a\n" + strings.Repeat("y", 60), "echo a \n" + strings.Repeat("y", 60)},
 		// A line cut at the edge does not look like two lines.
 		{"cd /tmp\n" + strings.Repeat("z", 40) + "rm", "cd /tmp\n" + strings.Repeat("z", 40) + "\nrm"},
+		// The screen's marks written in the action itself.
+		{"echo a\n" + strings.Repeat("y", 60) + "\nrm -rf x ", "echo a\n" + strings.Repeat("y", 60) + "\nrm -rf x\u2423"},
+		{"echo a\n" + strings.Repeat("a", 39) + "bc", "echo a\n" + strings.Repeat("a", 39) + "b\n\u21aa c"},
+		// A space at a cut, and a wide character that does not fit the last cell.
+		{"echo a\n" + strings.Repeat("a", 39) + " \u754c", "echo a\n" + strings.Repeat("a", 39) + "\u754c"},
+		{"echo a\n" + strings.Repeat("a", 39) + "\u2591\u754c", "echo a\n" + strings.Repeat("a", 39) + "\u754c"},
 	}
 	for i, p := range pairs {
 		if a, b := shown(p[0]), shown(p[1]); a == b {
 			t.Fatalf("pair %d looks the same:\n%s", i, a)
 		}
+	}
+}
+
+// In the panel too, a trailing space and the mark for one look different.
+func TestThePanelShowsTrailingSpaces(t *testing.T) {
+	panel := func(display string) string {
+		m, _ := hostedModel(t)
+		m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: display}))
+		return m.panel()
+	}
+	if panel("rm -rf x ") == panel("rm -rf x\u2423") || panel("rm -rf x ") == panel("rm -rf x") {
+		t.Fatal("the panel hides a trailing space")
 	}
 }
