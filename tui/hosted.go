@@ -83,7 +83,8 @@ type HostedModel struct {
 	answers   map[string]string
 	typing    bool // the owner is typing an answer of their own into the input
 	askShown  time.Time
-	confirmGC bool // Ctrl+G pressed once: press again to clear the guard
+	answered  map[string]bool // asks answered here that the service may still list for a moment
+	confirmGC bool            // Ctrl+G pressed once: press again to clear the guard
 }
 
 type hostedViewMsg struct {
@@ -186,8 +187,18 @@ func (m *HostedModel) apply(v daemon.HostedView) {
 	if m.askID != "" && !slices.ContainsFunc(v.Asks, func(a daemon.HostedAsk) bool { return a.ID == m.askID }) {
 		m.clearAsk() // answered, or withdrawn by Claude
 	}
-	if m.askID == "" && len(v.Asks) > 0 {
-		m.startAsk(v.Asks[0])
+	if m.askID == "" {
+		for _, a := range v.Asks {
+			if !m.answered[a.ID] { // a poll sent before an answer can still list it
+				m.startAsk(a)
+				break
+			}
+		}
+	}
+	for id := range m.answered {
+		if !slices.ContainsFunc(v.Asks, func(a daemon.HostedAsk) bool { return a.ID == id }) {
+			delete(m.answered, id)
+		}
 	}
 	m.status = m.state()
 	atBottom := m.vp.AtBottom()
@@ -299,26 +310,23 @@ func (m HostedModel) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 // answerKey handles a key while a question waits for the owner.
 func (m HostedModel) answerKey(a daemon.HostedAsk, k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	session, id := m.session, a.ID
 	if a.Kind != "question" {
 		switch k.String() {
 		case "y":
-			m.clearAsk()
-			return m, m.do("Allowed", func() error { return m.client.Answer(session, id, true, nil) })
+			return m.send("Allowed", true, nil)
 		case "n", "esc":
-			m.clearAsk()
-			return m, m.do("Declined", func() error { return m.client.Answer(session, id, false, nil) })
+			return m.send("Declined", false, nil)
 		}
-		return m, nil
+		return m.toPromptBox(k)
+	}
+	if k.String() == "esc" {
+		return m.send("Skipped the question", false, nil)
 	}
 	if m.qIndex >= len(m.questions) {
-		return m, nil
+		return m.toPromptBox(k) // nothing to show (the service does not send such a question): Esc skips it
 	}
 	q := m.questions[m.qIndex]
 	switch s := k.String(); {
-	case s == "esc":
-		m.clearAsk()
-		return m, m.do("Skipped the question", func() error { return m.client.Answer(session, id, false, nil) })
 	case s == "t":
 		m.typing = true
 		m.input.SetValue("")
@@ -346,7 +354,29 @@ func (m HostedModel) answerKey(a daemon.HostedAsk, k tea.KeyMsg) (tea.Model, tea
 		}
 		return m.choose(strings.Join(labels, ", "))
 	}
-	return m, nil
+	return m.toPromptBox(k)
+}
+
+// toPromptBox: a key that answers nothing starts a prompt instead of being lost (typed fast or pasted text, or a
+// letter that is not an answer key). The question then waits until the box is sent or cleared.
+func (m HostedModel) toPromptBox(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if k.Type != tea.KeyRunes && k.Type != tea.KeySpace {
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(k)
+	return m, cmd
+}
+
+// send answers the waiting question.
+func (m HostedModel) send(what string, allow bool, answers map[string]string) (tea.Model, tea.Cmd) {
+	session, id := m.session, m.askID
+	if m.answered == nil {
+		m.answered = map[string]bool{}
+	}
+	m.answered[id] = true
+	m.clearAsk()
+	return m, m.do(what, func() error { return m.client.Answer(session, id, allow, answers) })
 }
 
 // choose records the answer to the question shown, and sends all answers after the last one.
@@ -361,9 +391,7 @@ func (m HostedModel) choose(answer string) (tea.Model, tea.Cmd) {
 	if m.qIndex < len(m.questions) {
 		return m, nil
 	}
-	session, id, answers := m.session, m.askID, m.answers
-	m.clearAsk()
-	return m, m.do("Answered", func() error { return m.client.Answer(session, id, true, answers) })
+	return m.send("Answered", true, m.answers)
 }
 
 func (m HostedModel) state() string {
@@ -475,6 +503,8 @@ func (m HostedModel) panel() string {
 			rows = append(rows, "  "+l)
 		}
 		rows = append(rows, helpStyle.Render(m.answerHint("y allow   n or Esc decline")))
+	case len(m.questions) == 0:
+		rows = []string{askStyle.Render("Claude asked something this screen cannot show."), helpStyle.Render("Esc skip")}
 	case m.qIndex < len(m.questions):
 		q := m.questions[m.qIndex]
 		title := "Claude asks: " + oneLine(q.Question)

@@ -56,11 +56,17 @@ func send(t *testing.T, m HostedModel, msg tea.Msg) HostedModel {
 	next, cmd := m.Update(msg)
 	m = next.(HostedModel)
 	if cmd != nil {
-		if out := cmd(); out != nil {
-			if done, ok := out.(hostedDoneMsg); ok {
+		// Run the command for an answer or a prompt sent to the service; timers (cursor blink, the next poll) are
+		// left to run out on their own.
+		out := make(chan tea.Msg, 1)
+		go func() { out <- cmd() }()
+		select {
+		case msg := <-out:
+			if done, ok := msg.(hostedDoneMsg); ok {
 				next, _ = m.Update(done)
 				m = next.(HostedModel)
 			}
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
 	return m
@@ -304,5 +310,53 @@ func TestEscDeclinesAPermission(t *testing.T) {
 	_ = send(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 	if len(f.answers) != 1 || f.answers[0].allow || f.interrupted != 0 {
 		t.Fatalf("answers %+v interrupted %d", f.answers, f.interrupted)
+	}
+}
+
+// A question the screen cannot read can still be skipped, and does not take the keys away.
+func TestAnUnreadableQuestionCanBeSkipped(t *testing.T) {
+	m, f := hostedModel(t)
+	m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "question", Questions: json.RawMessage("null")}))
+	if !strings.Contains(m.View(), "cannot show") {
+		t.Fatalf("panel:\n%s", m.View())
+	}
+	m = send(t, m, typed("h"))
+	if m.input.Value() != "h" {
+		t.Fatalf("a letter was swallowed: %q", m.input.Value())
+	}
+	m = send(t, m, tea.KeyMsg{Type: tea.KeyEsc}) // clears the box
+	_ = send(t, m, tea.KeyMsg{Type: tea.KeyEsc}) // skips
+	if len(f.answers) != 1 || f.answers[0].allow {
+		t.Fatalf("answers: %+v", f.answers)
+	}
+}
+
+// A poll sent before an answer still lists the question: it is not shown again.
+func TestAnAnsweredQuestionDoesNotComeBack(t *testing.T) {
+	m, f := hostedModel(t)
+	ask := daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: "x"}
+	m = send(t, m, view(nil, ask))
+	m = send(t, m, typed("y"))
+	m = send(t, m, view(nil, ask)) // the stale poll
+	if !strings.Contains(m.View(), "Nothing is waiting") {
+		t.Fatalf("the answered question came back:\n%s", m.View())
+	}
+	m = send(t, m, typed("y"))
+	if len(f.answers) != 1 || m.input.Value() != "y" {
+		t.Fatalf("answers %+v input %q", f.answers, m.input.Value())
+	}
+	m = send(t, m, view(nil)) // gone from the service
+	if len(m.answered) != 0 {
+		t.Fatalf("answered ids kept: %v", m.answered)
+	}
+}
+
+// Text that answers nothing goes into the prompt box instead of being lost.
+func TestTextThatAnswersNothingStartsAPrompt(t *testing.T) {
+	m, f := hostedModel(t)
+	m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: "x"}))
+	m = send(t, m, typed("yes please"))
+	if len(f.answers) != 0 || m.input.Value() != "yes please" {
+		t.Fatalf("answers %+v input %q", f.answers, m.input.Value())
 	}
 }

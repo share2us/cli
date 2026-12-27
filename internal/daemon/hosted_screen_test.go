@@ -224,3 +224,22 @@ func TestASlowViewDoesNotCountAsSeen(t *testing.T) {
 		t.Fatal("a view in time did not count")
 	}
 }
+
+// A question with nothing the screen could show is refused as with no screen, not left on the screen.
+func TestAnEmptyQuestionIsNotPutOnTheScreen(t *testing.T) {
+	rt, h, id, _ := permitRuntime(t)
+	keepScreenOpen(t, h, id)
+	for _, input := range []map[string]any{{}, {"questions": []any{}}, {"questions": "x"}, {"questions": []any{map[string]any{"question": " "}}}} {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second) // put on the screen, it would wait
+		got := rt.hostedPermit(ctx, hostedPermitRequest{session: id, tool: "AskUserQuestion", input: input,
+			running: func() bool { return true }})
+		timedOut := ctx.Err() != nil
+		cancel()
+		if got["behavior"] != "deny" || timedOut {
+			t.Fatalf("%v: %v", input, got)
+		}
+	}
+	if v := screenView(t, h, id); len(v.Asks) != 0 {
+		t.Fatalf("asks: %+v", v.Asks)
+	}
+}

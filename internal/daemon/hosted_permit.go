@@ -216,8 +216,15 @@ func (rt *Runtime) askOnScreen(ctx context.Context, p hostedPermitRequest) (map[
 	if p.tool == "AskUserQuestion" {
 		a.Kind = askQuestion
 		raw, err := json.Marshal(p.input["questions"])
-		if err != nil {
-			return nil, false
+		var qs []struct {
+			Question string `json:"question"`
+		}
+		showable := err == nil && json.Unmarshal(raw, &qs) == nil && len(qs) > 0
+		for _, q := range qs {
+			showable = showable && strings.TrimSpace(q.Question) != ""
+		}
+		if !showable {
+			return nil, false // nothing the screen could show: refused as with no screen
 		}
 		a.Questions = raw
 	} else {
