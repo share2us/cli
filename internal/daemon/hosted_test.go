@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -75,11 +76,56 @@ func fakeHostedAgent() {
 			if strings.Contains(text, "SLOW") {
 				time.Sleep(time.Second)
 			}
-			emit(map[string]any{"type": "result", "subtype": "success", "result": "done: " + text, "session_id": "fake",
+			reply := "done: " + text
+			if _, arg, ok := strings.Cut(text, "ASK "); ok {
+				// A permission prompt: "<tag> ASK <tool> <command>" asks for Bash (or the named tool) and reports the answer.
+				arg, _, _ = strings.Cut(arg, "\n") // a delivered prompt wraps it in more lines
+				name, command, _ := strings.Cut(strings.TrimSpace(arg), " ")
+				reply = fakePermissionPrompt(sc, emit, name, command)
+				if reply == "" {
+					emit(map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": "fake",
+						"user_message_uuids": []string{uuid}})
+					emit(map[string]any{"type": "command_lifecycle", "command_uuid": uuid, "state": "completed"})
+					continue
+				}
+			}
+			emit(map[string]any{"type": "result", "subtype": "success", "result": reply, "session_id": "fake",
 				"user_message_uuids": []string{uuid}})
 			emit(map[string]any{"type": "command_lifecycle", "command_uuid": uuid, "state": "completed"})
 		}
 	}
+}
+
+// fakePermissionPrompt sends a can_use_tool request and waits for its answer: "allowed" or "denied: <message>". An
+// interrupt meanwhile withdraws the request and returns "" (the turn ends interrupted).
+func fakePermissionPrompt(sc *bufio.Scanner, emit func(map[string]any), tool, command string) string {
+	id := "perm-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	emit(map[string]any{"type": "control_request", "request_id": id, "request": map[string]any{"subtype": "can_use_tool",
+		"tool_name": tool, "input": map[string]any{"command": command}, "tool_use_id": "toolu_fake"}})
+	for sc.Scan() {
+		var in map[string]any
+		if json.Unmarshal(sc.Bytes(), &in) != nil {
+			continue
+		}
+		switch in["type"] {
+		case "control_request": // an interrupt
+			emit(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": in["request_id"]}})
+			emit(map[string]any{"type": "control_cancel_request", "request_id": id})
+			return ""
+		case "control_response":
+			resp, _ := in["response"].(map[string]any)
+			if resp["request_id"] != id {
+				continue
+			}
+			answer, _ := resp["response"].(map[string]any)
+			if answer["behavior"] == "allow" {
+				return "allowed"
+			}
+			msg, _ := answer["message"].(string)
+			return "denied: " + msg
+		}
+	}
+	return ""
 }
 
 // useFakeHosted makes hosted sessions run fakeHostedAgent, and records each start's config (read with the returned

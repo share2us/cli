@@ -92,6 +92,8 @@ type hostedHost struct {
 	// ready is closed once the saved sessions are restored; the owner's hosted ops wait for it.
 	ready     chan struct{}
 	readyOnce sync.Once
+	// permit answers a hosted Claude's control requests (permission prompts); set once, before any launch.
+	permit func(ctx context.Context, h *hostedHost, e *hostedEntry, self *hostedSelf, subtype string, raw json.RawMessage) (any, error)
 }
 
 // hostedTurn names one turn of one Claude process. Turn ids restart at t1 in every process, so after a restart
@@ -138,7 +140,7 @@ func (rt *Runtime) hostedSessions() *hostedHost {
 		}
 		ctx, cancel := context.WithCancel(context.WithoutCancel(life))
 		rt.hosted = &hostedHost{life: life, ctx: ctx, cancel: cancel, logf: func(string, ...any) {}, sessions: map[string]*hostedEntry{},
-			ready: make(chan struct{})}
+			ready: make(chan struct{}), permit: rt.hostedControlRequest}
 		if rt.life == nil {
 			rt.hosted.opsReady() // not run by Run (tests, tools): nothing to restore first
 		}
@@ -327,8 +329,9 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 	}
 	self := &hostedSelf{} // which process a result comes from; set below, read under h.mu
 	cfg := hosted.Config{
-		Dir:  e.rec.Project,
-		Args: append([]string{"--settings", settings}, hostedExtraArgs...),
+		Dir: e.rec.Project,
+		// Claude's permission prompts come to the service on its stream (can_use_tool), not to a terminal.
+		Args: append([]string{"--settings", settings, "--permission-prompt-tool", "stdio"}, hostedExtraArgs...),
 		// The folder's agent id (ADR-050), so what it posts to a sharenet is the agent's, under its own grants.
 		Env: append(AgentEnv(os.Environ(), e.rec.Project), HostedSessionEnv+"="+e.rec.SessionID),
 		OnStart: func(t hosted.Turn) bool {
@@ -360,6 +363,12 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 			return true
 		},
 		OnResult: func(r hosted.Result) { h.finished(e, self, r) },
+	}
+	if h.permit != nil {
+		permit := h.permit
+		cfg.OnControl = func(ctx context.Context, subtype string, raw json.RawMessage) (any, error) {
+			return permit(ctx, h, e, self, subtype, raw)
+		}
 	}
 	if e.rec.Used {
 		cfg.SessionID = e.rec.SessionID

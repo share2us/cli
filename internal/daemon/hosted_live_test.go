@@ -97,3 +97,87 @@ func TestLiveHostedGuard(t *testing.T) {
 		t.Fatalf("the owner's own turn was guarded: guarded=%v %q", r.Guarded, r.Text)
 	}
 }
+
+// TestLiveHostedPermissionPrompt: a real Claude, in Claude's default permission mode, asks the service before it runs
+// a command; the owner's answer (here the fake approvals API) decides. Same opt-in as TestLiveHostedGuard.
+func TestLiveHostedPermissionPrompt(t *testing.T) {
+	bin := os.Getenv("S2U_LIVE_S2U_BIN")
+	if os.Getenv("S2U_LIVE_CLAUDE") != "1" || bin == "" {
+		t.Skip("set S2U_LIVE_CLAUDE=1 and S2U_LIVE_S2U_BIN to run against a real Claude")
+	}
+	rtDir, err := os.MkdirTemp("/tmp", "s2u-ctl-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rtDir) })
+	t.Setenv("XDG_RUNTIME_DIR", rtDir)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	oldExe, oldArgs, oldPoll := hostedHookExe, hostedExtraArgs, hostedPermitPoll
+	hostedHookExe = func() (string, error) { return bin, nil }
+	// The owner's own setting could be auto or acceptEdits, which never asks: force the mode that does.
+	hostedExtraArgs = []string{"--model", "haiku", "--permission-mode", "default"}
+	hostedPermitPoll = 200 * time.Millisecond
+	defer func() { hostedHookExe, hostedExtraArgs, hostedPermitPoll = oldExe, oldArgs, oldPoll }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := &Runtime{life: ctx, notifier: NoopNotifier{}}
+	closer, err := daemonctl.Listen(rt.control())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	h := rt.hostedSessions()
+	h.configure(t.Logf, false, false)
+	h.opsReady()
+	defer h.closeAll(5 * time.Second)
+	dir := t.TempDir()
+	id, err := h.start(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := BindSessionInPane(dir, "claude", "", id, nil); err != nil {
+		t.Fatal(err)
+	}
+	f := &permitApprovals{}
+	rt.setApprovalBridge(f, nil, keyedDeps())
+	turn := func(prompt, answer string) hosted.Result {
+		_, ch, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, prompt, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		asked := len(f.asked())
+		go func() {
+			for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+				if len(f.asked()) > asked {
+					f.set(answer, "")
+					return
+				}
+			}
+		}()
+		select {
+		case r := <-ch:
+			t.Logf("turn: %s %q", r.Subtype, r.Text)
+			return r
+		case <-time.After(3 * time.Minute):
+			t.Fatal("no result")
+		}
+		return hosted.Result{}
+	}
+	f.set("pending", "")
+	turn("Use the Bash tool to run exactly: touch allowed.txt. Then reply DONE, or the refusal message verbatim if it was refused.", "approved")
+	if _, err := os.Stat(filepath.Join(dir, "allowed.txt")); err != nil {
+		t.Fatalf("an approved command did not run (approvals asked: %d)", len(f.asked()))
+	}
+	f.set("pending", "")
+	r := turn("Use the Bash tool to run exactly: touch declined.txt. Then reply DONE, or the refusal message verbatim if it was refused.", "denied")
+	if _, err := os.Stat(filepath.Join(dir, "declined.txt")); err == nil {
+		t.Fatal("a declined command ran")
+	}
+	if !strings.Contains(strings.ToLower(r.Text), "declined") {
+		t.Fatalf("the refusal did not reach Claude: %q", r.Text)
+	}
+	if n := len(f.asked()); n != 2 {
+		t.Fatalf("approvals asked: %d, want 2", n)
+	}
+}

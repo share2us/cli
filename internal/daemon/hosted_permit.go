@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hassan Khurram
+
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+)
+
+// Permission prompts of a hosted Claude (ADR-062 P1, slice 3). The process runs with --permission-prompt-tool stdio:
+// whenever Claude would ask its user for permission it sends a can_use_tool control request on its stream instead,
+// and waits, for as long as it takes, for the answer. Nobody watches a terminal for a hosted session, so the service
+// answers:
+//   - in a guarded turn (a delivered task, or any turn while the sticky guard holds) the guard hook has already
+//     run. An action it allowed without asking is allowed here too, so a delivered task does not stall on a prompt
+//     nobody would see. Self-protected files, background work and questions are refused. The rest goes to the owner.
+//   - in the owner's own turn every prompt goes to the owner's approvals (ADR-052): phone, portal or email, with the
+//     same grants that cover guarded actions.
+// The turn waits while the owner decides. The wait ends when they answer, when the turn is no longer the running one
+// (interrupted, cancelled, past its deadline), or after hostedPermitHold.
+
+// hostedPermitHold is the longest a permission prompt waits for the owner.
+var hostedPermitHold = 30 * time.Minute
+
+// hostedPermitPoll is how often a waiting prompt checks the owner's answer.
+var hostedPermitPoll = 2 * time.Second
+
+// canUseTool is the part of Claude's can_use_tool control request the service reads.
+type canUseTool struct {
+	Request struct {
+		Subtype   string         `json:"subtype"`
+		ToolName  string         `json:"tool_name"`
+		Input     map[string]any `json:"input"`
+		ToolUseID string         `json:"tool_use_id"`
+	} `json:"request"`
+}
+
+// hostedPermitRequest is one permission prompt, with what the service knew about the turn when it came.
+type hostedPermitRequest struct {
+	session string // the hosted session id
+	project string // its folder
+	tool    string
+	input   map[string]any
+	guarded bool   // the guard applied to the turn
+	request string // the delivered request the guard is for, if any
+	strict  bool
+	turnID  string // the running turn's id, "" when none was running
+	// running reports whether that turn is still the one running in the same process.
+	running func() bool
+}
+
+func permitAllow(input map[string]any) map[string]any {
+	if input == nil {
+		input = map[string]any{}
+	}
+	return map[string]any{"behavior": "allow", "updatedInput": input}
+}
+
+func permitDeny(message string) map[string]any {
+	return map[string]any{"behavior": "deny", "message": message}
+}
+
+// hostedControlRequest answers a hosted Claude's control request. Only can_use_tool is answered; anything else is refused,
+// so Claude falls back to its own behaviour for it.
+func (rt *Runtime) hostedControlRequest(ctx context.Context, h *hostedHost, e *hostedEntry, self *hostedSelf, subtype string, raw json.RawMessage) (any, error) {
+	if subtype != "can_use_tool" {
+		return nil, errors.New("Share2Us does not answer " + subtype + " requests for a hosted session")
+	}
+	var in canUseTool
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return permitDeny("Share2Us could not read this permission request, so it is refused."), nil
+	}
+	h.mu.Lock()
+	sess, project, strict := self.sess, e.rec.Project, h.strict
+	sessionID := e.rec.SessionID
+	h.mu.Unlock()
+	// Fails closed: with no process to ask, the prompt is treated as a guarded turn's.
+	p := hostedPermitRequest{session: sessionID, project: project, tool: in.Request.ToolName, input: in.Request.Input,
+		strict: strict, guarded: true, running: func() bool { return false }}
+	if sess != nil {
+		t, guarded := sess.Guard()
+		p.guarded, p.request = guarded, t.Owner.RequestID
+		if p.request == "" && t.Owner.Inherited != nil {
+			p.request = t.Owner.Inherited.RequestID
+		}
+		if cur, ok := sess.Current(); ok {
+			p.turnID = cur.ID
+			p.running = func() bool {
+				now, ok := sess.Current()
+				return ok && now.ID == cur.ID
+			}
+		}
+	}
+	return rt.hostedPermit(ctx, p), nil
+}
+
+// hostedPermit decides one permission prompt; see the comment at the top of this file.
+func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[string]any {
+	if p.tool == "AskUserQuestion" {
+		return permitDeny("Share2Us: nobody can answer questions in this hosted session. Decide yourself with what you know, or end your turn and say what you need.")
+	}
+	if p.guarded {
+		if LaunchesBackgroundWork(p.tool, p.input) {
+			return permitDeny("Share2Us: a delivered task cannot start background work or schedule later work; run it in the foreground.")
+		}
+		if SelfProtected(p.project, p.tool, p.input) {
+			return permitDeny("Share2Us: a delivered task cannot change this; it protects the machine owner's settings.")
+		}
+		if deny, _ := HookDecision(p.project, p.tool, p.input, p.strict); !deny {
+			// The guard allows it for a delivered task: the owner's policy already answered.
+			return permitAllow(p.input)
+		}
+	}
+	text := ActionText(p.tool, p.input)
+	reason := "Your hosted Claude session asked to use this tool."
+	if p.guarded {
+		reason = "A delivered task in your hosted Claude session asked to use this tool."
+	}
+	resp := rt.approvalCheck(ctx, map[string]string{"session": p.session, "tool": p.tool, "text": text, "reason": reason})
+	var check struct{ Decision, ID, Display, Error string }
+	if json.Unmarshal(resp.Data, &check) != nil {
+		return permitDeny("Share2Us could not ask the owner of this machine, so this is refused.")
+	}
+	switch check.Decision {
+	case "allow":
+		return permitAllow(p.input)
+	case "pending":
+	default:
+		msg := "Share2Us could not ask the owner of this machine for approval, so this is refused."
+		if check.Error != "" {
+			msg = "Share2Us could not ask the owner of this machine for approval (" + strings.TrimSuffix(check.Error, ".") + "), so this is refused."
+		}
+		return permitDeny(msg)
+	}
+	timer := time.NewTimer(hostedPermitHold)
+	defer timer.Stop()
+	tick := time.NewTicker(hostedPermitPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			// Claude withdrew the request, or the session ended: the answer is not read.
+			return permitDeny("Share2Us: this permission request was withdrawn.")
+		case <-timer.C:
+			return permitDeny("Share2Us: the owner of this machine was asked (phone, portal and email) to allow `" + check.Display +
+				"` but has not answered. Don't try it another way: finish what you can, say it is waiting for the owner's approval, and end your turn.")
+		case <-tick.C:
+			if p.turnID != "" && !p.running() {
+				return permitDeny("Share2Us: the turn that asked for this has ended.")
+			}
+			st := rt.approvalStatusOp(ctx, check.ID)
+			var s struct{ Status, Note string }
+			if json.Unmarshal(st.Data, &s) != nil {
+				continue
+			}
+			note := ""
+			if n := strings.TrimSpace(s.Note); n != "" {
+				note = " The owner's note: " + n
+			}
+			switch s.Status {
+			case "approved":
+				return permitAllow(p.input)
+			case "denied":
+				return permitDeny("Share2Us: the owner of this machine declined `" + check.Display + "`." + note +
+					" Don't try it another way; finish what you can without it and say what you couldn't do.")
+			case "expired", "used":
+				return permitDeny("Share2Us: the owner's approval for `" + check.Display + "` expired before it was used.")
+			}
+		}
+	}
+}
