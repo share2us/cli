@@ -125,7 +125,7 @@ func (rt *Runtime) runRequestOp(ctx context.Context, args map[string]string) dae
 	if utf8.RuneCountInString(reason) > runMaxReason {
 		return daemonctl.Response{Err: fmt.Sprintf("the reason is at most %d characters", runMaxReason)}
 	}
-	if res, err := clicore.ScanBytesForSecrets([]byte(command+"\n"+reason), clicore.SecretScanOptions{}); err != nil || res.HasHighConfidenceSecret() {
+	if res, err := scanSecrets([]byte(command + "\n" + reason)); err != nil || res.HasHighConfidenceSecret() {
 		return daemonctl.Response{Err: "refused: the command or reason looks like it contains a secret; your owner reads it in a browser and an email"}
 	}
 	list, _ := LoadBindings()

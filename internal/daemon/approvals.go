@@ -268,12 +268,23 @@ func maskWord(w string) (string, bool) {
 	return m[1] + m[2] + "[secret]" + m[4], true
 }
 
+// secretScanMu serializes the secret scanner: cli-core's is not safe for concurrent use, and approval checks run
+// concurrently (hooks of parallel tool calls, a hosted session's permission prompts).
+var secretScanMu sync.Mutex
+
+// scanSecrets is clicore.ScanBytesForSecrets, one call at a time (see secretScanMu). Every daemon scan goes through it.
+func scanSecrets(b []byte) (clicore.SecretScanResult, error) {
+	secretScanMu.Lock()
+	defer secretScanMu.Unlock()
+	return clicore.ScanBytesForSecrets(b, clicore.SecretScanOptions{})
+}
+
 // hasSecret fails closed: text the scanner can't read (a NUL byte, invalid UTF-8, an error) counts as a secret.
 func hasSecret(s string) bool {
 	if s == "" {
 		return false
 	}
-	res, err := clicore.ScanBytesForSecrets([]byte(s), clicore.SecretScanOptions{})
+	res, err := scanSecrets([]byte(s))
 	return err != nil || res.Skipped || res.Truncated || len(res.Findings) > 0
 }
 
@@ -471,12 +482,21 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 	if !ok {
 		return jsonResp(map[string]string{"decision": "deny"})
 	}
-	requestID := rt.hub().activeRequest(session)
+	requestID := ""
 	s := rt.approvals()
-	s.mu.Lock()
-	if requestID == "" {
-		requestID = s.headless[session]
+	if explicit, ok := args["for_request"]; ok {
+		// The caller knows whose turn asked (a hosted session): "" is the owner's own turn, never a delivered request
+		// that happens to be settling.
+		requestID = explicit
+	} else {
+		requestID = rt.hub().activeRequest(session)
+		s.mu.Lock()
+		if requestID == "" {
+			requestID = s.headless[session]
+		}
+		s.mu.Unlock()
 	}
+	s.mu.Lock()
 	sender := s.senders[requestID]
 	s.mu.Unlock()
 	display, why := actionDisplay(text)
@@ -490,16 +510,40 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 	if err != nil {
 		return jsonResp(map[string]string{"decision": "deny", "error": err.Error()})
 	}
+	if !created {
+		// The server reuses a pending approval for the same action. A hosted prompt (explicit for_request) joins only
+		// its own turn's: one filed for another request or for the owner's own turn would be credited to the wrong
+		// turn. The guard hook keeps joining across requests as before (a task resent as a new request joins its
+		// earlier, parked ask), but an ask for a delivered request and one for no request never share an approval:
+		// the owner approving one did not mean the other, and the request's own task would never be continued.
+		st, gerr := ac.GetApproval(ctx, id)
+		_, explicit := args["for_request"]
+		switch {
+		case gerr != nil && explicit:
+			return jsonResp(map[string]string{"decision": "deny", "error": "the owner's earlier ask for the same action could not be checked"})
+		case gerr != nil:
+			// The hook joins as before: it holds, and parks the ask if the owner does not answer in time.
+		case explicit && st.RequestID != requestID, !explicit && (requestID == "") != (st.RequestID == ""):
+			return jsonResp(map[string]string{"decision": "deny", "error": approvalTakenError})
+		}
+	}
 	if created && requestID != "" {
 		_ = client.AgentReportResult(ctx, requestID, "running",
 			"Waiting for the target's owner to allow `"+display+"` (asked by email and in the Share2Us portal).")
 	}
 	if created {
 		// The owner may be at this machine: tell them here too.
-		rt.notify("Share2Us: approval needed", "An agent task wants to run "+display+". Approve or decline: "+url)
+		what := "An agent task wants to run "
+		if requestID == "" && args["owner_turn"] == "1" {
+			what = "Your hosted Claude session wants to run "
+		}
+		rt.notify("Share2Us: approval needed", what+display+". Approve or decline: "+url)
 	}
 	return jsonResp(map[string]string{"decision": "pending", "id": id, "url": url, "display": display, "agent": b.AgentID, "request": requestID})
 }
+
+// approvalTakenError is approvalCheck's refusal when the same action already waits for the owner for another turn.
+const approvalTakenError = "the same action is already waiting for the owner's answer for another turn; try it again once that is answered"
 
 // approvalStatusOp polls one request; a fresh approval refreshes grants, and a once-approval
 // is used up here so it can't run twice.
@@ -514,7 +558,12 @@ func (rt *Runtime) approvalStatusOp(ctx context.Context, id string) daemonctl.Re
 	}
 	if st.Status == "approved" {
 		rt.forgetGrants()
-		if st.Scope == "once" && !st.Consumed {
+		if st.Scope == "once" {
+			// One run per once-approval: the server may hand the same approval to several identical asks, and only
+			// the one whose consume succeeds runs.
+			if st.Consumed {
+				return jsonResp(map[string]string{"status": "used"})
+			}
 			if err := ac.ConsumeApproval(ctx, id); err != nil {
 				return jsonResp(map[string]string{"status": "used"})
 			}
@@ -582,9 +631,9 @@ func (rt *Runtime) checkParked(ctx context.Context, p parkedApproval) {
 	case "approved":
 		drop()
 		rt.forgetGrants()
-		if st.Scope == "once" && !st.Consumed {
-			if ac.ConsumeApproval(ctx, p.ID) != nil {
-				return
+		if st.Scope == "once" {
+			if st.Consumed || ac.ConsumeApproval(ctx, p.ID) != nil {
+				return // used by another ask of the same action: it must not run a second time here
 			}
 		}
 		requestID, err := ac.ContinueApproval(ctx, p.ID)

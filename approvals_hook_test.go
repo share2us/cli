@@ -13,6 +13,7 @@ import (
 )
 
 type fakeApprovalDaemon struct {
+	err      string // approval-check's error, with a deny
 	note     string
 	decision string
 	statuses []string
@@ -24,7 +25,7 @@ func (f *fakeApprovalDaemon) call(req daemonctl.Request) (daemonctl.Response, bo
 	var v any
 	switch req.Op {
 	case "approval-check":
-		v = map[string]string{"decision": f.decision, "id": "appr-1", "display": "ip -4 addr"}
+		v = map[string]string{"decision": f.decision, "id": "appr-1", "display": "ip -4 addr", "error": f.err}
 	case "approval-status":
 		st := "pending"
 		if len(f.statuses) > 0 {
@@ -64,5 +65,15 @@ func TestAskOwner(t *testing.T) {
 	}
 	if ok, why, _ := askOwner(in, "guard", approvalHold, (&fakeApprovalDaemon{decision: "deny"}).call, noSleep); ok || why != "guard" {
 		t.Fatalf("no binding: %v %q", ok, why)
+	}
+}
+
+// The hook tells the agent why when the same action already waits for the owner for another turn.
+func TestAskOwnerSaysWhenTheActionWaitsForAnotherTurn(t *testing.T) {
+	in := hookInput{SessionID: "s", ToolName: "Bash", ToolInput: map[string]any{"command": "git push"}}
+	d := &fakeApprovalDaemon{decision: "deny", err: "the same action is already waiting for the owner's answer for another turn; try it again once that is answered"}
+	ok, why, _ := askOwner(in, "guard", approvalHold, d.call, func(time.Duration) {})
+	if ok || !strings.Contains(why, "already waiting") {
+		t.Fatalf("ok=%v why=%q", ok, why)
 	}
 }
