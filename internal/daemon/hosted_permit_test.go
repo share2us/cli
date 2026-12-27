@@ -507,3 +507,25 @@ func TestTheHookDoesNotJoinAnotherTurnsApproval(t *testing.T) {
 		t.Fatalf("the hook joined the owner's approval: %s", resp.Data)
 	}
 }
+
+// The guard hook keeps its old joining: a task resent as a new request joins the approval its earlier request left
+// pending (an earlier request's, not one filed for no request).
+func TestAResentTaskStillJoinsItsEarlierApproval(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	if _, _, err := BindSessionInPane(project, "claude", "", "sess-r", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{notifier: NoopNotifier{}}
+	f := &permitApprovals{merge: true, status: "pending"}
+	rt.setApprovalBridge(f, nil, keyedDeps())
+	if _, _, _, err := f.CreateApproval(context.Background(), clicore.ApprovalRequest{RequestID: "req-x", CommandHash: ActionHash("Bash", "git push")}); err != nil {
+		t.Fatal(err)
+	}
+	release := rt.runningHeadless("sess-r", "req-y")
+	defer release()
+	resp := rt.approvalCheck(context.Background(), map[string]string{"session": "sess-r", "tool": "Bash", "text": "git push", "reason": "guard"})
+	if !strings.Contains(string(resp.Data), `"pending"`) {
+		t.Fatalf("a resent task could not join its earlier approval: %s", resp.Data)
+	}
+}

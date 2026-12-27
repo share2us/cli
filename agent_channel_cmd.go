@@ -437,7 +437,7 @@ func askOwner(in hookInput, reason string, hold time.Duration, call func(daemonc
 		return true, "", ""
 	case "pending":
 	default:
-		if strings.HasPrefix(check.Error, "not sent to the owner") {
+		if strings.HasPrefix(check.Error, "not sent to the owner") || strings.HasPrefix(check.Error, "the same action is already waiting") {
 			return false, reason + " (" + check.Error + ".)", ""
 		}
 		return false, reason, ""

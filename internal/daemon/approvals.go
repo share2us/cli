@@ -511,11 +511,15 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 		return jsonResp(map[string]string{"decision": "deny", "error": err.Error()})
 	}
 	if !created {
-		// The server reuses a pending approval for the same action. One filed for another request (or for the owner's
-		// own turn) is not this ask's: its answer would be credited to the wrong turn, and its page names the wrong one.
-		// This holds for the guard hook's asks too: a hosted prompt that stopped waiting leaves its approval pending.
-		if st, err := ac.GetApproval(ctx, id); err != nil || st.RequestID != requestID {
-			return jsonResp(map[string]string{"decision": "deny", "error": "the same action is already waiting for the owner's answer for another turn; try it again once that is answered"})
+		// The server reuses a pending approval for the same action. A hosted prompt (explicit for_request) joins only
+		// its own turn's: one filed for another request or for the owner's own turn would be credited to the wrong
+		// turn. The guard hook keeps joining as before (a resent task joins its earlier, parked ask), except that a
+		// delivered request never runs on an approval filed for no request: that is the owner's own hosted turn's ask,
+		// left pending when it stopped waiting, and the owner approving it did not mean this task.
+		st, gerr := ac.GetApproval(ctx, id)
+		_, explicit := args["for_request"]
+		if (explicit && (gerr != nil || st.RequestID != requestID)) || (!explicit && requestID != "" && (gerr != nil || st.RequestID == "")) {
+			return jsonResp(map[string]string{"decision": "deny", "error": approvalTakenError})
 		}
 	}
 	if created && requestID != "" {
@@ -532,6 +536,9 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 	}
 	return jsonResp(map[string]string{"decision": "pending", "id": id, "url": url, "display": display, "agent": b.AgentID, "request": requestID})
 }
+
+// approvalTakenError is approvalCheck's refusal when the same action already waits for the owner for another turn.
+const approvalTakenError = "the same action is already waiting for the owner's answer for another turn; try it again once that is answered"
 
 // approvalStatusOp polls one request; a fresh approval refreshes grants, and a once-approval
 // is used up here so it can't run twice.
