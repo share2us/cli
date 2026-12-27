@@ -510,9 +510,10 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 	if err != nil {
 		return jsonResp(map[string]string{"decision": "deny", "error": err.Error()})
 	}
-	if _, explicit := args["for_request"]; explicit && !created {
+	if !created {
 		// The server reuses a pending approval for the same action. One filed for another request (or for the owner's
 		// own turn) is not this ask's: its answer would be credited to the wrong turn, and its page names the wrong one.
+		// This holds for the guard hook's asks too: a hosted prompt that stopped waiting leaves its approval pending.
 		if st, err := ac.GetApproval(ctx, id); err != nil || st.RequestID != requestID {
 			return jsonResp(map[string]string{"decision": "deny", "error": "the same action is already waiting for the owner's answer for another turn; try it again once that is answered"})
 		}

@@ -90,6 +90,12 @@ func (rt *Runtime) hostedControlRequest(ctx context.Context, h *hostedHost, e *h
 		if p.request == "" && t.Owner.Inherited != nil {
 			p.request = t.Owner.Inherited.RequestID
 		}
+		if p.request != "" && !rt.stillRunning(sessionID, p.request) {
+			// A turn Claude started by itself inherits the guard of the last turn that started, which may be a
+			// delivered request that has finished. Its approval must not reopen that request's reply: it is filed for
+			// no request (still guarded).
+			p.request = ""
+		}
 		if cur, ok := sess.Current(); ok {
 			p.turnID = cur.ID
 			p.running = func() bool {
@@ -180,4 +186,13 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 			}
 		}
 	}
+}
+
+// stillRunning reports whether requestID is the delivered request running headless in session (between its turn
+// starting and its hop settling).
+func (rt *Runtime) stillRunning(session, requestID string) bool {
+	s := rt.approvals()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.headless[session] == requestID
 }

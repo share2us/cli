@@ -461,3 +461,49 @@ func TestAUsedOnceApprovalIsNotAllowedAgain(t *testing.T) {
 		t.Fatal("no answer")
 	}
 }
+
+// A turn Claude starts by itself after a delivered request finished inherits that request's guard, but its prompt
+// must not reopen the finished request (its reply would turn back into "waiting").
+func TestAPromptAfterADeliveredRequestFinishedIsNotFiledUnderIt(t *testing.T) {
+	rt, h, id, f := permitRuntime(t)
+	h.mu.Lock()
+	h.sessions[id].proven = h.sessions[id].sess
+	h.mu.Unlock()
+	client := &fakeAgentClient{}
+	req := clicore.AgentRequest{ID: "req-done", Tool: "claude", TargetSessionID: id}
+	if !rt.deliverHosted(context.Background(), client, keyedDeps(), req, "x", "WAKE later", "laptop", 0) {
+		t.Fatal("not delivered")
+	}
+	waitUntil(t, "the request to finish", func() bool { return strings.Contains(client.last()[1], "WAKE later") })
+	waitUntil(t, "the wake-up turn's approval", func() bool { return len(f.asked()) == 1 })
+	if got := f.asked()[0]; got.RequestID != "" {
+		t.Fatalf("filed under the finished request %q", got.RequestID)
+	}
+	// The "waiting for the owner" progress goes through the approvals client.
+	if last := f.last(); last[0] == "running" || strings.Contains(last[1], "Waiting") {
+		t.Fatalf("the finished request's reply was reopened: %q", last)
+	}
+	f.set("denied", "")
+}
+
+// The guard hook's ask (no for_request) does not join a pending approval filed for another turn either.
+func TestTheHookDoesNotJoinAnotherTurnsApproval(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	if _, _, err := BindSessionInPane(project, "claude", "", "sess-h", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{notifier: NoopNotifier{}}
+	f := &permitApprovals{merge: true, status: "pending"}
+	rt.setApprovalBridge(f, nil, keyedDeps())
+	// A hosted prompt of the owner's own turn left its approval pending.
+	if _, _, _, err := f.CreateApproval(context.Background(), clicore.ApprovalRequest{CommandHash: ActionHash("Bash", "git push")}); err != nil {
+		t.Fatal(err)
+	}
+	release := rt.runningHeadless("sess-h", "req-r") // a delivered request now asks for the same action
+	defer release()
+	resp := rt.approvalCheck(context.Background(), map[string]string{"session": "sess-h", "tool": "Bash", "text": "git push", "reason": "guard"})
+	if !strings.Contains(string(resp.Data), `"deny"`) || !strings.Contains(string(resp.Data), "another turn") {
+		t.Fatalf("the hook joined the owner's approval: %s", resp.Data)
+	}
+}

@@ -92,6 +92,13 @@ func fakeHostedAgent() {
 			emit(map[string]any{"type": "result", "subtype": "success", "result": reply, "session_id": "fake",
 				"user_message_uuids": []string{uuid}})
 			emit(map[string]any{"type": "command_lifecycle", "command_uuid": uuid, "state": "completed"})
+			if strings.Contains(text, "WAKE") {
+				// Later, a turn of Claude's own (as when background work ends) asks for a permission.
+				time.Sleep(500 * time.Millisecond)
+				emit(map[string]any{"type": "system", "subtype": "init", "session_id": "fake"})
+				answer := fakePermissionPrompt(sc, emit, "Bash", "rm -rf wake")
+				emit(map[string]any{"type": "result", "subtype": "success", "result": "woke: " + answer, "session_id": "fake"})
+			}
 		}
 	}
 }
