@@ -1018,6 +1018,38 @@ func TestAHostedSessionIsAdvertisedAsLive(t *testing.T) {
 }
 
 // Once the service is stopping, a queued delivered request is not started (it stays parked for the next service).
+func TestARequestRefusedAtShutdownStaysParked(t *testing.T) {
+	useFakeHosted(t)
+	life, stop := context.WithCancel(context.Background())
+	rt := &Runtime{life: life}
+	h := rt.hostedSessions()
+	h.configure(t.Logf, true, false)
+	h.opsReady()
+	defer h.closeAll(2 * time.Second)
+	id, err := h.start(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.enqueue(id, hosted.Owner{Kind: hosted.OwnerLocal}, "SLOW mine", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the owner's turn", func() bool { _, s, ok := h.entry(id); _, busy := s.Current(); return ok && busy })
+	req := clicore.AgentRequest{ID: "req-c", Tool: "claude", TargetSessionID: id}
+	// Its wait has not seen the stop yet (its own context is still live) when the refused turn's result arrives:
+	// the order a shutdown can produce when both happen at once.
+	if !rt.deliverHosted(context.Background(), &fakeAgentClient{}, Deps{Logf: t.Logf}, req, "x", "at close", "", 0) {
+		t.Fatal("not delivered")
+	}
+	stop()
+	time.Sleep(1500 * time.Millisecond) // the owner's turn ends; the request's turn is refused
+	rt.parkMu.Lock()
+	started, parked := rt.started[req.ID], rt.parked[req.ID]
+	rt.parkMu.Unlock()
+	if started || !parked {
+		t.Fatalf("started=%v parked=%v: an unstarted request must stay parked for the next service", started, parked)
+	}
+}
+
 func TestNothingStartsOnceTheServiceIsStopping(t *testing.T) {
 	useFakeHosted(t)
 	prompts := filepath.Join(t.TempDir(), "prompts")
@@ -1037,16 +1069,19 @@ func TestNothingStartsOnceTheServiceIsStopping(t *testing.T) {
 	}
 	waitUntil(t, "the owner's turn", func() bool { _, s, ok := h.entry(id); _, busy := s.Current(); return ok && busy })
 	req := clicore.AgentRequest{ID: "req-x", Tool: "claude", TargetSessionID: id}
-	if !rt.deliverHosted(context.Background(), &fakeAgentClient{}, Deps{Logf: t.Logf}, req, "x", "after the stop", "", 0) {
+	if !rt.deliverHosted(ctx, &fakeAgentClient{}, Deps{Logf: t.Logf}, req, "x", "after the stop", "", 0) {
 		t.Fatal("not delivered")
 	}
 	cancel() // the service stops; the owner's turn ends before closeAll
 	time.Sleep(1500 * time.Millisecond)
 	rt.parkMu.Lock()
-	started := rt.started[req.ID]
+	started, parked := rt.started[req.ID], rt.parked[req.ID]
 	rt.parkMu.Unlock()
 	if started {
 		t.Fatal("a queued request started while the service was stopping")
+	}
+	if !parked {
+		t.Fatal("the request is no longer parked, so the next service would refuse its hand-back")
 	}
 	if raw, _ := os.ReadFile(prompts); strings.Contains(string(raw), "after the stop") {
 		t.Fatal("it reached Claude")

@@ -440,6 +440,13 @@ func (h *hostedHost) watch(e *hostedEntry, sess *hosted.Session) {
 	h.retryLocked(e, sess)
 }
 
+// shuttingDown reports whether the service is stopping: nothing more starts in any hosted session.
+func (h *hostedHost) shuttingDown() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closing || (h.life != nil && h.life.Err() != nil)
+}
+
 // stoppingLocked: nothing is restarted for e any more.
 func (h *hostedHost) stoppingLocked(e *hostedEntry) bool {
 	return e.stopped || h.closing || h.life.Err() != nil

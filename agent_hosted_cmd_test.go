@@ -168,8 +168,17 @@ func TestTheHostedCheckInIsRetried(t *testing.T) {
 	if !hostedCheckIn("s", call, func(time.Duration) {}) || calls != 3 {
 		t.Fatalf("checked in after %d calls", calls)
 	}
-	never := func(daemonctl.Request) (daemonctl.Response, bool) { return daemonctl.Response{}, false }
-	if hostedCheckIn("s", never, func(time.Duration) {}) {
+	var slept time.Duration
+	attempts := 0
+	counting := func(daemonctl.Request) (daemonctl.Response, bool) { attempts++; return daemonctl.Response{}, false }
+	if hostedCheckIn("s", counting, func(d time.Duration) { slept += d }) {
 		t.Fatal("reported a check-in nobody answered")
+	}
+	// Every attempt may take a full daemonctl deadline (400 ms); all of it must end before the hook's 30 s timeout.
+	if worst := slept + time.Duration(attempts)*400*time.Millisecond; worst >= 28*time.Second {
+		t.Fatalf("check-in may run %v, past the SessionStart hook's 30 s timeout", worst)
+	}
+	if attempts < 6 {
+		t.Fatalf("gave up after %d attempts", attempts)
 	}
 }

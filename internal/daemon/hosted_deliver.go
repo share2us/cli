@@ -122,6 +122,13 @@ func (d *hostedDelivery) await(ctx context.Context, turn hostedTurn, result <-ch
 	for {
 		select {
 		case r := <-result:
+			if (r.Subtype == hosted.NotStarted || r.Subtype == hosted.Exited) && !d.wasStarted() &&
+				(ctx.Err() != nil || h.shuttingDown()) {
+				// The service is stopping and this request never reached Claude: it stays parked, so the next service
+				// takes its hand-back and runs it then. Settling it here would mark it a replay and drop it.
+				d.rt.hostedSessions().forget(req.TargetSessionID, turn)
+				return
+			}
 			if r.Subtype == hosted.Exited && !d.wasStarted() && h.hosts(req.TargetSessionID) {
 				// Claude exited before this request reached it: it waits for the restart and is queued again.
 				d.rt.hostedSessions().forget(req.TargetSessionID, turn)

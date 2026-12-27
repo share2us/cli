@@ -283,18 +283,23 @@ func (a app) guardedToolUse(in hookInput, strict bool, request string, holder fu
 	fmt.Fprintln(a.stdout, hookDeny(reason))
 }
 
-// hostedPreToolUse is the guard of a session the daemon hosts (ADR-062). The daemon knows whose turn runs: the
-// owner's own turns are not guarded; a delivered task's turn, and every turn while its background work is open or
-// unreported, is. It fails closed: when the daemon cannot answer, nothing runs.
+// hostedCheckInBudget is how long hostedCheckIn keeps trying, in sleeps between attempts. With twelve attempts of
+// at most 400 ms each on top, it stays well inside the SessionStart hook's 30 s timeout (hostedSettings).
+const hostedCheckInBudget = 20 * time.Second
+
 // hostedCheckIn tells the service a hosted Claude's hooks are loaded, retrying (the service may be busy restoring
 // sessions) for up to about 20 seconds: deliveries to it wait for this.
 func hostedCheckIn(sessionID string, call func(daemonctl.Request) (daemonctl.Response, bool), sleep func(time.Duration)) bool {
-	wait := 200 * time.Millisecond
+	wait, slept := 200*time.Millisecond, time.Duration(0)
 	for i := 0; i < 12; i++ {
 		if resp, ok := call(daemonctl.Request{Op: "hosted-hook-ready", Args: map[string]string{"session": sessionID}}); ok && resp.OK {
 			return true
 		}
+		if i == 11 || slept+wait > hostedCheckInBudget {
+			break // no sleep after the last attempt
+		}
 		sleep(wait)
+		slept += wait
 		if wait < 3*time.Second {
 			wait *= 2
 		}
@@ -302,6 +307,9 @@ func hostedCheckIn(sessionID string, call func(daemonctl.Request) (daemonctl.Res
 	return false
 }
 
+// hostedPreToolUse is the guard of a session the daemon hosts (ADR-062). The daemon knows whose turn runs: the
+// owner's own turns are not guarded; a delivered task's turn, and every turn while its background work is open or
+// unreported, is. It fails closed: when the daemon cannot answer, nothing runs.
 func (a app) hostedPreToolUse(in hookInput, call func(daemonctl.Request) (daemonctl.Response, bool)) {
 	resp, ok := call(daemonctl.Request{Op: "hosted-guard", Args: map[string]string{"session": in.SessionID}})
 	if !ok || !resp.OK {
