@@ -96,9 +96,32 @@ func pressWindowEscape(ctx context.Context, session string) error {
 // through the window's own control socket. It reports whether a key was sent.
 func (rt *Runtime) pressEscape(ctx context.Context, session, zSession, zPane string) bool {
 	if zSession != "" && zPane != "" {
-		if rt.paneDriver().Key(ctx, zSession, zPane, "Esc") == nil {
+		z := rt.paneDriver()
+		if claudePaneLive(ctx, z, zSession, zPane) && z.Key(ctx, zSession, zPane, "Esc") == nil {
 			return true
 		}
 	}
 	return pressWindowEscape(ctx, session) == nil
+}
+
+// claudePaneLive checks the stored pane right before Esc is sent to it. zellij's send-keys exits 0 for a
+// pane id that no longer exists (v0.46.1), so success proves nothing and the window's own control socket
+// would never be tried; and on a held command pane Esc drops to a shell. Esc goes only to a live pane that
+// runs Claude. The screen is not required to show a turn: a missed interrupt is worse than an extra Esc.
+func claudePaneLive(ctx context.Context, z zellijDriver, zSession, zPane string) bool {
+	panes, err := z.Panes(ctx, zSession)
+	if err != nil {
+		return false
+	}
+	found := 0
+	for _, p := range panes {
+		if p.Plugin || p.paneID() != zPane {
+			continue
+		}
+		if p.Exited || p.Held || !isClaudePaneCommand(p.Command) {
+			return false
+		}
+		found++
+	}
+	return found == 1
 }

@@ -48,10 +48,14 @@ type zellijPaneInfo struct {
 	Command string `json:"pane_command"` // the foreground process now
 	// TerminalCommand is the argv the pane was LAUNCHED with (zellij 0.46 terminal_command); unlike
 	// Command it does not change while the pane runs, so it is what a launched pane is identified by.
-	TerminalCommand   string `json:"terminal_command"`
-	CWD               string `json:"pane_cwd"`
-	Exited            bool   `json:"exited"`
-	CursorCoordinates []int  `json:"cursor_coordinates_in_pane"`
+	TerminalCommand string `json:"terminal_command"`
+	CWD             string `json:"pane_cwd"`
+	Exited          bool   `json:"exited"`
+	// Held: a command pane paused waiting for the owner (exited, or not started yet). zellij sets exited only
+	// after the first run (v0.46.1: exited = is_held && !first_run), so a held pane is checked on its own: Enter
+	// there re-runs the command, Esc drops to a shell, Ctrl-c closes it.
+	Held              bool  `json:"is_held"`
+	CursorCoordinates []int `json:"cursor_coordinates_in_pane"`
 }
 
 func (p zellijPaneInfo) paneID() string { return strconv.Itoa(p.ID) }
@@ -201,6 +205,28 @@ func (z *systemZellij) ClosePane(ctx context.Context, session, pane string) erro
 	return err
 }
 
+// ScrollToBottom brings a pane back to its live screen (zellij action scroll-to-bottom --pane-id).
+func (z *systemZellij) ScrollToBottom(ctx context.Context, session, pane string) error {
+	_, err := z.run(ctx, "--session", session, "action", "scroll-to-bottom", "--pane-id", "terminal_"+pane)
+	return err
+}
+
+// paneScroller is implemented by a zellij driver that can scroll a pane to its live screen.
+type paneScroller interface {
+	ScrollToBottom(ctx context.Context, session, pane string) error
+}
+
+// toLiveScreen scrolls the pane down before its screen is judged. While a pane is scrolled up, zellij
+// holds back everything the program writes and shows the old rows (v0.46.1 tab/mod.rs handle_pty_bytes
+// buffers into pending_vte_events), so dump-screen would show a stale Claude, for example an idle input
+// while a turn runs. Done only right before Share2Us types into the window, which the owner sees anyway.
+// Best effort: the zellij call can time out and still land, and the next checks read the screen again.
+func toLiveScreen(ctx context.Context, z zellijDriver, pane resolvedZellijPane) {
+	if s, ok := z.(paneScroller); ok {
+		_ = s.ScrollToBottom(ctx, pane.Session, pane.Pane)
+	}
+}
+
 // RenamePane retitles one pane by id (zellij action rename-pane --pane-id). Used only for the
 // "[owner terminal open]" marker; callers ignore failures.
 func (z *systemZellij) RenamePane(ctx context.Context, session, pane, name string) error {
@@ -236,7 +262,7 @@ func resolveZellijPaneWith(ctx context.Context, z zellijDriver, binding Binding,
 			return resolvedZellijPane{}, fmt.Errorf("inspect zellij session %q: %w", zsession, err)
 		}
 		for _, pane := range panes {
-			if pane.Plugin || pane.Exited || pane.paneID() != binding.Zellij.Pane || !SameProject(pane.CWD, binding.Project) || !isClaudePaneCommand(pane.Command) {
+			if pane.Plugin || pane.Exited || pane.Held || pane.paneID() != binding.Zellij.Pane || !SameProject(pane.CWD, binding.Project) || !isClaudePaneCommand(pane.Command) {
 				continue
 			}
 			matches = append(matches, resolvedZellijPane{Session: zsession, Pane: pane.paneID(), TabName: pane.TabName})

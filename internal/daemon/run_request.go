@@ -329,6 +329,7 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 		log.Printf("agent run %s: pane identity: %v", id, err)
 		return runFailed, "the session's terminal pane could not be identified safely."
 	}
+	toLiveScreen(ctx, z, pane)
 	before, err := z.Dump(ctx, pane.Session, pane.Pane)
 	if err != nil {
 		log.Printf("agent run %s: busy: reading the window failed: %v", id, err)
@@ -357,10 +358,14 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 		return runFailed, "too many owner-approved commands this hour in this session."
 	}
 	typed := "! " + p.command
-	if err := z.Paste(ctx, pane.Session, pane.Pane, typed); err != nil {
-		return runFailed, "typing into the window failed."
-	}
+	// A paste error does not mean nothing was typed (zellij exits non-zero after 1 s while the queued paste
+	// still lands), so the input is read either way: Enter only on exactly the command, else it is cleared.
+	pasteErr := z.Paste(ctx, pane.Session, pane.Pane, typed)
 	if !waitForPastedRun(ctx, z, pane, p.command) {
+		if pasteErr != nil {
+			_ = clearClaudeInput(ctx, z, pane)
+			return runFailed, "typing into the window failed."
+		}
 		_ = clearClaudeInput(ctx, z, pane) // never press Enter on something that is not exactly the command
 		return runFailed, "the window did not take the command exactly, so nothing was run."
 	}

@@ -62,6 +62,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		deps.logf("agent-bridge: zellij pane unavailable for %s: %v", req.ID, err)
 		return false
 	}
+	toLiveScreen(ctx, z, pane)
 	before, err := z.Dump(ctx, pane.Session, pane.Pane)
 	if err != nil {
 		return false
@@ -171,14 +172,17 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		}
 	}
 	if err := z.Paste(ctx, pane.Session, pane.Pane, visible); err != nil {
-		if stash != "" {
-			rt.putBackDraft(ctx, z, pane, req, stash)
-		}
-		rt.hub().withdraw(req.TargetSessionID, req.ID)
-		_ = EndTypedGuard(req.TargetSessionID, req.ID)
-		// The paste failed and is retried from the wait, as before. It stays started: part of it may have reached
-		// the input, so after a restart a copy is refused rather than typed again.
-		return false
+		// An error does not mean nothing was typed: every zellij action gives up after 1 s and exits non-zero
+		// while the queued paste still lands (zellij v0.46.1 route.rs ACTION_COMPLETION_TIMEOUT). Pasting again
+		// or typing the draft back now could double the prompt or merge it with the draft, so the hop is
+		// watched like an unconfirmed paste: Enter only if the input holds exactly this prompt, and back to
+		// the wait (with the draft typed back) if it stays empty.
+		deps.logf("agent-bridge: paste for %s reported an error (it may still have landed): %v", req.ID, err)
+		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
+			unverifiedPaste{visible: visible, allowEnter: true, draft: stash, current: func() (resolvedZellijPane, error) {
+				return resolveZellijPaneWith(ctx, z, binding, session, processPane)
+			}})
+		return true
 	}
 	rt.notify("Share2Us", fmt.Sprintf("A prompt reached your open %s input (%d/%d typed deliveries this hour)", req.Tool, count, typedDeliveryCap))
 	if !waitForPastedClaudeInput(ctx, z, pane, visible) {
@@ -186,7 +190,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		// keep the guard active: the pasted remote text may still be submitted
 		// manually, and it must not run with the window's unrestricted policy.
 		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
-			unverifiedPaste{visible: visible, allowEnter: true, current: func() (resolvedZellijPane, error) {
+			unverifiedPaste{visible: visible, allowEnter: true, draft: stash, current: func() (resolvedZellijPane, error) {
 				return resolveZellijPaneWith(ctx, z, binding, session, processPane)
 			}})
 		return true
@@ -197,7 +201,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	current, err := resolveZellijPaneWith(ctx, z, binding, session, processPane)
 	if err != nil || current != pane {
 		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
-			unverifiedPaste{visible: visible, allowEnter: true, current: func() (resolvedZellijPane, error) {
+			unverifiedPaste{visible: visible, allowEnter: true, draft: stash, current: func() (resolvedZellijPane, error) {
 				return resolveZellijPaneWith(ctx, z, binding, session, processPane)
 			}})
 		return true
@@ -221,7 +225,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		// error. Retrying could run the same hop twice, so enter the same guarded
 		// uncertain state and never paste this request again (nor press Enter again).
 		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
-			unverifiedPaste{visible: visible})
+			unverifiedPaste{visible: visible, draft: stash})
 		return true
 	}
 	if stash != "" {
@@ -428,6 +432,10 @@ type unverifiedPaste struct {
 	allowEnter bool
 	// current re-resolves the pane right before Enter (the owner may have quit Claude).
 	current func() (resolvedZellijPane, error)
+	// draft is the owner's text set aside for this prompt ("" when none). It is typed back once the input is
+	// empty again (after our Enter, or when the text never arrived); if the hop ends another way it stays in
+	// its stash file and the owner is told where.
+	draft string
 }
 
 // watchUnverifiedPaste owns a hop after Paste succeeded but safe submission could not be
@@ -453,6 +461,15 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		// cleared input then means the turn ran, not that the owner discarded our text).
 		checks, unclean, entered, pressed, stuckReported := 0, 0, !u.allowEnter, false, false
 		approvals := approvalWatch{}
+		draft := u.draft
+		// keepDraft: the hop ends with the draft still set aside; it stays in its stash file.
+		keepDraft := func() {
+			if draft != "" {
+				rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and was not put back. It is saved in "+draftStashPath(req.TargetSessionID)+".")
+				draft = ""
+			}
+		}
+		defer keepDraft()
 		next := func() time.Duration {
 			if checks < len(recheck) {
 				return recheck[checks]
@@ -521,6 +538,10 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 						if rt.paneDriver().Enter(ctx, pane.Session, pane.Pane) == nil {
 							pressed = true
 							deps.logf("agent-bridge: typed inject %s submitted after re-check", req.ID)
+							if draft != "" {
+								rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft) // as on the verified path
+								draft = ""
+							}
 						}
 					case !pressed && !state.Busy && state.InputEmpty:
 						// The owner cleared the unsubmitted text (or, after an uncertain
@@ -528,6 +549,11 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 						// ordinary wait/retry path.
 						rt.hub().withdraw(req.TargetSessionID, req.ID)
 						_ = EndTypedGuard(req.TargetSessionID, req.ID)
+						if draft != "" && u.allowEnter {
+							// Our text never arrived (or was cleared): the input is the owner's again.
+							rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft)
+							draft = ""
+						}
 						rt.holdInject(ctx, client, runner, deps, req, shown, prompt, senderName, cwd)
 						return
 					case !entered && !state.Busy && !state.InputEmpty:

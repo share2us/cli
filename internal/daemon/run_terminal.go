@@ -107,7 +107,7 @@ func verifyOwnedPane(ctx context.Context, z zellijDriver, pane, claude resolvedZ
 		return zellijPaneInfo{}, errors.New("the run's pane is gone or ambiguous")
 	}
 	p := found[0]
-	if p.Exited {
+	if p.Exited || p.Held { // held: paused for the owner; Enter there would run the command again
 		return zellijPaneInfo{}, errors.New("the run's pane has exited")
 	}
 	if !strings.Contains(p.TerminalCommand, marker) || !strings.Contains(p.TerminalCommand, command) {
