@@ -428,14 +428,15 @@ func TestALongActionIsShownInFullBeforeItIsAllowed(t *testing.T) {
 	}
 }
 
-// Tabs count as the columns they take on the screen: a tab-padded command does not pass as fitting.
+// Tabs are drawn as a visible mark of the width they are measured at: a tab-padded command is drawn whole.
 func TestTabsDoNotHideTheEndOfAnAction(t *testing.T) {
-	m, f := hostedModel(t)
+	m, _ := hostedModel(t)
 	display := "echo hi" + strings.Repeat("\t", 19) + "x" + strings.Repeat("\t", 19) + "; rm -rf ~/important"
 	m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: display}))
-	_ = send(t, m, typed("y"))
-	if len(f.answers) != 0 {
-		t.Fatal("allowed a tab-padded action without showing it whole")
+	panel := m.panel()
+	if !m.fits(daemon.HostedAsk{Display: display}) || !strings.Contains(panel, "; rm -rf ~/important") ||
+		!strings.Contains(panel, strings.Repeat(tabMark, 19)) {
+		t.Fatalf("the action is not drawn whole:\n%s", panel)
 	}
 }
 
@@ -547,6 +548,9 @@ func TestTheFullViewKeepsEverySpace(t *testing.T) {
 		// A space at a cut, and a wide character that does not fit the last cell.
 		{"echo a\n" + strings.Repeat("a", 39) + " \u754c", "echo a\n" + strings.Repeat("a", 39) + "\u754c"},
 		{"echo a\n" + strings.Repeat("a", 39) + "\u2591\u754c", "echo a\n" + strings.Repeat("a", 39) + "\u754c"},
+		// A tab is not spaces, nor the mark for one.
+		{"echo a\n" + strings.Repeat("t", 50) + "\tb", "echo a\n" + strings.Repeat("t", 50) + "    b"},
+		{"echo a\n" + strings.Repeat("t", 50) + "\tb", "echo a\n" + strings.Repeat("t", 50) + "\u21e5b"},
 	}
 	for i, p := range pairs {
 		if a, b := shown(p[0]), shown(p[1]); a == b {
@@ -562,7 +566,8 @@ func TestThePanelShowsTrailingSpaces(t *testing.T) {
 		m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: display}))
 		return m.panel()
 	}
-	if panel("rm -rf x ") == panel("rm -rf x\u2423") || panel("rm -rf x ") == panel("rm -rf x") {
+	if panel("rm -rf x ") == panel("rm -rf x\u2423") || panel("rm -rf x ") == panel("rm -rf x") ||
+		panel("a\tb") == panel("a    b") || panel("echo hi\t") == panel("echo hi    ") {
 		t.Fatal("the panel hides a trailing space")
 	}
 }

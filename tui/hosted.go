@@ -696,7 +696,7 @@ func actionText(s string) string {
 	// The screen's own marks, written in the action itself, are spelled out first (the service already spells out a
 	// literal "<U+...>", so these cannot be confused with text either).
 	s = markEscaper.Replace(clean(s))
-	lines := strings.Split(strings.ReplaceAll(s, "\t", "    "), "\n")
+	lines := strings.Split(strings.ReplaceAll(s, "\t", tabMark), "\n")
 	for i, l := range lines {
 		// Spaces at the end of a line cannot be seen: mark each one.
 		body := strings.TrimRight(l, " ")
@@ -714,7 +714,10 @@ const continued = "\u21aa "
 // filler fills the cell a wide character left empty at the end of a cut row: it would otherwise look like a space.
 const filler = "\u2591"
 
-var markEscaper = strings.NewReplacer(trailingSpace, "<U+2423>", "\u21aa", "<U+21AA>", filler, "<U+2591>")
+// tabMark is how a tab is drawn: one visible cell, so a tab never looks like spaces (and measures what it draws).
+const tabMark = "\u21e5"
+
+var markEscaper = strings.NewReplacer(trailingSpace, "<U+2423>", "\u21aa", "<U+21AA>", filler, "<U+2591>", tabMark, "<U+21E5>")
 
 // hardWrap cuts each line of an action at exactly the width, keeping every space, and starts each continued row
 // with a marker, so two different actions never look the same (word wrapping drops the space it breaks at).
