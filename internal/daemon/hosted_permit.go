@@ -173,7 +173,9 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 			case "denied":
 				return permitDeny("Share2Us: the owner of this machine declined `" + check.Display + "`." + note +
 					" Don't try it another way; finish what you can without it and say what you couldn't do.")
-			case "expired", "used":
+			case "used":
+				return permitDeny("Share2Us: the owner allowed `" + check.Display + "` once, and another call already used it. Ask again if it is still needed.")
+			case "expired":
 				return permitDeny("Share2Us: the owner's approval for `" + check.Display + "` expired before it was used.")
 			}
 		}

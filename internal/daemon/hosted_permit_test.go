@@ -6,6 +6,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -24,11 +25,19 @@ type permitApprovals struct {
 	created []clicore.ApprovalRequest
 	status  string
 	note    string
+	scope   string // "command" when empty
+	// Like the server: an identical pending ask (same command hash) gets the pending approval back, not a new one.
+	merge     bool
+	consumed  bool
+	continued int
 }
 
 func (f *permitApprovals) CreateApproval(_ context.Context, in clicore.ApprovalRequest) (string, string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.merge && len(f.created) > 0 && f.created[0].CommandHash == in.CommandHash && f.status != "denied" {
+		return "appr-p", "https://portal.example/approvals/appr-p/", false, nil
+	}
 	f.created = append(f.created, in)
 	return "appr-p", "https://portal.example/approvals/appr-p/", true, nil
 }
@@ -36,12 +45,33 @@ func (f *permitApprovals) CreateApproval(_ context.Context, in clicore.ApprovalR
 func (f *permitApprovals) GetApproval(context.Context, string) (clicore.ApprovalState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return clicore.ApprovalState{ID: "appr-p", Status: f.status, Scope: "command", Note: f.note}, nil
+	scope := f.scope
+	if scope == "" {
+		scope = "command"
+	}
+	st := clicore.ApprovalState{ID: "appr-p", Status: f.status, Scope: scope, Note: f.note, Consumed: f.consumed}
+	if len(f.created) > 0 {
+		st.RequestID = f.created[0].RequestID
+	}
+	return st, nil
 }
 
-func (f *permitApprovals) ConsumeApproval(context.Context, string) error { return nil }
+// ConsumeApproval is atomic, like the server's: only the first consume of an approval succeeds.
+func (f *permitApprovals) ConsumeApproval(context.Context, string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.consumed {
+		return errors.New("already used")
+	}
+	f.consumed = true
+	return nil
+}
+
 func (f *permitApprovals) ContinueApproval(context.Context, string) (string, error) {
-	return "", nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.continued++
+	return "req-parked", nil
 }
 func (f *permitApprovals) ListActionGrants(context.Context) ([]clicore.ActionGrant, error) {
 	return f.grants, nil
@@ -311,5 +341,123 @@ func TestAnAllowedPromptKeepsItsInputExact(t *testing.T) {
 	out, _ := json.Marshal(got)
 	if !strings.Contains(string(out), `"behavior":"allow"`) || !strings.Contains(string(out), "9007199254740993") {
 		t.Fatalf("answer: %s", out)
+	}
+}
+
+// Two identical prompts (parallel tool calls) share the server's one pending approval: a once-approval lets only one
+// of them run.
+func TestAOnceApprovalRunsOnlyOnce(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	old := hostedPermitPoll
+	hostedPermitPoll = 5 * time.Millisecond
+	defer func() { hostedPermitPoll = old }()
+	project := t.TempDir()
+	if _, _, err := BindSessionInPane(project, "claude", "", "sess-o", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{notifier: NoopNotifier{}}
+	f := &permitApprovals{merge: true, scope: "once", status: "pending"}
+	rt.setApprovalBridge(f, nil, keyedDeps())
+	ask := func() map[string]any {
+		return rt.hostedPermit(context.Background(), hostedPermitRequest{session: "sess-o", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}
+	answers := make(chan map[string]any, 2)
+	go func() { answers <- ask() }()
+	go func() { answers <- ask() }()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	time.Sleep(50 * time.Millisecond) // both wait on it
+	f.set("approved", "")
+	allowed := 0
+	for range 2 {
+		if (<-answers)["behavior"] == "allow" {
+			allowed++
+		}
+	}
+	if allowed != 1 {
+		t.Fatalf("a once-approval allowed %d calls", allowed)
+	}
+}
+
+// A pending approval the server hands back for another turn's ask is not this ask's.
+func TestAPendingApprovalOfAnotherTurnIsNotJoined(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	if _, _, err := BindSessionInPane(project, "claude", "", "sess-j", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{notifier: NoopNotifier{}}
+	f := &permitApprovals{merge: true, status: "pending"}
+	rt.setApprovalBridge(f, nil, keyedDeps())
+	input := map[string]any{"command": "rm -rf build"}
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		rt.hostedPermit(context.Background(), hostedPermitRequest{session: "sess-j", project: project, tool: "Bash", input: input,
+			guarded: true, request: "req-r", running: func() bool { return true }})
+	}()
+	defer func() { f.set("denied", ""); <-first }() // its wait ends before the next test changes the poll interval
+	waitUntil(t, "the delivered task's approval", func() bool { return len(f.asked()) == 1 })
+	answer := make(chan map[string]any, 1)
+	go func() {
+		answer <- rt.hostedPermit(context.Background(), hostedPermitRequest{session: "sess-j", project: project, tool: "Bash", input: input,
+			running: func() bool { return true }})
+	}()
+	var got map[string]any
+	select {
+	case got = <-answer:
+	case <-time.After(3 * time.Second):
+		f.set("denied", "")
+		t.Fatal("the owner's turn joined a delivered task's pending approval and waits on it")
+	}
+	if got["behavior"] != "deny" || !strings.Contains(got["message"].(string), "already waiting") {
+		t.Fatalf("the owner's turn joined a delivered task's approval: %v", got)
+	}
+}
+
+// A parked approval already used by another ask does not continue its task as approved.
+func TestAParkedOnceApprovalUsedElsewhereDoesNotContinue(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	rt := &Runtime{notifier: NoopNotifier{}}
+	f := &permitApprovals{status: "approved", scope: "once", consumed: true}
+	rt.setApprovalBridge(f, nil, keyedDeps())
+	rt.checkParked(context.Background(), parkedApproval{ID: "appr-p", Session: "sess-x", Since: time.Now()})
+	f.mu.Lock()
+	n := f.continued
+	f.mu.Unlock()
+	if n != 0 {
+		t.Fatal("a used once-approval continued a parked task")
+	}
+}
+
+// An approval the server says is approved but already used is not used again.
+func TestAUsedOnceApprovalIsNotAllowedAgain(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	old := hostedPermitPoll
+	hostedPermitPoll = 5 * time.Millisecond
+	defer func() { hostedPermitPoll = old }()
+	project := t.TempDir()
+	if _, _, err := BindSessionInPane(project, "claude", "", "sess-u", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{notifier: NoopNotifier{}}
+	f := &permitApprovals{status: "pending", scope: "once"}
+	rt.setApprovalBridge(f, nil, keyedDeps())
+	answer := make(chan map[string]any, 1)
+	go func() {
+		answer <- rt.hostedPermit(context.Background(), hostedPermitRequest{session: "sess-u", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	f.mu.Lock()
+	f.status, f.consumed = "approved", true // approved, and already used by another ask
+	f.mu.Unlock()
+	select {
+	case got := <-answer:
+		if got["behavior"] != "deny" || !strings.Contains(got["message"].(string), "already used") {
+			t.Fatalf("answer: %v", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no answer")
 	}
 }
