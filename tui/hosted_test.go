@@ -12,6 +12,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/share2us/cli/internal/daemon"
 	"github.com/share2us/cli/internal/hosted"
 )
@@ -464,5 +465,62 @@ func TestATallActionMustBeScrolledToItsEnd(t *testing.T) {
 	_ = send(t, m, typed("y"))
 	if len(f.answers) != 1 || !f.answers[0].allow {
 		t.Fatalf("answers: %+v", f.answers)
+	}
+}
+
+// In a window too small to draw the whole screen nothing can be answered, and the screen says why.
+func TestATooSmallWindowAnswersNothing(t *testing.T) {
+	for _, size := range []tea.WindowSizeMsg{{Width: 100, Height: 9}, {Width: 14, Height: 40}} {
+		m, f := hostedModel(t)
+		m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: "ls"}))
+		m = send(t, m, size)
+		if !strings.Contains(strings.Join(strings.Fields(m.View()), " "), "Make the window larger") {
+			t.Fatalf("%v: %s", size, m.View())
+		}
+		for _, k := range []string{"v", "y", "n"} {
+			m = send(t, m, typed(k))
+		}
+		m = send(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+		if len(f.answers) != 0 || len(f.prompts) != 0 {
+			t.Fatalf("%v: answers %+v prompts %v", size, f.answers, f.prompts)
+		}
+	}
+}
+
+// From the smallest size up, the screen is exactly as tall as the window, so the terminal drops none of it.
+func TestTheScreenFillsTheWindowExactly(t *testing.T) {
+	for _, size := range []tea.WindowSizeMsg{{Width: minWidth, Height: minHeight}, {Width: 100, Height: 30}} {
+		m, _ := hostedModel(t)
+		m = send(t, m, size)
+		var lines []hosted.Line
+		for i := range 80 {
+			lines = append(lines, hosted.Line{Kind: hosted.LineText, Text: fmt.Sprintf("line %d %s", i, strings.Repeat("w", 150))})
+		}
+		m = send(t, m, view(lines, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: "a\nb\nc\nd\ne\nf\ng"}))
+		out := m.View()
+		if n := strings.Count(out, "\n") + 1; n != size.Height {
+			t.Fatalf("%v: %d lines", size, n)
+		}
+		for i, l := range strings.Split(out, "\n") {
+			if w := lipgloss.Width(l); w > size.Width {
+				t.Fatalf("%v: line %d is %d wide", size, i, w)
+			}
+		}
+	}
+}
+
+// At every window height the screen is either drawn whole or refuses to work.
+func TestEveryHeightIsDrawnWholeOrRefused(t *testing.T) {
+	m, _ := hostedModel(t)
+	m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: "ls"}))
+	for h := 1; h <= 40; h++ {
+		m = send(t, m, tea.WindowSizeMsg{Width: 80, Height: h})
+		out := m.View()
+		if strings.Contains(out, "Make the window") {
+			continue
+		}
+		if n := strings.Count(out, "\n") + 1; n != h {
+			t.Fatalf("height %d: the screen is %d lines", h, n)
+		}
 	}
 }

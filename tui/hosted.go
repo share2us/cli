@@ -249,6 +249,13 @@ func (m HostedModel) currentAsk() (daemon.HostedAsk, bool) {
 }
 
 func (m HostedModel) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.tooSmall() {
+		// Not all of the screen is drawn: nothing may be answered or sent from what cannot be seen.
+		if s := k.String(); s == "ctrl+c" || s == "ctrl+d" {
+			return m, tea.Quit
+		}
+		return m, nil
+	}
 	if k.String() != "ctrl+g" {
 		m.confirmGC = false
 	}
@@ -480,6 +487,10 @@ func (m HostedModel) render() string {
 }
 
 func (m HostedModel) View() string {
+	if m.tooSmall() {
+		msg := fmt.Sprintf("Make the window larger (at least %dx%d) to use the session screen. Ctrl+C quits.", minWidth, minHeight)
+		return lipgloss.NewStyle().Width(max(m.width, 1)).Render(msg)
+	}
 	header := titleStyle.Render("Share2Us hosted session") + "  " + m.title()
 	if m.view.Guarded {
 		g := "  READ-ONLY"
@@ -640,6 +651,14 @@ func (m HostedModel) answerHint(keys string) string {
 	return keys
 }
 
+// The smallest terminal the screen draws whole in: below it the header, the conversation or the panel would be cut.
+const (
+	minWidth  = 40
+	minHeight = 16
+)
+
+func (m HostedModel) tooSmall() bool { return m.width < minWidth || m.height < minHeight }
+
 // lineAction is a conversation line holding a waiting action in full (shown with v).
 const lineAction = "action"
 
@@ -677,7 +696,8 @@ func actionText(s string) string { return strings.ReplaceAll(clean(s), "\t", "  
 
 // noteSeen records that the conversation has shown the waiting action's last line.
 func (m *HostedModel) noteSeen() {
-	if m.actionEnd > 0 && m.vp.YOffset+m.vp.Height >= m.actionEnd {
+	if m.actionEnd > 0 && !m.seenEnd && m.vp.YOffset+m.vp.Height >= m.actionEnd {
 		m.seenEnd = true
+		m.status = "The whole action was shown. y allows it, n declines."
 	}
 }
