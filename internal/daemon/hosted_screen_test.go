@@ -157,7 +157,8 @@ func TestADeliveredTasksPromptSkipsTheScreen(t *testing.T) {
 	h.mu.Unlock()
 	keepScreenOpen(t, h, id)
 	req := clicore.AgentRequest{ID: "req-s", Tool: "claude", TargetSessionID: id}
-	if !rt.deliverHosted(context.Background(), &fakeAgentClient{}, keyedDeps(), req, "x", "ASK Bash rm -rf build", "laptop", 0) {
+	client := &fakeAgentClient{}
+	if !rt.deliverHosted(context.Background(), client, keyedDeps(), req, "x", "ASK Bash rm -rf build", "laptop", 0) {
 		t.Fatal("not delivered")
 	}
 	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
@@ -165,6 +166,8 @@ func TestADeliveredTasksPromptSkipsTheScreen(t *testing.T) {
 		t.Fatalf("a delivered task asked on the screen: %+v", v.Asks)
 	}
 	f.set("denied", "")
+	// The delivered task reports before the test ends, so nothing still writes into the temporary folders.
+	waitUntil(t, "the refusal", func() bool { return strings.Contains(client.last()[1], "declined") })
 }
 
 // Claude's question is answered on the screen: the answers go back in the tool's input.
