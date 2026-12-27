@@ -4,15 +4,19 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/share2us/cli-core/daemonctl"
 	"github.com/share2us/cli/internal/daemon"
+	"github.com/share2us/cli/tui"
 )
 
 // agentHost: `s2u agent host [dir] [--name NAME]` starts a Claude session hosted by the background service (ADR-062)
@@ -72,6 +76,7 @@ func (a app) agentHost(args []string) int {
 func (a app) agentHosted(args []string) int {
 	usage := func() int {
 		fmt.Fprintf(a.stderr, "usage: %s agent hosted [list]\n", commandName)
+		fmt.Fprintf(a.stderr, "       %s agent hosted open [session]          work in a hosted session (this folder's by default)\n", commandName)
 		fmt.Fprintf(a.stderr, "       %s agent hosted stop <session>          end a hosted session (it is not resumed)\n", commandName)
 		fmt.Fprintf(a.stderr, "       %s agent hosted clear-guard <session>   end the read-only guard left by a delivered\n", commandName)
 		fmt.Fprintf(a.stderr, "                                                 task's finished background work\n")
@@ -81,6 +86,9 @@ func (a app) agentHosted(args []string) int {
 	}
 	if len(args) == 0 || args[0] == "list" {
 		return a.agentHostedList()
+	}
+	if args[0] == "open" {
+		return a.agentHostedOpen(args[1:])
 	}
 	if len(args) < 2 {
 		return usage()
@@ -203,4 +211,118 @@ func printableName(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// agentHostedOpen: `s2u agent hosted open [session]` shows the session screen. Without a session it opens the one
+// hosted for this folder, or the only one there is.
+func (a app) agentHostedOpen(args []string) int {
+	if !isTerminalWriter(a.stdout) || !isTerminalReader(a.input()) {
+		fmt.Fprintf(a.stderr, "The session screen needs a terminal. Use %s agent hosted prompt|interrupt from scripts.\n", commandName)
+		return 2
+	}
+	session := ""
+	if len(args) > 0 {
+		session = args[0]
+	}
+	if session == "" {
+		resp, ok := daemonctl.Call(daemonctl.Request{Op: "hosted-list"})
+		if !ok {
+			fmt.Fprintf(a.stderr, "The background service is not running (%s daemon start).\n", commandName)
+			return 1
+		}
+		var list []daemon.HostedInfo
+		if err := json.Unmarshal(resp.Data, &list); err != nil || !resp.OK {
+			fmt.Fprintf(a.stderr, "Could not read the hosted sessions.\n")
+			return 1
+		}
+		wd, _ := os.Getwd()
+		session = pickHostedSession(list, wd)
+		if session == "" {
+			if len(list) == 0 {
+				fmt.Fprintf(a.stderr, "No hosted sessions. Start one in a folder with: %s agent host\n", commandName)
+			} else {
+				fmt.Fprintf(a.stderr, "Several sessions are hosted and none for this folder; name one (see %s agent hosted list).\n", commandName)
+			}
+			return 1
+		}
+	}
+	if err := tui.RunHosted(context.Background(), daemonHostedClient{}, session, a.input(), a.stdout); err != nil {
+		fmt.Fprintf(a.stderr, "The session screen stopped: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(a.stdout, "Closed the screen. Claude keeps running in the hosted session %s.\n", session)
+	return 0
+}
+
+// pickHostedSession is the session hosted for dir, or the only running one.
+func pickHostedSession(list []daemon.HostedInfo, dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		for _, h := range list {
+			if filepath.Clean(h.Project) == filepath.Clean(abs) {
+				return h.SessionID
+			}
+		}
+	}
+	if len(list) == 1 {
+		return list[0].SessionID
+	}
+	return ""
+}
+
+// daemonHostedClient is the session screen's link to the background service.
+type daemonHostedClient struct{}
+
+func (daemonHostedClient) call(op string, args map[string]string) (daemonctl.Response, error) {
+	resp, ok := daemonctl.Call(daemonctl.Request{Op: op, Args: args})
+	if !ok {
+		return resp, errors.New("the background service is not running")
+	}
+	if !resp.OK {
+		if resp.Err != "" {
+			return resp, errors.New(resp.Err)
+		}
+		return resp, errors.New("refused")
+	}
+	return resp, nil
+}
+
+func (c daemonHostedClient) View(session, process string, after uint64) (daemon.HostedView, error) {
+	var v daemon.HostedView
+	resp, err := c.call("hosted-view", map[string]string{"session": session, "process": process, "after": strconv.FormatUint(after, 10)})
+	if err != nil {
+		return v, err
+	}
+	err = json.Unmarshal(resp.Data, &v)
+	return v, err
+}
+
+func (c daemonHostedClient) Prompt(session, text string) error {
+	_, err := c.call("hosted-prompt", map[string]string{"session": session, "text": text})
+	return err
+}
+
+func (c daemonHostedClient) Interrupt(session string) error {
+	_, err := c.call("hosted-interrupt", map[string]string{"session": session})
+	return err
+}
+
+func (c daemonHostedClient) ClearGuard(session string) error {
+	_, err := c.call("hosted-clear-guard", map[string]string{"session": session})
+	return err
+}
+
+func (c daemonHostedClient) Answer(session, id string, allow bool, answers map[string]string) error {
+	args := map[string]string{"session": session, "id": id, "decision": "deny"}
+	if allow {
+		args["decision"] = "allow"
+	}
+	if answers != nil {
+		raw, err := json.Marshal(answers)
+		if err != nil {
+			return err
+		}
+		args["answers"] = string(raw)
+	}
+	_, err := c.call("hosted-answer", args)
+	return err
 }

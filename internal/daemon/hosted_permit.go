@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"time"
 )
@@ -109,8 +110,15 @@ func (rt *Runtime) hostedControlRequest(ctx context.Context, h *hostedHost, e *h
 
 // hostedPermit decides one permission prompt; see the comment at the top of this file.
 func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[string]any {
+	if !p.guarded {
+		// The owner's own turn, with a session screen open: asked there (slice 4). If the screen goes away before an
+		// answer, it goes to the owner's approvals below.
+		if answer, decided := rt.askOnScreen(ctx, p); decided {
+			return answer
+		}
+	}
 	if p.tool == "AskUserQuestion" {
-		return permitDeny("Share2Us: nobody can answer questions in this hosted session. Decide yourself with what you know, or end your turn and say what you need.")
+		return permitDeny("Share2Us: nobody can answer questions in this hosted session now (no session screen is open, or this is a delivered task). Decide yourself with what you know, or end your turn and say what you need.")
 	}
 	if p.guarded {
 		if LaunchesBackgroundWork(p.tool, p.input) {
@@ -195,4 +203,77 @@ func (rt *Runtime) stillRunning(session, requestID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.headless[session] == requestID
+}
+
+// askOnScreen asks the owner on the session's screen, if one is open. decided is false when no screen is open, or the
+// screen went away before an answer: the caller then asks the owner's approvals instead.
+func (rt *Runtime) askOnScreen(ctx context.Context, p hostedPermitRequest) (map[string]any, bool) {
+	h := rt.hostedSessions()
+	if !h.screenOpen(p.session) {
+		return nil, false
+	}
+	a := HostedAsk{Kind: askPermission, Tool: p.tool, TurnID: p.turnID}
+	if p.tool == "AskUserQuestion" {
+		a.Kind = askQuestion
+		raw, err := json.Marshal(p.input["questions"])
+		var qs []struct {
+			Question string `json:"question"`
+		}
+		showable := err == nil && json.Unmarshal(raw, &qs) == nil && len(qs) > 0
+		for _, q := range qs {
+			showable = showable && strings.TrimSpace(q.Question) != ""
+		}
+		if !showable {
+			return nil, false // nothing the screen could show: refused as with no screen
+		}
+		a.Questions = raw
+	} else {
+		display, why := actionDisplay(ActionText(p.tool, p.input))
+		if why != "" {
+			return nil, false // an action the owner cannot see is not approved on the screen either (the approvals refuse it)
+		}
+		a.Display = display
+	}
+	la, drop := h.addAsk(p.session, a)
+	defer drop()
+	timer := time.NewTimer(hostedPermitHold)
+	defer timer.Stop()
+	tick := time.NewTicker(hostedPermitPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case ans := <-la.answer:
+			note := ""
+			if m := strings.TrimSpace(ans.message); m != "" {
+				note = " The owner's note: " + m
+			}
+			if a.Kind == askQuestion {
+				if !ans.allow || len(ans.answers) == 0 {
+					return permitDeny("Share2Us: the owner chose not to answer." + note + " Decide yourself with what you know."), true
+				}
+				updated := maps.Clone(p.input)
+				if updated == nil {
+					updated = map[string]any{}
+				}
+				updated["answers"] = ans.answers
+				return permitAllow(updated), true
+			}
+			if ans.allow {
+				return permitAllow(p.input), true
+			}
+			return permitDeny("Share2Us: the owner of this machine declined this on the session screen." + note +
+				" Don't try it another way; finish what you can without it and say what you couldn't do."), true
+		case <-ctx.Done():
+			return permitDeny("Share2Us: this permission request was withdrawn."), true
+		case <-timer.C:
+			return permitDeny("Share2Us: the owner did not answer on the session screen. Don't try it another way: finish what you can and end your turn."), true
+		case <-tick.C:
+			if p.turnID != "" && !p.running() {
+				return permitDeny("Share2Us: the turn that asked for this has ended."), true
+			}
+			if time.Since(h.lastViewed(p.session)) > hostedScreenGone {
+				return nil, false // the screen was closed: the owner's approvals take it from here
+			}
+		}
+	}
 }

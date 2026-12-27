@@ -94,6 +94,9 @@ type hostedHost struct {
 	readyOnce sync.Once
 	// permit answers a hosted Claude's control requests (permission prompts); set once, before any launch.
 	permit func(ctx context.Context, h *hostedHost, e *hostedEntry, self *hostedSelf, subtype string, raw json.RawMessage) (any, error)
+	// viewed is when a screen last polled each session; asks are the questions waiting on screens (hosted_screen.go).
+	viewed map[string]time.Time
+	asks   map[string]*localAsk
 }
 
 // hostedTurn names one turn of one Claude process. Turn ids restart at t1 in every process, so after a restart
@@ -837,6 +840,9 @@ func (rt *Runtime) hostedControl(req daemonctl.Request) daemonctl.Response {
 			}
 		}()
 		return daemonctl.Response{OK: true}
+	case "hosted-view", "hosted-answer":
+		resp, _ := h.screenControl(req)
+		return resp
 	case "hosted-guard":
 		guarded, request, ok := h.guard(id)
 		if !ok {
