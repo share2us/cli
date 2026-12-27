@@ -396,7 +396,7 @@ func (rt *Runtime) control() func(daemonctl.Request) daemonctl.Response {
 			// OK means a hop is running or waiting right now (restarting would
 			// kill the run, or drop the waiting hop).
 			return daemonctl.Response{OK: rt.hopRunning.Load() || rt.holding.Load() > 0 || rt.hostedSessions().busy()}
-		case "hosted-start", "hosted-list", "hosted-stop", "hosted-clear-guard", "hosted-prompt", "hosted-interrupt", "hosted-guard", "hosted-hook-ready":
+		case "hosted-start", "hosted-list", "hosted-stop", "hosted-clear-guard", "hosted-prompt", "hosted-interrupt", "hosted-guard", "hosted-hook-ready", "hosted-view", "hosted-answer":
 			return rt.hostedControl(req)
 		case "guards":
 			// Requests holding a session's delivered-request guard (`s2u agent guards`).

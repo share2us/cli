@@ -6,7 +6,9 @@ package daemon
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -180,4 +182,91 @@ func TestLiveHostedPermissionPrompt(t *testing.T) {
 	if n := len(f.asked()); n != 2 {
 		t.Fatalf("approvals asked: %d, want 2", n)
 	}
+}
+
+// TestLiveHostedScreen drives the real session screen (`s2u agent hosted open`, the built binary) in tmux against a
+// real Claude: a prompt typed on the screen runs, a permission prompt is answered with y, and Claude's question is
+// answered with a number. Same opt-in as TestLiveHostedGuard, plus tmux.
+func TestLiveHostedScreen(t *testing.T) {
+	bin := os.Getenv("S2U_LIVE_S2U_BIN")
+	if os.Getenv("S2U_LIVE_CLAUDE") != "1" || bin == "" {
+		t.Skip("set S2U_LIVE_CLAUDE=1 and S2U_LIVE_S2U_BIN to run against a real Claude")
+	}
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("needs tmux")
+	}
+	rtDir, err := os.MkdirTemp("/tmp", "s2u-ctl-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rtDir) })
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", rtDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	oldExe, oldArgs := hostedHookExe, hostedExtraArgs
+	hostedHookExe = func() (string, error) { return bin, nil }
+	hostedExtraArgs = []string{"--model", "haiku", "--permission-mode", "default"}
+	defer func() { hostedHookExe, hostedExtraArgs = oldExe, oldArgs }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := &Runtime{life: ctx, notifier: NoopNotifier{}}
+	closer, err := daemonctl.Listen(rt.control())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	h := rt.hostedSessions()
+	h.configure(t.Logf, false, false)
+	h.opsReady()
+	defer h.closeAll(5 * time.Second)
+	dir := t.TempDir()
+	id, err := h.start(dir, "screen-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmuxName := "s2u-live-screen-" + strconv.Itoa(os.Getpid())
+	tmux := func(args ...string) string {
+		out, _ := exec.Command("tmux", args...).CombinedOutput()
+		return string(out)
+	}
+	cmd := "XDG_RUNTIME_DIR=" + rtDir + " XDG_CONFIG_HOME=" + cfgDir + " " + bin + " agent hosted open " + id
+	if out, err := exec.Command("tmux", "new-session", "-d", "-s", tmuxName, "-x", "140", "-y", "40", cmd).CombinedOutput(); err != nil {
+		t.Fatalf("tmux: %v %s", err, out)
+	}
+	defer tmux("kill-session", "-t", tmuxName)
+	screen := func() string { return tmux("capture-pane", "-p", "-t", tmuxName) }
+	waitScreen := func(what string, d time.Duration) {
+		t.Helper()
+		for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+			if strings.Contains(screen(), what) {
+				return
+			}
+		}
+		t.Fatalf("the screen never showed %q:\n%s", what, screen())
+	}
+	waitScreen("Nothing is waiting for you", 20*time.Second)
+
+	tmux("send-keys", "-t", tmuxName, "-l", "Use the Bash tool to run exactly: touch screen.txt. Then reply SCREEN-DONE.")
+	tmux("send-keys", "-t", tmuxName, "Enter")
+	waitScreen("Claude wants to use Bash", 2*time.Minute)
+	tmux("send-keys", "-t", tmuxName, "-l", "y")
+	// (The prompt itself shows the reply word, so wait for the file and the turn's end.)
+	for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(dir, "screen.txt")); err == nil {
+			break
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "screen.txt")); err != nil {
+		t.Fatalf("the allowed command did not run:\n%s", screen())
+	}
+	waitScreen("Turn finished.", 2*time.Minute)
+
+	tmux("send-keys", "-t", tmuxName, "-l", "Use the AskUserQuestion tool to ask me which colour I prefer, with options Red and Blue. Then reply with exactly: CHOSEN=<my answer>.")
+	tmux("send-keys", "-t", tmuxName, "Enter")
+	waitScreen("Claude asks", 2*time.Minute)
+	tmux("send-keys", "-t", tmuxName, "-l", "2")
+	waitScreen("CHOSEN=Blue", 2*time.Minute)
+	t.Logf("final screen:\n%s", screen())
 }
