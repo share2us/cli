@@ -20,6 +20,7 @@ import (
 // permitApprovals is the approvals API for the permission-prompt tests (safe for the prompt's own goroutine).
 type permitApprovals struct {
 	fakeAgentClient
+	getErr  error // GetApproval fails with it
 	grants  []clicore.ActionGrant
 	mu      sync.Mutex
 	created []clicore.ApprovalRequest
@@ -45,6 +46,9 @@ func (f *permitApprovals) CreateApproval(_ context.Context, in clicore.ApprovalR
 func (f *permitApprovals) GetApproval(context.Context, string) (clicore.ApprovalState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.getErr != nil {
+		return clicore.ApprovalState{}, f.getErr
+	}
 	scope := f.scope
 	if scope == "" {
 		scope = "command"
@@ -527,5 +531,36 @@ func TestAResentTaskStillJoinsItsEarlierApproval(t *testing.T) {
 	resp := rt.approvalCheck(context.Background(), map[string]string{"session": "sess-r", "tool": "Bash", "text": "git push", "reason": "guard"})
 	if !strings.Contains(string(resp.Data), `"pending"`) {
 		t.Fatalf("a resent task could not join its earlier approval: %s", resp.Data)
+	}
+}
+
+// On the hook path, an ask for no request does not join a delivered request's pending approval either (the
+// request's task would never be continued), and a failed check joins as before instead of refusing.
+func TestTheHookSharesNoApprovalBetweenARequestAndNone(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	if _, _, err := BindSessionInPane(project, "claude", "", "sess-z", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{notifier: NoopNotifier{}}
+	f := &permitApprovals{merge: true, status: "pending"}
+	rt.setApprovalBridge(f, nil, keyedDeps())
+	if _, _, _, err := f.CreateApproval(context.Background(), clicore.ApprovalRequest{RequestID: "req-x", CommandHash: ActionHash("Bash", "git push")}); err != nil {
+		t.Fatal(err)
+	}
+	ask := func() string {
+		resp := rt.approvalCheck(context.Background(), map[string]string{"session": "sess-z", "tool": "Bash", "text": "git push", "reason": "guard"})
+		return string(resp.Data)
+	}
+	if got := ask(); !strings.Contains(got, "another turn") { // no request is running: the ask is for none
+		t.Fatalf("an ask for no request joined a delivered request's approval: %s", got)
+	}
+	f.mu.Lock()
+	f.getErr = errors.New("503")
+	f.mu.Unlock()
+	release := rt.runningHeadless("sess-z", "req-y")
+	defer release()
+	if got := ask(); !strings.Contains(got, `"pending"`) {
+		t.Fatalf("a failed check refused the hook's ask: %s", got)
 	}
 }

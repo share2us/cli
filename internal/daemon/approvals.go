@@ -513,12 +513,17 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 	if !created {
 		// The server reuses a pending approval for the same action. A hosted prompt (explicit for_request) joins only
 		// its own turn's: one filed for another request or for the owner's own turn would be credited to the wrong
-		// turn. The guard hook keeps joining as before (a resent task joins its earlier, parked ask), except that a
-		// delivered request never runs on an approval filed for no request: that is the owner's own hosted turn's ask,
-		// left pending when it stopped waiting, and the owner approving it did not mean this task.
+		// turn. The guard hook keeps joining across requests as before (a task resent as a new request joins its
+		// earlier, parked ask), but an ask for a delivered request and one for no request never share an approval:
+		// the owner approving one did not mean the other, and the request's own task would never be continued.
 		st, gerr := ac.GetApproval(ctx, id)
 		_, explicit := args["for_request"]
-		if (explicit && (gerr != nil || st.RequestID != requestID)) || (!explicit && requestID != "" && (gerr != nil || st.RequestID == "")) {
+		switch {
+		case gerr != nil && explicit:
+			return jsonResp(map[string]string{"decision": "deny", "error": "the owner's earlier ask for the same action could not be checked"})
+		case gerr != nil:
+			// The hook joins as before: it holds, and parks the ask if the owner does not answer in time.
+		case explicit && st.RequestID != requestID, !explicit && (requestID == "") != (st.RequestID == ""):
 			return jsonResp(map[string]string{"decision": "deny", "error": approvalTakenError})
 		}
 	}
