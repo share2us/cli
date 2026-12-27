@@ -93,8 +93,9 @@ type hostedViewMsg struct {
 }
 type hostedTickMsg struct{}
 type hostedDoneMsg struct {
-	what string
-	err  error
+	what  string
+	err   error
+	askID string // an answer to this ask
 }
 
 var (
@@ -159,6 +160,9 @@ func (m HostedModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case hostedDoneMsg:
 		if msg.err != nil {
 			m.err = msg.what + " failed: " + msg.err.Error()
+			if msg.askID != "" {
+				delete(m.answered, msg.askID) // not answered after all: show it again
+			}
 		} else {
 			m.err, m.status = "", msg.what+"."
 		}
@@ -174,6 +178,9 @@ func (m HostedModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // apply takes in one view from the service.
 func (m *HostedModel) apply(v daemon.HostedView) {
 	if v.Process != m.process && m.process != "" {
+		// A restarted Claude (or service) numbers its questions afresh: nothing from before applies.
+		m.clearAsk()
+		m.answered = nil
 		m.lines = append(m.lines, hosted.Line{Kind: hosted.LineNote, Text: "Claude was restarted; the conversation continues."})
 	}
 	if v.Gap {
@@ -376,7 +383,10 @@ func (m HostedModel) send(what string, allow bool, answers map[string]string) (t
 	}
 	m.answered[id] = true
 	m.clearAsk()
-	return m, m.do(what, func() error { return m.client.Answer(session, id, allow, answers) })
+	client := m.client
+	return m, func() tea.Msg {
+		return hostedDoneMsg{what: what, err: client.Answer(session, id, allow, answers), askID: id}
+	}
 }
 
 // choose records the answer to the question shown, and sends all answers after the last one.

@@ -5,6 +5,7 @@ package tui
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ type fakeHosted struct {
 	prompts     []string
 	interrupted int
 	cleared     int
+	answerErr   error
 	answers     []struct {
 		id      string
 		allow   bool
@@ -32,6 +34,9 @@ func (f *fakeHosted) Prompt(_, text string) error { f.prompts = append(f.prompts
 func (f *fakeHosted) Interrupt(string) error      { f.interrupted++; return nil }
 func (f *fakeHosted) ClearGuard(string) error     { f.cleared++; return nil }
 func (f *fakeHosted) Answer(_, id string, allow bool, answers map[string]string) error {
+	if f.answerErr != nil {
+		return f.answerErr
+	}
 	f.answers = append(f.answers, struct {
 		id      string
 		allow   bool
@@ -358,5 +363,37 @@ func TestTextThatAnswersNothingStartsAPrompt(t *testing.T) {
 	m = send(t, m, typed("yes please"))
 	if len(f.answers) != 0 || m.input.Value() != "yes please" {
 		t.Fatalf("answers %+v input %q", f.answers, m.input.Value())
+	}
+}
+
+// An answer that did not reach the service leaves the question to answer again.
+func TestAFailedAnswerShowsTheQuestionAgain(t *testing.T) {
+	m, f := hostedModel(t)
+	ask := daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: "x"}
+	m = send(t, m, view(nil, ask))
+	f.answerErr = errors.New("timeout")
+	m = send(t, m, typed("y"))
+	f.answerErr = nil
+	m = send(t, m, view(nil, ask))
+	if !strings.Contains(m.View(), "Claude wants to use Bash") {
+		t.Fatalf("the question did not come back:\n%s", m.View())
+	}
+	_ = send(t, m, typed("y"))
+	if len(f.answers) != 1 || !f.answers[0].allow {
+		t.Fatalf("answers: %+v", f.answers)
+	}
+}
+
+// A restarted Claude's question with a number used before is shown.
+func TestARestartedClaudesQuestionIsShown(t *testing.T) {
+	m, _ := hostedModel(t)
+	ask := daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: "x"}
+	m = send(t, m, view(nil, ask))
+	m = send(t, m, typed("y"))
+	v := view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Edit", Display: "y"})
+	v.v.Process = "p2"
+	m = send(t, m, v)
+	if !strings.Contains(m.View(), "Claude wants to use Edit") {
+		t.Fatalf("the new question was hidden:\n%s", m.View())
 	}
 }
