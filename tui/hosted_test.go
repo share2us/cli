@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/share2us/cli/internal/daemon"
@@ -42,6 +43,9 @@ func (f *fakeHosted) Answer(_, id string, allow bool, answers map[string]string)
 func hostedModel(t *testing.T) (HostedModel, *fakeHosted) {
 	t.Helper()
 	f := &fakeHosted{}
+	oldArm := askArm
+	askArm = 0
+	t.Cleanup(func() { askArm = oldArm })
 	m := NewHostedModel(f, "sess-1")
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	return next.(HostedModel), f
@@ -195,5 +199,65 @@ func TestNamesAndQuestionsStayOnOneLine(t *testing.T) {
 	m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "question", Questions: qs}))
 	if after := strings.Count(m.View(), "\n"); after != before {
 		t.Fatalf("the screen moved: %d lines, then %d", before, after)
+	}
+}
+
+// A question that arrives while the owner types a prompt does not take the keys: "yarn" does not allow it.
+func TestTypingAPromptDoesNotAnswerAQuestion(t *testing.T) {
+	m, f := hostedModel(t)
+	m = send(t, m, view(nil))
+	m = send(t, m, typed("ru"))
+	m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: "rm -rf /"}))
+	for _, r := range "n the tests, yes" {
+		m = send(t, m, typed(string(r)))
+	}
+	if len(f.answers) != 0 {
+		t.Fatalf("typing answered the question: %+v", f.answers)
+	}
+	if m.input.Value() != "run the tests, yes" {
+		t.Fatalf("input: %q", m.input.Value())
+	}
+	if !strings.Contains(m.View(), "to answer") {
+		t.Fatalf("no hint that the prompt box holds the keys:\n%s", m.View())
+	}
+	m = send(t, m, tea.KeyMsg{Type: tea.KeyEsc}) // clears the box, does not interrupt
+	_ = send(t, m, typed("y"))
+	if len(f.answers) != 1 || !f.answers[0].allow || f.interrupted != 0 {
+		t.Fatalf("answers %+v interrupted %d", f.answers, f.interrupted)
+	}
+}
+
+// A key pressed just as a question appears does not answer it.
+func TestANewQuestionIgnoresKeysAtFirst(t *testing.T) {
+	m, f := hostedModel(t)
+	askArm = time.Second
+	now := time.Unix(1000, 0)
+	oldNow := hostedNow
+	hostedNow = func() time.Time { return now }
+	t.Cleanup(func() { hostedNow = oldNow })
+	m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: "rm -rf /"}))
+	m = send(t, m, typed("y"))
+	if len(f.answers) != 0 {
+		t.Fatal("answered by a key pressed as the question appeared")
+	}
+	now = now.Add(time.Second)
+	m = send(t, m, tea.KeyMsg{Type: tea.KeyEsc}) // the stray y went into the prompt box
+	_ = send(t, m, typed("n"))
+	if len(f.answers) != 1 || f.answers[0].allow {
+		t.Fatalf("answers: %+v", f.answers)
+	}
+}
+
+// An answer being typed is dropped, not sent to Claude, when its question goes away.
+func TestATypedAnswerIsNotSentAsAPrompt(t *testing.T) {
+	m, f := hostedModel(t)
+	qs, _ := json.Marshal([]map[string]any{{"question": "Name?", "options": []map[string]string{{"label": "A"}}}})
+	m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "question", Questions: qs}))
+	m = send(t, m, typed("t"))
+	m = send(t, m, typed("my secret answer"))
+	m = send(t, m, view(nil)) // withdrawn
+	_ = send(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if len(f.prompts) != 0 || len(f.answers) != 0 {
+		t.Fatalf("prompts %v answers %+v", f.prompts, f.answers)
 	}
 }

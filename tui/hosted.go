@@ -37,6 +37,13 @@ var hostedPoll = 300 * time.Millisecond
 // moves when a question comes or goes.
 const panelRows = 6
 
+// askArm is how long a question shows before its answer keys work, so a key meant for the prompt box, pressed
+// as the question appears, does not answer it.
+var askArm = time.Second
+
+// hostedNow is the clock (tests move it).
+var hostedNow = time.Now
+
 // maxShownLines bounds the conversation the screen keeps.
 const maxShownLines = 3000
 
@@ -75,6 +82,7 @@ type HostedModel struct {
 	picked    map[int]bool
 	answers   map[string]string
 	typing    bool // the owner is typing an answer of their own into the input
+	askShown  time.Time
 	confirmGC bool // Ctrl+G pressed once: press again to clear the guard
 }
 
@@ -191,6 +199,7 @@ func (m *HostedModel) apply(v daemon.HostedView) {
 
 func (m *HostedModel) startAsk(a daemon.HostedAsk) {
 	m.askID, m.qIndex, m.picked, m.answers, m.typing = a.ID, 0, map[int]bool{}, map[string]string{}, false
+	m.askShown = hostedNow()
 	m.questions = nil
 	if a.Kind == "question" {
 		_ = json.Unmarshal(a.Questions, &m.questions)
@@ -198,6 +207,9 @@ func (m *HostedModel) startAsk(a daemon.HostedAsk) {
 }
 
 func (m *HostedModel) clearAsk() {
+	if m.typing {
+		m.input.SetValue("") // an answer of the owner's own is not a prompt for Claude
+	}
 	m.askID, m.questions, m.typing = "", nil, false
 	m.input.Placeholder = "Type a prompt for Claude and press Enter"
 }
@@ -238,7 +250,9 @@ func (m HostedModel) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		session := m.session
 		return m, m.do("Cleared read-only mode", func() error { return m.client.ClearGuard(session) })
 	}
-	if m.askID != "" && !m.typing {
+	// Keys answer a waiting question only while the prompt box is empty and once the question has shown for
+	// askArm: a prompt being typed when it arrives is not an answer.
+	if m.askID != "" && !m.typing && m.armed() {
 		if a, ok := m.currentAsk(); ok {
 			return m.answerKey(a, k)
 		}
@@ -249,6 +263,10 @@ func (m HostedModel) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.typing = false
 			m.input.SetValue("")
 			m.input.Placeholder = "Type a prompt for Claude and press Enter"
+			return m, nil
+		}
+		if m.input.Value() != "" {
+			m.input.SetValue("") // Esc clears a half-typed prompt before it interrupts anything
 			return m, nil
 		}
 		if m.view.Current == nil {
@@ -452,7 +470,7 @@ func (m HostedModel) panel() string {
 		for _, l := range shown {
 			rows = append(rows, "  "+l)
 		}
-		rows = append(rows, helpStyle.Render("y allow   n decline"))
+		rows = append(rows, helpStyle.Render(m.answerHint("y allow   n decline")))
 	case m.qIndex < len(m.questions):
 		q := m.questions[m.qIndex]
 		title := "Claude asks: " + oneLine(q.Question)
@@ -477,7 +495,7 @@ func (m HostedModel) panel() string {
 		if q.MultiSelect {
 			hint = "numbers pick   Enter confirms   t type your own answer   Esc skip"
 		}
-		rows = append(rows, helpStyle.Render(hint))
+		rows = append(rows, helpStyle.Render(m.answerHint(hint)))
 	}
 	// Exactly panelRows single lines, whatever the text holds.
 	flat := strings.Split(strings.Join(rows, "\n"), "\n")
@@ -495,7 +513,7 @@ func (m HostedModel) help() string {
 	if m.typing {
 		return "Enter send answer   Esc back   Ctrl+C quit"
 	}
-	return "Enter send   Esc interrupt   PgUp/PgDn scroll   Ctrl+G end read-only   Ctrl+C quit (Claude keeps running)"
+	return "Enter send   Esc clear or interrupt   PgUp/PgDn scroll   Ctrl+G end read-only   Ctrl+C quit (Claude keeps running)"
 }
 
 func firstLines(s string, n int) string {
@@ -530,3 +548,15 @@ func clean(s string) string {
 
 // oneLine is clean text on one line, for the header and the panel's fixed rows.
 func oneLine(s string) string { return strings.Join(strings.Fields(clean(s)), " ") }
+
+// armed: the waiting question's answer keys work now.
+func (m HostedModel) armed() bool {
+	return m.input.Value() == "" && hostedNow().Sub(m.askShown) >= askArm
+}
+
+func (m HostedModel) answerHint(keys string) string {
+	if m.input.Value() != "" && !m.typing {
+		return "Send or clear the prompt box (Enter or Esc) to answer"
+	}
+	return keys
+}

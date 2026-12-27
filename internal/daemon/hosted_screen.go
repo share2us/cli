@@ -133,10 +133,7 @@ func (h *hostedHost) view(session, process string, after uint64) (HostedView, bo
 		h.mu.Unlock()
 		return HostedView{}, false
 	}
-	if h.viewed == nil {
-		h.viewed = map[string]time.Time{}
-	}
-	h.viewed[session] = time.Now()
+	start := time.Now()
 	sess, launched := e.sess, e.launched
 	var asks []HostedAsk
 	for _, a := range h.asks {
@@ -154,6 +151,9 @@ func (h *hostedHost) view(session, process string, after uint64) (HostedView, bo
 	if v.Asks == nil {
 		v.Asks = []HostedAsk{}
 	}
+	// The screen counts as open only when it got its view in time: a view built too slowly misses the control
+	// deadline, the screen never sees it, and a question waiting on it would wait for nobody.
+	defer h.markViewed(session, start)
 	if sess == nil {
 		return v, true
 	}
@@ -200,4 +200,19 @@ func (h *hostedHost) screenControl(req daemonctl.Request) (daemonctl.Response, b
 		return daemonctl.Response{OK: true}, true
 	}
 	return daemonctl.Response{}, false
+}
+
+// hostedViewInTime is how long a view may take and still count as seen; the control deadline is 400 ms.
+var hostedViewInTime = 250 * time.Millisecond
+
+func (h *hostedHost) markViewed(session string, start time.Time) {
+	if time.Since(start) > hostedViewInTime {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.viewed == nil {
+		h.viewed = map[string]time.Time{}
+	}
+	h.viewed[session] = time.Now()
 }

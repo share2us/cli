@@ -208,3 +208,19 @@ func TestAnAnswerForAnotherSessionOrAGoneQuestionIsRefused(t *testing.T) {
 		t.Fatal("answered a question that is not waiting")
 	}
 }
+
+// A view built too slowly for the control deadline does not count the screen as open.
+func TestASlowViewDoesNotCountAsSeen(t *testing.T) {
+	_, h, id, _ := permitRuntime(t)
+	old := hostedViewInTime
+	hostedViewInTime = -1
+	h.view(id, "", 0)
+	hostedViewInTime = old
+	if h.screenOpen(id) {
+		t.Fatal("a view that missed the deadline counted as seen")
+	}
+	h.view(id, "", 0)
+	if !h.screenOpen(id) {
+		t.Fatal("a view in time did not count")
+	}
+}
