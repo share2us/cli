@@ -251,6 +251,7 @@ func TestLiveHostedScreen(t *testing.T) {
 	tmux("send-keys", "-t", tmuxName, "-l", "Use the Bash tool to run exactly: touch screen.txt. Then reply SCREEN-DONE.")
 	tmux("send-keys", "-t", tmuxName, "Enter")
 	waitScreen("Claude wants to use Bash", 2*time.Minute)
+	time.Sleep(1500 * time.Millisecond) // answer keys work once the question has shown for a second
 	tmux("send-keys", "-t", tmuxName, "-l", "y")
 	// (The prompt itself shows the reply word, so wait for the file and the turn's end.)
 	for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
@@ -266,6 +267,7 @@ func TestLiveHostedScreen(t *testing.T) {
 	tmux("send-keys", "-t", tmuxName, "-l", "Use the AskUserQuestion tool to ask me which colour I prefer, with options Red and Blue. Then reply with exactly: CHOSEN=<my answer>.")
 	tmux("send-keys", "-t", tmuxName, "Enter")
 	waitScreen("Claude asks", 2*time.Minute)
+	time.Sleep(1500 * time.Millisecond) // answer keys work once the question has shown for a second
 	tmux("send-keys", "-t", tmuxName, "-l", "2")
 	waitScreen("CHOSEN=Blue", 2*time.Minute)
 	t.Logf("final screen:\n%s", screen())

@@ -240,8 +240,15 @@ func TestANewQuestionIgnoresKeysAtFirst(t *testing.T) {
 	if len(f.answers) != 0 {
 		t.Fatal("answered by a key pressed as the question appeared")
 	}
+	if m.input.Value() != "" || !strings.Contains(m.View(), "keys work in a moment") {
+		t.Fatalf("the early key went into the prompt box (%q), or no hint:\n%s", m.input.Value(), m.View())
+	}
+	m = send(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = send(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if len(f.answers) != 0 || len(f.prompts) != 0 || f.interrupted != 0 {
+		t.Fatalf("early keys did something: answers %+v prompts %v interrupted %d", f.answers, f.prompts, f.interrupted)
+	}
 	now = now.Add(time.Second)
-	m = send(t, m, tea.KeyMsg{Type: tea.KeyEsc}) // the stray y went into the prompt box
 	_ = send(t, m, typed("n"))
 	if len(f.answers) != 1 || f.answers[0].allow {
 		t.Fatalf("answers: %+v", f.answers)
@@ -259,5 +266,43 @@ func TestATypedAnswerIsNotSentAsAPrompt(t *testing.T) {
 	_ = send(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if len(f.prompts) != 0 || len(f.answers) != 0 {
 		t.Fatalf("prompts %v answers %+v", f.prompts, f.answers)
+	}
+}
+
+// Each question of several gets its own look: a quick double press does not answer two.
+func TestEachQuestionIsArmedOnItsOwn(t *testing.T) {
+	m, f := hostedModel(t)
+	askArm = time.Second
+	now := time.Unix(1000, 0)
+	oldNow := hostedNow
+	hostedNow = func() time.Time { return now }
+	t.Cleanup(func() { hostedNow = oldNow })
+	qs, _ := json.Marshal([]map[string]any{
+		{"question": "First?", "options": []map[string]string{{"label": "A"}, {"label": "B"}}},
+		{"question": "Second?", "options": []map[string]string{{"label": "C"}, {"label": "D"}}},
+	})
+	m = send(t, m, view(nil, daemon.HostedAsk{ID: "q1", Kind: "question", Questions: qs}))
+	now = now.Add(time.Second)
+	m = send(t, m, typed("1"))
+	m = send(t, m, typed("1")) // at once: ignored
+	if len(f.answers) != 0 || m.qIndex != 1 {
+		t.Fatalf("the second question was answered by the same press: %+v qIndex %d", f.answers, m.qIndex)
+	}
+	now = now.Add(time.Second)
+	_ = send(t, m, typed("2"))
+	if len(f.answers) != 1 || f.answers[0].answers["First?"] != "A" || f.answers[0].answers["Second?"] != "D" {
+		t.Fatalf("answers: %+v", f.answers)
+	}
+}
+
+// Esc declines a permission, as the panel says.
+func TestEscDeclinesAPermission(t *testing.T) {
+	m, f := hostedModel(t)
+	v := view(nil, daemon.HostedAsk{ID: "q1", Kind: "permission", Tool: "Bash", Display: "x"})
+	v.v.Current = &hosted.Turn{ID: "t1"}
+	m = send(t, m, v)
+	_ = send(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	if len(f.answers) != 1 || f.answers[0].allow || f.interrupted != 0 {
+		t.Fatalf("answers %+v interrupted %d", f.answers, f.interrupted)
 	}
 }

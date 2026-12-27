@@ -252,8 +252,11 @@ func (m HostedModel) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	// Keys answer a waiting question only while the prompt box is empty and once the question has shown for
 	// askArm: a prompt being typed when it arrives is not an answer.
-	if m.askID != "" && !m.typing && m.armed() {
+	if m.askID != "" && !m.typing && m.input.Value() == "" {
 		if a, ok := m.currentAsk(); ok {
+			if !m.armed() {
+				return m, nil // the question just appeared: the key is meant for neither it nor the prompt box
+			}
 			return m.answerKey(a, k)
 		}
 	}
@@ -302,7 +305,7 @@ func (m HostedModel) answerKey(a daemon.HostedAsk, k tea.KeyMsg) (tea.Model, tea
 		case "y":
 			m.clearAsk()
 			return m, m.do("Allowed", func() error { return m.client.Answer(session, id, true, nil) })
-		case "n":
+		case "n", "esc":
 			m.clearAsk()
 			return m, m.do("Declined", func() error { return m.client.Answer(session, id, false, nil) })
 		}
@@ -354,6 +357,7 @@ func (m HostedModel) choose(answer string) (tea.Model, tea.Cmd) {
 	m.answers[m.questions[m.qIndex].Question] = answer
 	m.qIndex++
 	m.picked = map[int]bool{}
+	m.askShown = hostedNow() // the next question gets its own look before its keys work
 	if m.qIndex < len(m.questions) {
 		return m, nil
 	}
@@ -470,7 +474,7 @@ func (m HostedModel) panel() string {
 		for _, l := range shown {
 			rows = append(rows, "  "+l)
 		}
-		rows = append(rows, helpStyle.Render(m.answerHint("y allow   n decline")))
+		rows = append(rows, helpStyle.Render(m.answerHint("y allow   n or Esc decline")))
 	case m.qIndex < len(m.questions):
 		q := m.questions[m.qIndex]
 		title := "Claude asks: " + oneLine(q.Question)
@@ -557,6 +561,9 @@ func (m HostedModel) armed() bool {
 func (m HostedModel) answerHint(keys string) string {
 	if m.input.Value() != "" && !m.typing {
 		return "Send or clear the prompt box (Enter or Esc) to answer"
+	}
+	if !m.typing && hostedNow().Sub(m.askShown) < askArm {
+		return "Read the question; its keys work in a moment"
 	}
 	return keys
 }
