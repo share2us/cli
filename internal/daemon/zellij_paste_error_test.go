@@ -8,7 +8,6 @@ import (
 	"errors"
 	"os"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -128,12 +127,13 @@ func TestDeliveryScrollsThePaneToItsLiveScreenFirst(t *testing.T) {
 func TestEscapeOnlyReachesALiveClaudePane(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	for name, change := range map[string]func(p *zellijPaneInfo){
-		"live":     func(*zellijPaneInfo) {},
-		"gone":     func(p *zellijPaneInfo) { p.ID = 99 },
-		"held":     func(p *zellijPaneInfo) { p.Held = true },
-		"exited":   func(p *zellijPaneInfo) { p.Exited = true },
-		"a shell":  func(p *zellijPaneInfo) { p.Command = "zsh" },
-		"unlisted": func(*zellijPaneInfo) {}, // list-panes fails (zellij's 1 s timeout): Esc is still sent
+		"live":       func(*zellijPaneInfo) {},
+		"gone":       func(p *zellijPaneInfo) { p.ID = 99 },
+		"held":       func(p *zellijPaneInfo) { p.Held = true },
+		"exited":     func(p *zellijPaneInfo) { p.Exited = true },
+		"a shell":    func(p *zellijPaneInfo) { p.Command = "zsh" },
+		"unlisted":   func(*zellijPaneInfo) {},                   // list-panes fails (zellij's 1 s timeout): Esc is still sent
+		"no command": func(p *zellijPaneInfo) { p.Command = "" }, // zellij's 100 ms command lookup timed out
 	} {
 		runtime, z, _ := typedRuntime(t)
 		change(&z.panes["renamed"][0])
@@ -143,7 +143,7 @@ func TestEscapeOnlyReachesALiveClaudePane(t *testing.T) {
 		}
 		runtime.pressEscape(context.Background(), "win-1", session, "4")
 		want := 0
-		if name == "live" || name == "unlisted" {
+		if name == "live" || name == "unlisted" || name == "no command" {
 			want = 1
 		}
 		if n := escapes(z); n != want {
@@ -178,8 +178,8 @@ func TestLatePasteAfterAnErrorIsNotTypedTwice(t *testing.T) {
 	}
 }
 
-// A paste error on a pane that is gone is a real failure: the prompt goes straight back to the wait instead
-// of being watched until it expires.
+// A paste error on a pane that is gone is a real failure: once two reads in a row show the pane gone, the
+// guard is released and the prompt goes back to the wait instead of being watched until it expires.
 func TestPasteErrorOnAGonePaneGoesBackToTheWait(t *testing.T) {
 	fastPasteError(t)
 	runtime, z, dir := typedRuntime(t)
@@ -193,12 +193,39 @@ func TestPasteErrorOnAGonePaneGoesBackToTheWait(t *testing.T) {
 	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
 		signedReq(t, clicore.AgentRequest{ID: "req-gone", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
 	waitFor(t, func() bool { z.mu.Lock(); defer z.mu.Unlock(); return gone })
-	time.Sleep(50 * time.Millisecond)
+	waitFor(t, func() bool { return TypedGuardRequest("win-1") == "" })
 	cancel()
 	waitIdle(t, runtime)
-	for _, r := range c.reportsSnapshot() {
-		if strings.Contains(r[1], "could not be confirmed") {
-			t.Fatalf("a paste into a closed pane was watched as unconfirmed: %v", c.reportsSnapshot())
+}
+
+// A renamed tab, or zellij leaving out a pane's command or cwd under load, is not "the pane is gone".
+func TestPaneLookupGapsAreNotAGonePane(t *testing.T) {
+	was := resolvedZellijPane{Session: "s", Pane: "4", TabName: "old"}
+	if paneMovedOrGone(was, resolvedZellijPane{Session: "s", Pane: "4", TabName: "new"}, nil) {
+		t.Fatal("a renamed tab counted as a gone pane")
+	}
+	if !paneMovedOrGone(was, resolvedZellijPane{Session: "s", Pane: "5"}, nil) {
+		t.Fatal("another pane did not count as moved")
+	}
+	dir := t.TempDir()
+	binding := Binding{SessionID: "session-1", Project: dir, Tool: "claude", Zellij: &ZellijPane{Session: "s", Pane: "4"}}
+	session := DiscoveredSession{SessionID: "session-1", Project: dir, Tool: "claude", PID: 123, Live: true}
+	process := func(int) *ZellijPane { return &ZellijPane{Session: "s", Pane: "4"} }
+	for name, c := range map[string]struct {
+		pane zellijPaneInfo
+		gone bool
+	}{
+		"command left out":     {zellijPaneInfo{ID: 4, CWD: dir}, false},
+		"cwd left out":         {zellijPaneInfo{ID: 4, Command: "claude"}, false},
+		"held, no cwd":         {zellijPaneInfo{ID: 4, Command: "claude", Held: true}, true},
+		"exited, no cwd":       {zellijPaneInfo{ID: 4, Command: "claude", Exited: true}, true},
+		"a shell, no cwd":      {zellijPaneInfo{ID: 4, Command: "zsh"}, true},
+		"elsewhere, all shown": {zellijPaneInfo{ID: 4, CWD: "/elsewhere", Command: "claude"}, true},
+	} {
+		z := &fakeZellij{sessions: []string{"s"}, panes: map[string][]zellijPaneInfo{"s": {c.pane}}}
+		_, err := resolveZellijPaneWith(context.Background(), z, binding, session, process)
+		if err == nil || paneShownGone(err) != c.gone {
+			t.Errorf("%s: err=%v, shown gone=%v, want %v", name, err, paneShownGone(err), c.gone)
 		}
 	}
 }
@@ -292,5 +319,26 @@ func TestKeptDraftIsNotOverwrittenByTheNext(t *testing.T) {
 	}
 	if b, err := os.ReadFile(kept); err != nil || string(b) != "first draft" {
 		t.Fatalf("kept draft at %s = %q, %v", kept, b, err)
+	}
+}
+
+// A prompt refused by a late check (here: its sender cancelled it) does not scroll the owner's pane: the
+// pane is scrolled only once every check has passed.
+func TestRefusedPromptDoesNotScrollThePane(t *testing.T) {
+	fastPasteError(t)
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{}
+	c := &flipClient{fakeAgentClient: fakeAgentClient{reportNotify: make(chan struct{}, 64)}}
+	c.cancel.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-refused", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	waitIdle(t, runtime)
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if z.scrolls != 0 || len(z.pasted) != 0 {
+		t.Fatalf("scrolled %d times and typed %q for a cancelled prompt", z.scrolls, z.pasted)
 	}
 }

@@ -120,7 +120,8 @@ func claudePaneLive(ctx context.Context, z zellijDriver, zSession, zPane string)
 		if p.Plugin || p.paneID() != zPane {
 			continue
 		}
-		if p.Exited || p.Held || !isClaudePaneCommand(p.Command) {
+		// An empty command is zellij's own lookup timing out (100 ms): unknown, not "not Claude".
+		if p.Exited || p.Held || (p.Command != "" && !isClaudePaneCommand(p.Command)) {
 			return false
 		}
 		found++

@@ -260,6 +260,15 @@ var errPaneLookup = errors.New("zellij could not be asked")
 // paneShownGone: the pane lookup was answered and the pane is not there (or is not the same Claude).
 func paneShownGone(err error) bool { return err != nil && !errors.Is(err, errPaneLookup) }
 
+// paneMovedOrGone: a resolution (cur, err) shows that `was` is no longer this Claude's pane. A renamed tab
+// is the same pane; a lookup zellij could not answer proves nothing.
+func paneMovedOrGone(was, cur resolvedZellijPane, err error) bool {
+	if err != nil {
+		return paneShownGone(err)
+	}
+	return cur.Session != was.Session || cur.Pane != was.Pane
+}
+
 func resolveZellijPaneWith(ctx context.Context, z zellijDriver, binding Binding, session DiscoveredSession, processPane func(int) *ZellijPane) (resolvedZellijPane, error) {
 	if binding.Zellij == nil || session.PID <= 1 || binding.SessionID != session.SessionID || session.Tool != "claude" {
 		return resolvedZellijPane{}, errors.New("bound session has no live zellij identity")
@@ -273,7 +282,10 @@ func resolveZellijPaneWith(ctx context.Context, z zellijDriver, binding Binding,
 		return resolvedZellijPane{}, fmt.Errorf("%w: %v", errPaneLookup, err)
 	}
 	var matches []resolvedZellijPane
-	unsure := false // a pane with our id whose pane_cwd zellij left out (its 100 ms cwd lookup timed out)
+	// unsure: a live pane with our id that could be our Claude, but zellij left out its pane_cwd or pane_command
+	// (each has its own 100 ms lookup, dropped on timeout under load). Exited or held panes never count: their
+	// process is gone, so zellij cannot report a cwd for them.
+	unsure := false
 	for _, zsession := range sessions {
 		panes, err := z.Panes(ctx, zsession)
 		if err != nil {
@@ -282,7 +294,8 @@ func resolveZellijPaneWith(ctx context.Context, z zellijDriver, binding Binding,
 			return resolvedZellijPane{}, fmt.Errorf("inspect zellij session %q: %w: %v", zsession, errPaneLookup, err)
 		}
 		for _, pane := range panes {
-			if !pane.Plugin && pane.paneID() == binding.Zellij.Pane && pane.CWD == "" {
+			if !pane.Plugin && !pane.Exited && !pane.Held && pane.paneID() == binding.Zellij.Pane &&
+				(pane.CWD == "" || pane.Command == "") && (pane.Command == "" || isClaudePaneCommand(pane.Command)) {
 				unsure = true
 			}
 			if pane.Plugin || pane.Exited || pane.Held || pane.paneID() != binding.Zellij.Pane || !SameProject(pane.CWD, binding.Project) || !isClaudePaneCommand(pane.Command) {
@@ -292,7 +305,7 @@ func resolveZellijPaneWith(ctx context.Context, z zellijDriver, binding Binding,
 		}
 	}
 	if len(matches) == 0 && unsure {
-		return resolvedZellijPane{}, fmt.Errorf("%w: a pane's cwd was not reported", errPaneLookup)
+		return resolvedZellijPane{}, fmt.Errorf("%w: a pane's cwd or command was not reported", errPaneLookup)
 	}
 	if len(matches) != 1 {
 		return resolvedZellijPane{}, fmt.Errorf("zellij pane match is ambiguous: found %d", len(matches))

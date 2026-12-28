@@ -329,7 +329,6 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 		log.Printf("agent run %s: pane identity: %v", id, err)
 		return runFailed, "the session's terminal pane could not be identified safely."
 	}
-	toLiveScreen(ctx, z, pane)
 	before, err := z.Dump(ctx, pane.Session, pane.Pane)
 	if err != nil {
 		log.Printf("agent run %s: busy: reading the window failed: %v", id, err)
@@ -354,6 +353,12 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	var releaseOnce sync.Once
 	releaseGuard := func() { releaseOnce.Do(func() { _ = EndTypedGuard(p.session, guardID) }) }
 	defer releaseGuard()
+	// Scrolled to its live screen only now that the run is about to be typed, so busy retries do not pull the
+	// owner's view down every time; the live screen must still show the same idle, empty input.
+	if !liveScreenAgrees(ctx, z, pane, before) {
+		log.Printf("agent run %s: busy: the live screen differs from the one checked", id)
+		return runBusy, ""
+	}
 	if _, reason, err := rt.reserveRun(p.session); err != nil || reason != "" {
 		return runFailed, "too many owner-approved commands this hour in this session."
 	}

@@ -105,13 +105,6 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		rt.noteTypedBlock(req.ID, typedBlockReason(before))
 		return false
 	}
-	// Everything says type now: only at this point is the pane scrolled to its live screen (a scrolled-up pane
-	// shows frozen rows), so a waiting prompt does not pull the owner's view down on every poll. The live screen
-	// must say the same, or nothing is typed this time; the next poll judges the live screen.
-	if !liveScreenAgrees(ctx, z, pane, judged) {
-		rt.noteTypedBlock(req.ID, "the window changed while it was checked")
-		return false
-	}
 	strict := false
 	if cr, ok := runner.(ClaudeRunner); ok {
 		strict = cr.Strict
@@ -175,6 +168,17 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		rt.hopNotStarted(deps, req, newly)
 		return false // the hold path sees the cancel and drops it
 	}
+	// Every check says type now: only at this point is the pane scrolled to its live screen (a scrolled-up pane
+	// shows frozen rows), so a prompt held back by any check does not pull the owner's view down on every poll.
+	// The live screen must say the same, or nothing is typed this time and the next poll judges the live
+	// screen. (Its typed-delivery slot is spent, like any other late refusal; this is rare.)
+	if !liveScreenAgrees(ctx, z, pane, judged) {
+		rt.hub().withdraw(req.TargetSessionID, req.ID)
+		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		rt.noteTypedBlock(req.ID, "the window changed while it was checked")
+		rt.hopNotStarted(deps, req, newly)
+		return false
+	}
 	if stash != "" {
 		// Only now, with every other check passed, is the owner's draft taken out of the input.
 		if !clearClaudeInput(ctx, z, pane) {
@@ -191,19 +195,8 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		// while the queued paste still lands (zellij v0.46.1 route.rs ACTION_COMPLETION_TIMEOUT). Pasting again
 		// or typing the draft back now could double the prompt or merge it with the draft, so the hop is
 		// watched like an unconfirmed paste: Enter only if the input holds exactly this prompt, and back to
-		// the wait (with the draft typed back) if it stays empty.
+		// the wait if it stays empty (the draft typed back) or the pane is shown gone on two reads in a row.
 		deps.logf("agent-bridge: paste for %s reported an error (it may still have landed): %v", req.ID, err)
-		if cur, rerr := resolveZellijPaneWith(ctx, z, binding, session, processPane); paneShownGone(rerr) || (rerr == nil && cur != pane) {
-			// zellij answered and the pane is gone (a real failure, not a slow paste): nothing can land there.
-			// A lookup that itself failed (zellij busy, likely why the paste timed out) proves nothing: watched. Retried from the
-			// wait, as before; the draft cannot go back into a closed pane, so the owner is told where it is.
-			if stash != "" {
-				rt.putBackDraft(ctx, z, pane, req, stash)
-			}
-			rt.hub().withdraw(req.TargetSessionID, req.ID)
-			_ = EndTypedGuard(req.TargetSessionID, req.ID)
-			return false
-		}
 		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
 			unverifiedPaste{visible: visible, allowEnter: true, draft: stash, pasteErr: true, current: func() (resolvedZellijPane, error) {
 				return resolveZellijPaneWith(ctx, z, binding, session, processPane)
@@ -570,7 +563,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 					return
 				}
 				if u.pasteErr && !entered && u.current != nil {
-					if cur, cerr := u.current(); paneShownGone(cerr) || (cerr == nil && cur != pane) {
+					if cur, cerr := u.current(); paneMovedOrGone(pane, cur, cerr) {
 						if goneReads++; goneReads >= 2 {
 							backToWait(false) // the pane is gone: the draft cannot go back there (keepDraft tells the owner)
 							return
