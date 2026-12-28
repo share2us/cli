@@ -12,6 +12,10 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Security
+
+- A hosted Claude session (`s2u agent hosted`) always runs in Claude's default permission mode, so you are asked before it uses a tool. Before, it followed your own default mode, and with `auto`, `acceptEdits` or `bypassPermissions` nobody was asked.
+
 ## [20261228160818] - 2026-12-28
 
 ### Security
