@@ -12,6 +12,10 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Security
+
+- Secret checks fail closed everywhere text leaves this device: a run request, a consent request, `sharenet say`/`dm`, and a session reply sent back to the asker are refused or withheld when the scanner could not read the text in full (a NUL byte, invalid UTF-8, over its size limit, or a scanner error). Before, such text was passed on unscanned.
+
 ### Changed
 
 - Secret checks on an agent's tool calls run in parallel again instead of one at a time (cli-core v0.98.1 made the scanner safe for concurrent use).

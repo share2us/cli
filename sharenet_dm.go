@@ -35,7 +35,7 @@ func (a app) sharenetDM(ctx context.Context, client *clicore.Client, n clicore.S
 	}
 	// Never a credential in chat, even a private one: ask for it, and the person hands it
 	// over through the portal's secret box instead.
-	if res, err := clicore.ScanBytesForSecrets([]byte(text), clicore.SecretScanOptions{}); err == nil && len(res.Findings) > 0 {
+	if textMayHoldSecret(text, false) {
 		fmt.Fprintln(a.stderr, "Not sent: the message looks like it contains a secret (a key or token). Remove it and try again.")
 		return 1
 	}

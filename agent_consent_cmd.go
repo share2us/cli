@@ -169,8 +169,21 @@ func (a app) parseConsentRequest(args []string) (consentRequestArgs, error) {
 // consentHasSecret: the owner reads the request in a browser and an email, so a credential
 // must never be in it.
 func consentHasSecret(texts ...string) bool {
-	res, err := clicore.ScanBytesForSecrets([]byte(strings.Join(texts, "\n")), clicore.SecretScanOptions{})
-	return err == nil && res.HasHighConfidenceSecret()
+	return textMayHoldSecret(strings.Join(texts, "\n"), true)
+}
+
+// textMayHoldSecret scans text that is about to leave this device. It fails closed: a scan error, or text the scanner
+// skipped or only partly read (a NUL byte, invalid UTF-8, over its size limit), counts as a secret. highOnly counts
+// only high-confidence findings (texts an owner reads, where a false positive would block a harmless request).
+func textMayHoldSecret(text string, highOnly bool) bool {
+	res, err := clicore.ScanBytesForSecrets([]byte(text), clicore.SecretScanOptions{})
+	if err != nil || res.Skipped || res.Truncated {
+		return true
+	}
+	if highOnly {
+		return res.HasHighConfidenceSecret()
+	}
+	return len(res.Findings) > 0
 }
 
 func (a app) agentConsentRequest(ctx context.Context, args []string) int {
