@@ -14,6 +14,7 @@ import (
 	"time"
 
 	clicore "github.com/share2us/cli-core"
+	"github.com/share2us/cli-core/daemonctl"
 	"github.com/share2us/cli/internal/hosted"
 )
 
@@ -54,7 +55,7 @@ func (f *permitApprovals) withdrawn() []string {
 func (f *permitApprovals) CreateApproval(_ context.Context, in clicore.ApprovalRequest) (string, string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.merge && len(f.created) > 0 && f.created[0].CommandHash == in.CommandHash && f.status != "denied" {
+	if f.merge && len(f.created) > 0 && f.created[0].CommandHash == in.CommandHash && f.status != "denied" && f.status != "expired" {
 		return "appr-p", "https://portal.example/approvals/appr-p/", false, nil
 	}
 	f.created = append(f.created, in)
@@ -604,20 +605,10 @@ func TestTheHookSharesNoApprovalBetweenARequestAndNone(t *testing.T) {
 	}
 }
 
-// A request another ask joined (the same turn asking again) is not withdrawn: neither by the ask that joined it nor by
-// the one that filed it, since the other may still be waiting on it.
-func TestAnApprovalAnotherAskJoinedIsNotWithdrawn(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	old := hostedPermitPoll
-	hostedPermitPoll = 5 * time.Millisecond
-	defer func() { hostedPermitPoll = old }()
-	project := t.TempDir()
-	if _, _, err := BindSessionInPane(project, "claude", "", "sess-w", nil); err != nil {
-		t.Fatal(err)
-	}
-	rt := &Runtime{notifier: NoopNotifier{}}
-	f := &permitApprovals{merge: true, status: "pending"}
-	rt.setApprovalBridge(f, nil, keyedDeps())
+// Two prompts of a turn wait on one request (the second joined it): it is withdrawn only when the last of them stops,
+// whichever filed it.
+func TestAnApprovalIsWithdrawnWhenItsLastPromptStops(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
 	ask := func(ctx context.Context) map[string]any {
 		return rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
 			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
@@ -628,19 +619,91 @@ func TestAnApprovalAnotherAskJoinedIsNotWithdrawn(t *testing.T) {
 	go func() { first <- ask(filer) }()
 	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
 	joiner, stopJoiner := context.WithCancel(context.Background())
+	defer stopJoiner()
 	second := make(chan map[string]any, 1)
 	go func() { second <- ask(joiner) }()
-	time.Sleep(50 * time.Millisecond) // the second ask joined the pending approval
-	stopJoiner()
-	<-second
-	if w := f.withdrawn(); len(w) != 0 {
-		t.Fatalf("a prompt that joined the approval withdrew it: %q", w)
-	}
+	waitUntil(t, "the second prompt to join", func() bool { return rt.waitersOn("appr-p") == 2 })
 	stopFiler()
 	<-first
 	if w := f.withdrawn(); len(w) != 0 {
-		t.Fatalf("a request another ask joined was withdrawn: %q", w)
+		t.Fatalf("withdrawn while another prompt still waits on it: %q", w)
 	}
+	stopJoiner()
+	<-second
+	if w := f.withdrawn(); !slices.Equal(w, []string{"appr-p"}) {
+		t.Fatalf("the last prompt to stop did not withdraw it: %q", w)
+	}
+}
+
+// A request withdrawn under a prompt that joined it (it raced the filer's withdraw): that prompt asks the owner
+// again, once, instead of refusing as expired what nobody refused.
+func TestAPromptWhoseJoinedRequestWasWithdrawnAsksAgain(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	f.set("pending", "")
+	f.created = []clicore.ApprovalRequest{{CommandHash: ActionHash("Bash", "rm -rf build")}} // filed by a prompt now gone
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(context.Background(), hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the prompt to join", func() bool { return rt.waitersOn("appr-p") == 1 })
+	f.set("expired", "") // the filer withdrew it
+	waitUntil(t, "a new request", func() bool { return len(f.asked()) == 2 })
+	f.set("approved", "")
+	if got := <-done; got["behavior"] != "allow" {
+		t.Fatalf("answer after asking again: %v", got)
+	}
+}
+
+// A request the guard hook joined is left pending when the hosted prompt that filed it stops: the hook may park it
+// and continue its task on a late approval.
+func TestAnApprovalTheHookJoinedIsNotWithdrawn(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	// The hook asks for the same action (no for_request): the server hands it the pending request.
+	if d := statusOfDecision(rt.approvalCheck(context.Background(), map[string]string{"session": "sess-w", "tool": "Bash", "text": "rm -rf build"})); d != "pending" {
+		t.Fatalf("hook ask: %q", d)
+	}
+	stop()
+	<-done
+	if w := f.withdrawn(); len(w) != 0 {
+		t.Fatalf("a request the hook joined was withdrawn: %q", w)
+	}
+}
+
+func withdrawRuntime(t *testing.T) (*Runtime, string, *permitApprovals) {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	old := hostedPermitPoll
+	hostedPermitPoll = 5 * time.Millisecond
+	t.Cleanup(func() { hostedPermitPoll = old })
+	project := t.TempDir()
+	if _, _, err := BindSessionInPane(project, "claude", "", "sess-w", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{notifier: NoopNotifier{}}
+	f := &permitApprovals{merge: true, status: "pending"}
+	rt.setApprovalBridge(f, nil, keyedDeps())
+	return rt, project, f
+}
+
+func (rt *Runtime) waitersOn(id string) int {
+	s := rt.approvals()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.waiters[id]
+}
+
+func statusOfDecision(r daemonctl.Response) string {
+	var d struct{ Decision string }
+	_ = json.Unmarshal(r.Data, &d)
+	return d.Decision
 }
 
 // The owner approves just as the hold runs out (after the last look): the server will not withdraw an answered

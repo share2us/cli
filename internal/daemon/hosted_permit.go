@@ -55,6 +55,8 @@ type hostedPermitRequest struct {
 	turnID  string // the running turn's id, "" when none was running
 	// running reports whether that turn is still the one running in the same process.
 	running func() bool
+	// refiled: this prompt already asked again after a request it joined was withdrawn (it asks again only once).
+	refiled bool
 }
 
 func permitAllow(input map[string]any) map[string]any {
@@ -158,13 +160,18 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 		}
 		return permitDeny(msg)
 	}
-	// A prompt that stops waiting withdraws the request it filed: nothing would use a late answer, and the same action
-	// asked by a later turn would otherwise join it and be refused as taken by another turn. A request it joined
-	// belongs to the prompt that filed it.
-	// It reports whether the request was withdrawn (see withdrawApproval).
-	withdraw := func() bool {
-		return check.Created == "1" && rt.withdrawApproval(ctx, check.ID)
+	// Stopping without an answer withdraws the request if this is the last hosted prompt waiting on it (see
+	// leaveApproval); leave reports whether it was withdrawn. Any other way out only stops waiting.
+	left := false
+	leave := func(withdraw bool) bool {
+		if left {
+			return false
+		}
+		left = true
+		return rt.leaveApproval(ctx, check.ID, withdraw)
 	}
+	defer leave(false)
+	withdraw := func() bool { return leave(true) }
 	timer := time.NewTimer(hostedPermitHold)
 	defer timer.Stop()
 	tick := time.NewTicker(hostedPermitPoll)
@@ -208,6 +215,13 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 			case "used":
 				return permitDeny("Share2Us: the owner allowed `" + check.Display + "` once, and another call already used it. Ask again if it is still needed.")
 			case "expired":
+				if check.Created != "1" && !p.refiled {
+					// The request this prompt joined was withdrawn by the prompt that filed it (or ran out) while this
+					// one still waits: ask the owner again, once, instead of refusing what nobody refused.
+					leave(false)
+					p.refiled = true
+					return rt.hostedPermit(ctx, p)
+				}
 				return permitDeny("Share2Us: the owner's approval for `" + check.Display + "` expired before it was used.")
 			}
 		}

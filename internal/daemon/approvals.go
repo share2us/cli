@@ -42,18 +42,29 @@ type approvalCanceller interface {
 	CancelApproval(ctx context.Context, id string) error
 }
 
-// withdrawApproval is called by the ask that filed approval id when it stops waiting. Unless another ask joined it
-// (and may still be waiting on it), it tells the server the request is no longer needed, so the next ask for the same
-// action files a new request instead of joining this one. It reports whether the request was withdrawn: false when
-// another ask joined it, the server refused (already answered) or is older, or the client cannot cancel.
-func (rt *Runtime) withdrawApproval(ctx context.Context, id string) bool {
+// leaveApproval: a hosted prompt stops waiting on approval id. The last hosted prompt to leave one a hosted prompt
+// filed withdraws it when withdraw is set (it stopped without an answer): nothing would use a late answer, and the
+// same action asked by a later turn would otherwise join it and be refused as taken by another turn. A request the
+// guard hook joined is left pending, since the hook may park it and continue its task on a late approval. It reports
+// whether the request was withdrawn: false when others still wait, it was not a hosted prompt's, the server refused
+// (already answered) or is older, or the client cannot cancel.
+func (rt *Runtime) leaveApproval(ctx context.Context, id string, withdraw bool) bool {
 	s := rt.approvals()
 	s.mu.Lock()
-	joined := s.joined[id]
-	delete(s.joined, id) // only its filer withdraws, and it asks once
+	s.waiters[id]--
+	last := s.waiters[id] <= 0
+	ours := s.filed[id] && !s.hookJoined[id]
+	if last {
+		delete(s.waiters, id)
+		delete(s.filed, id)
+		delete(s.hookJoined, id)
+	}
 	s.mu.Unlock()
+	if !withdraw || !last || !ours || id == "" {
+		return false
+	}
 	ac, _, ok := rt.approvalAPI()
-	if joined || !ok || id == "" {
+	if !ok {
 		return false
 	}
 	c, ok := ac.(approvalCanceller)
@@ -376,9 +387,11 @@ type approvalState struct {
 	parked   map[string]parkedApproval
 	senders  map[string]string // request -> sender label, for the owner's email
 	headless map[string]string // session -> the request running headless in it (one at a time)
-	// joined: approvals another ask joined (the server handed the pending request back to it). Whoever filed one
-	// leaves it pending then, since the other ask may still be waiting on it.
-	joined map[string]bool
+	// Hosted prompts waiting on an approval (see leaveApproval): how many wait on each, which ones a hosted prompt
+	// filed, and which of those the guard hook joined.
+	waiters    map[string]int
+	filed      map[string]bool
+	hookJoined map[string]bool
 	// The bridge's client, runners and deps, for continuations started by the watcher.
 	client  AgentClient
 	runners map[string]AgentRunner
@@ -387,7 +400,8 @@ type approvalState struct {
 
 func (rt *Runtime) approvals() *approvalState {
 	rt.approvalsOnce.Do(func() {
-		rt.approvalsState = &approvalState{parked: map[string]parkedApproval{}, senders: map[string]string{}}
+		rt.approvalsState = &approvalState{parked: map[string]parkedApproval{}, senders: map[string]string{},
+			waiters: map[string]int{}, filed: map[string]bool{}, hookJoined: map[string]bool{}}
 	})
 	return rt.approvalsState
 }
@@ -555,12 +569,19 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 			return jsonResp(map[string]string{"decision": "deny", "error": approvalTakenError})
 		}
 	}
-	if !created {
+	if _, hosted := args["for_request"]; hosted {
+		// A hosted prompt now waits on it, and calls leaveApproval when it stops.
 		s.mu.Lock()
-		if s.joined == nil {
-			s.joined = map[string]bool{}
+		s.waiters[id]++
+		if created {
+			s.filed[id] = true
 		}
-		s.joined[id] = true
+		s.mu.Unlock()
+	} else if !created {
+		s.mu.Lock()
+		if s.filed[id] {
+			s.hookJoined[id] = true
+		}
 		s.mu.Unlock()
 	}
 	if created && requestID != "" {
