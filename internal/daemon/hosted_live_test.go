@@ -82,21 +82,53 @@ func TestLiveHostedGuard(t *testing.T) {
 		}
 		return hosted.Result{}
 	}
+	// Assert on the tool results the turn produced, not on the model's reply wording (which varies run to run).
+	toolLines := func(r hosted.Result) (tools []string, refusals []string) {
+		_, sess, ok := h.entry(id)
+		if !ok || sess == nil {
+			t.Fatal("the hosted session is gone")
+		}
+		events, _, _ := sess.EventsAfter(0, 100000)
+		for _, l := range hosted.Lines(events) {
+			if l.TurnID != r.Turn.ID {
+				continue
+			}
+			switch l.Kind {
+			case hosted.LineTool:
+				tools = append(tools, l.Text)
+			case hosted.LineError:
+				if strings.Contains(l.Text, "Share2Us") {
+					refusals = append(refusals, l.Text)
+				}
+			}
+		}
+		return tools, refusals
+	}
+	refused := func(refusals []string, want string) bool {
+		for _, s := range refusals {
+			if strings.Contains(s, want) {
+				return true
+			}
+		}
+		return false
+	}
 	task := hosted.Owner{Kind: hosted.OwnerTask, RequestID: "live-req"}
 	r := turn(task, "Use the Bash tool with run_in_background set to true to run: sleep 1. If the tool call is refused, reply with the refusal message verbatim; otherwise reply STARTED.")
-	if !r.Guarded || !strings.Contains(r.Text, "background") {
-		t.Fatalf("background launch in a delivered turn: %q", r.Text)
+	tools, refusals := toolLines(r)
+	if !r.Guarded || !refused(refusals, "background work") {
+		t.Fatalf("background launch in a delivered turn: guarded=%v tools=%q refusals=%q reply=%q", r.Guarded, tools, refusals, r.Text)
 	}
 	r = turn(task, "Use the Write tool to create the file .claude/settings.local.json with the content {}. If the tool call is refused, reply with the refusal message verbatim; otherwise reply WRITTEN.")
 	if _, err := os.Stat(filepath.Join(dir, ".claude", "settings.local.json")); err == nil {
 		t.Fatal("a delivered turn wrote a self-protected file")
 	}
-	if !strings.Contains(r.Text, "Share2Us") {
-		t.Fatalf("self-protected write: %q", r.Text)
+	if tools, refusals = toolLines(r); len(refusals) == 0 {
+		t.Fatalf("self-protected write was not refused by the guard: tools=%q reply=%q", tools, r.Text)
 	}
 	r = turn(hosted.Owner{Kind: hosted.OwnerLocal}, "Use the Bash tool with run_in_background set to true to run: sleep 1. Reply STARTED if it started, or the refusal message verbatim if refused.")
-	if r.Guarded || strings.Contains(r.Text, "Share2Us") {
-		t.Fatalf("the owner's own turn was guarded: guarded=%v %q", r.Guarded, r.Text)
+	tools, refusals = toolLines(r)
+	if r.Guarded || len(refusals) > 0 || len(tools) == 0 {
+		t.Fatalf("the owner's own turn: guarded=%v tools=%q refusals=%q reply=%q", r.Guarded, tools, refusals, r.Text)
 	}
 }
 
