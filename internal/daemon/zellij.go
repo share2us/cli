@@ -188,25 +188,18 @@ func (z *systemZellij) NewCommandPane(ctx context.Context, session string, tabID
 	if len(argv) == 0 {
 		return "", errors.New("no command")
 	}
-	build := func(placed bool) []string {
-		args := []string{"--session", session, "run", "--name", name}
-		if placed {
-			// Beside the Claude pane it serves, without moving the owner's focus (zellij v0.46.1 route.rs
-			// new_pane_routing: --tab-id with --no-focus is TabIndexNoFocus, which needs no client). Verified
-			// live 2026-12-28: without it the pane opened in the owner's current tab and took focus.
-			args = append(args, "--tab-id", strconv.Itoa(tabID), "--no-focus")
-		}
-		if cwd != "" {
-			args = append(args, "--cwd", cwd)
-		}
-		return append(append(args, "--"), argv...)
+	args := []string{"--session", session, "run", "--name", name}
+	if tabID >= 0 && z.placesByTab(ctx) {
+		// Beside the Claude pane it serves, without moving the owner's focus (zellij v0.46.1 route.rs
+		// new_pane_routing: --tab-id with --no-focus is TabIndexNoFocus, which needs no client). Verified
+		// live 2026-12-28: without it the pane opened in the owner's current tab and took focus.
+		args = append(args, "--tab-id", strconv.Itoa(tabID), "--no-focus")
 	}
-	raw, err := z.run(ctx, build(tabID >= 0)...)
-	if err != nil && tabID >= 0 && placementFlagRejected(err) {
-		// zellij 0.44.0 lists tab_id but its run has no --tab-id (added in 0.44.1). clap refuses the
-		// arguments before anything reaches the session, so running again cannot start the command twice.
-		raw, err = z.run(ctx, build(false)...)
+	if cwd != "" {
+		args = append(args, "--cwd", cwd)
 	}
+	args = append(append(args, "--"), argv...)
+	raw, err := z.run(ctx, args...)
 	if err != nil {
 		return "", err
 	}
@@ -217,15 +210,33 @@ func (z *systemZellij) NewCommandPane(ctx context.Context, session string, tabID
 	return m[1], nil
 }
 
-// placementFlagRejected: zellij's argument parser (clap) refused --tab-id or --no-focus as unknown, which
-// happens before the command is sent to the session.
-func placementFlagRejected(err error) bool {
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) {
+// placesByTab: whether this zellij's run takes both --tab-id and --no-focus. Read from the tagged sources:
+// 0.44.0 has neither, 0.44.1 has --tab-id only, 0.45.0 has both. Asked each time (runs are rare), so an
+// upgrade while the daemon runs is picked up; an unreadable version keeps the plain placement.
+func (z *systemZellij) placesByTab(ctx context.Context) bool {
+	raw, err := z.run(ctx, "--version")
+	if err != nil {
 		return false
 	}
-	msg := string(exit.Stderr)
-	return strings.Contains(msg, "unexpected argument '--tab-id") || strings.Contains(msg, "unexpected argument '--no-focus")
+	return zellijAtLeast(string(raw), 0, 45)
+}
+
+// zellijAtLeast parses `zellij --version` output ("zellij 0.46.1") and compares major.minor.
+func zellijAtLeast(out string, major, minor int) bool {
+	f := strings.Fields(out)
+	if len(f) < 2 {
+		return false
+	}
+	parts := strings.SplitN(f[1], ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	ma, err1 := strconv.Atoi(parts[0])
+	mi, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return ma > major || (ma == major && mi >= minor)
 }
 
 func (z *systemZellij) ClosePane(ctx context.Context, session, pane string) error {
