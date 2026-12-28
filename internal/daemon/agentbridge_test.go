@@ -484,3 +484,16 @@ func (f *fakeAgentClient) reportsSnapshot() [][2]string {
 	defer f.mu.Unlock()
 	return append([][2]string(nil), f.reports...)
 }
+
+// A headless run's output goes to the sender's device, so it gets the same secret check as a transcript reply.
+func TestHandleInjectWithholdsHeadlessOutputWithASecret(t *testing.T) {
+	for _, runErr := range []error{nil, errors.New("nonzero exit")} {
+		c := &fakeAgentClient{}
+		r := &fakeRunner{out: "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", err: runErr}
+		rt().handleInject(context.Background(), c, r, keyedDeps(),
+			signedReq(t, clicore.AgentRequest{ID: "req-1", Tool: "claude", TargetSessionID: "s1", SealedPrompt: "x"}))
+		if len(c.reports) != 2 || strings.Contains(c.reports[1][1], "AKIA") {
+			t.Fatalf("err=%v: reports = %v, want the output withheld", runErr, c.reports)
+		}
+	}
+}

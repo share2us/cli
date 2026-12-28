@@ -1116,7 +1116,7 @@ func (rt *Runtime) awaitChannelResult(ctx context.Context, client AgentClient, d
 		hop.Status = "done"
 		_ = AppendHop(hop)
 		if len(out) > maxReportedResult {
-			out = out[:maxReportedResult]
+			out = capReply(out)
 		}
 		_ = client.AgentReportResult(ctx, req.ID, "done", out)
 	}
@@ -1345,9 +1345,8 @@ func (rt *Runtime) runHeadless(ctx context.Context, client AgentClient, runner A
 	if herr := AppendHop(hop); herr != nil {
 		deps.logf("agent-bridge: could not record hop %s: %v", req.ID, herr)
 	}
-	if len(out) > maxReportedResult {
-		out = out[:maxReportedResult]
-	}
+	// The run's output goes to the sender's device: the same secret check as a transcript reply (whole, then capped).
+	out = replyForSender(out)
 	if err != nil {
 		deps.logf("agent-bridge: inject %s failed: %v", req.ID, err)
 		if out == "" {

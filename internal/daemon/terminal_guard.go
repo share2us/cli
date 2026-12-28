@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // The hook proves it loaded in a particular Claude process independently of
@@ -422,21 +423,31 @@ func TranscriptLastReply(path, request string) string {
 			if strings.Contains(text, "[Share2Us] from device ") && strings.Contains(text, marker) {
 				seen, reply = true, "" // the delivered prompt: replies start after it
 			} else if seen && strings.TrimSpace(text) != "" && !strings.Contains(string(entry.Message.Content), `"tool_result"`) {
-				return capReply(reply) // a later human prompt: the delivered turn is over
+				return reply // a later human prompt: the delivered turn is over (replyForSender scans, then caps)
 			}
 		case seen && entry.Type == "assistant" && strings.TrimSpace(text) != "":
 			reply = strings.TrimSpace(text)
 		}
 	}
-	return capReply(reply)
+	return reply
 }
 
-// capReply keeps a transcript reply within what a result may carry.
+// capReply keeps a reply within what a result may carry, cut on a character boundary: a split multi-byte character
+// would leave invalid UTF-8, which the secret scanner refuses to read (and replyForSender then withholds).
 func capReply(s string) string {
-	if len(s) > maxReportedResult {
-		return s[:maxReportedResult]
+	return capTo(s, maxReportedResult)
+}
+
+// capTo cuts s to at most n bytes on a character boundary.
+func capTo(s string, n int) string {
+	if len(s) <= n {
+		return s
 	}
-	return s
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // transcriptText joins the text blocks of a transcript message (a plain string or an

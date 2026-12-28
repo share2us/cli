@@ -286,10 +286,7 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 				}
 				hop.Status = "done"
 				_ = AppendHop(hop)
-				if len(reply) > maxReportedResult {
-					reply = reply[:maxReportedResult]
-				}
-				_ = client.AgentReportResult(ctx, req.ID, "done", replyForSender(reply))
+				_ = client.AgentReportResult(ctx, req.ID, "done", replyForSender(reply)) // scans whole, then caps
 				return
 			case <-t.C:
 			}

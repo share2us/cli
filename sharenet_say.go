@@ -66,7 +66,7 @@ func (a app) sharenetSay(ctx context.Context, client *clicore.Client, n clicore.
 		return 2
 	}
 	// The words leave this device in a standard sharenet; never a credential.
-	if res, err := clicore.ScanBytesForSecrets([]byte(text), clicore.SecretScanOptions{}); err == nil && len(res.Findings) > 0 {
+	if textMayHoldSecret(text, false) {
 		fmt.Fprintln(a.stderr, "Not sent: the message looks like it contains a secret (a key or token). Remove it and try again.")
 		return 1
 	}
