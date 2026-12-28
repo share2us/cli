@@ -141,7 +141,7 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 			"tasks delivered to this agent may also run it in that time."
 	}
 	resp := rt.approvalCheck(ctx, args)
-	var check struct{ Decision, ID, Display, Error string }
+	var check struct{ Decision, ID, Display, Error, Created string }
 	if json.Unmarshal(resp.Data, &check) != nil {
 		return permitDeny("Share2Us could not ask the owner of this machine, so this is refused.")
 	}
@@ -156,6 +156,14 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 		}
 		return permitDeny(msg)
 	}
+	// A prompt that stops waiting withdraws the request it filed: nothing would use a late answer, and the same action
+	// asked by a later turn would otherwise join it and be refused as taken by another turn. A request it joined
+	// belongs to the prompt that filed it.
+	withdraw := func() {
+		if check.Created == "1" {
+			rt.withdrawApproval(ctx, check.ID)
+		}
+	}
 	timer := time.NewTimer(hostedPermitHold)
 	defer timer.Stop()
 	tick := time.NewTicker(hostedPermitPoll)
@@ -164,12 +172,15 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 		select {
 		case <-ctx.Done():
 			// Claude withdrew the request, or the session ended: the answer is not read.
+			withdraw()
 			return permitDeny("Share2Us: this permission request was withdrawn.")
 		case <-timer.C:
+			withdraw()
 			return permitDeny("Share2Us: the owner of this machine was asked (phone, portal and email) to allow `" + check.Display +
-				"` but has not answered. Don't try it another way: finish what you can, say it is waiting for the owner's approval, and end your turn.")
+				"` but has not answered, so the request was withdrawn. Don't try it another way: finish what you can, say it needs the owner's approval, and end your turn.")
 		case <-tick.C:
 			if p.turnID != "" && !p.running() {
+				withdraw()
 				return permitDeny("Share2Us: the turn that asked for this has ended.")
 			}
 			st := rt.approvalStatusOp(ctx, check.ID)

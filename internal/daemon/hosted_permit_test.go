@@ -31,6 +31,23 @@ type permitApprovals struct {
 	merge     bool
 	consumed  bool
 	continued int
+	cancelled []string
+}
+
+func (f *permitApprovals) CancelApproval(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelled = append(f.cancelled, id)
+	if f.status == "pending" || f.status == "" {
+		f.status = "expired"
+	}
+	return nil
+}
+
+func (f *permitApprovals) withdrawn() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.cancelled)
 }
 
 func (f *permitApprovals) CreateApproval(_ context.Context, in clicore.ApprovalRequest) (string, string, bool, error) {
@@ -271,6 +288,7 @@ func TestAnInterruptEndsAWaitingPrompt(t *testing.T) {
 	if r := resultOf(t, ch); !r.Interrupted && !r.IsError {
 		t.Fatalf("the turn went on: %+v", r)
 	}
+	waitUntil(t, "the withdrawn approval", func() bool { return slices.Equal(f.withdrawn(), []string{"appr-p"}) })
 	// The next turn is not held up by the withdrawn prompt.
 	if r := resultOf(t, ownerTurn(t, h, id, "after")); r.Text != "done: after" {
 		t.Fatalf("next turn: %q", r.Text)
@@ -284,6 +302,9 @@ func TestAnUnansweredPromptIsRefusedAfterTheHold(t *testing.T) {
 	r := resultOf(t, ownerTurn(t, h, id, "ASK Bash rm -rf build"))
 	if !strings.Contains(r.Text, "has not answered") || len(f.asked()) != 1 {
 		t.Fatalf("answer: %q", r.Text)
+	}
+	if got := f.withdrawn(); !slices.Equal(got, []string{"appr-p"}) {
+		t.Fatalf("withdrawn after the hold: %q", got)
 	}
 }
 
@@ -316,6 +337,9 @@ func TestAPromptOfAnEndedTurnStopsWaiting(t *testing.T) {
 	case got := <-done:
 		if got["behavior"] != "deny" || !strings.Contains(got["message"].(string), "has ended") {
 			t.Fatalf("answer: %v", got)
+		}
+		if w := f.withdrawn(); !slices.Equal(w, []string{"appr-p"}) {
+			t.Fatalf("withdrawn after the turn ended: %q", w)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("still waiting for the owner after its turn ended")
@@ -576,5 +600,44 @@ func TestTheHookSharesNoApprovalBetweenARequestAndNone(t *testing.T) {
 	defer release()
 	if got := ask(); !strings.Contains(got, `"pending"`) {
 		t.Fatalf("a failed check refused the hook's ask: %s", got)
+	}
+}
+
+// Only the prompt that filed a request withdraws it: one that joined it (the same turn asking again) leaves it for
+// the prompt that still waits.
+func TestOnlyThePromptThatFiledAnApprovalWithdrawsIt(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	old := hostedPermitPoll
+	hostedPermitPoll = 5 * time.Millisecond
+	defer func() { hostedPermitPoll = old }()
+	project := t.TempDir()
+	if _, _, err := BindSessionInPane(project, "claude", "", "sess-w", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{notifier: NoopNotifier{}}
+	f := &permitApprovals{merge: true, status: "pending"}
+	rt.setApprovalBridge(f, nil, keyedDeps())
+	ask := func(ctx context.Context) map[string]any {
+		return rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}
+	filer, stopFiler := context.WithCancel(context.Background())
+	defer stopFiler()
+	first := make(chan map[string]any, 1)
+	go func() { first <- ask(filer) }()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	joiner, stopJoiner := context.WithCancel(context.Background())
+	second := make(chan map[string]any, 1)
+	go func() { second <- ask(joiner) }()
+	time.Sleep(50 * time.Millisecond) // the second ask joined the pending approval
+	stopJoiner()
+	<-second
+	if w := f.withdrawn(); len(w) != 0 {
+		t.Fatalf("a prompt that joined the approval withdrew it: %q", w)
+	}
+	stopFiler()
+	<-first
+	if w := f.withdrawn(); !slices.Equal(w, []string{"appr-p"}) {
+		t.Fatalf("the prompt that filed it did not withdraw it: %q", w)
 	}
 }

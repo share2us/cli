@@ -12,6 +12,10 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Fixed
+
+- A hosted Claude session withdraws an approval request it no longer needs (Claude withdrew the prompt, the turn ended, or nobody answered in 30 minutes). Before, the request stayed pending for up to 24 hours, and the same action asked by a later turn was refused as "already waiting for the owner's answer for another turn" until you answered the stale one.
+
 ## [20261228164752] - 2026-12-28
 
 ### Security

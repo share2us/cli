@@ -36,6 +36,29 @@ type approvalClient interface {
 	ListActionGrants(ctx context.Context) ([]clicore.ActionGrant, error)
 }
 
+// approvalCanceller withdraws this device's own pending request (cli-core CancelApproval). Kept apart from
+// approvalClient so a client without it still asks the owner; withdrawing is best effort.
+type approvalCanceller interface {
+	CancelApproval(ctx context.Context, id string) error
+}
+
+// withdrawApproval tells the server an approval this device filed is no longer needed, so the next ask for the same
+// action files a new request instead of joining this one. Best effort: an older server, or a request already
+// answered, is left as it is.
+func (rt *Runtime) withdrawApproval(ctx context.Context, id string) {
+	ac, _, ok := rt.approvalAPI()
+	if !ok || id == "" {
+		return
+	}
+	c, ok := ac.(approvalCanceller)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	_ = c.CancelApproval(ctx, id)
+}
+
 var (
 	grantCacheFor  = 30 * time.Second
 	parkedPoll     = 10 * time.Second
@@ -535,7 +558,11 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 		}
 		rt.notify("Share2Us: approval needed", what+display+". Approve or decline: "+url)
 	}
-	return jsonResp(map[string]string{"decision": "pending", "id": id, "url": url, "display": display, "agent": b.AgentID, "request": requestID})
+	out := map[string]string{"decision": "pending", "id": id, "url": url, "display": display, "agent": b.AgentID, "request": requestID}
+	if created {
+		out["created"] = "1" // this ask filed it: it may withdraw it when it stops waiting
+	}
+	return jsonResp(out)
 }
 
 // approvalTakenError is approvalCheck's refusal when the same action already waits for the owner for another turn.
