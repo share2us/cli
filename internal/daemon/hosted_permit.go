@@ -11,6 +11,8 @@ import (
 	"maps"
 	"strings"
 	"time"
+
+	"github.com/share2us/cli-core/daemonctl"
 )
 
 // Permission prompts of a hosted Claude (ADR-062 P1, slice 3). The process runs with --permission-prompt-tool stdio:
@@ -28,6 +30,9 @@ import (
 
 // hostedPermitHold is the longest a permission prompt waits for the owner.
 var hostedPermitHold = 30 * time.Minute
+
+// hostedRefileMargin is the least time left in the hold for a prompt to ask again after a withdrawn join.
+var hostedRefileMargin = time.Minute
 
 // hostedPermitPoll is how often a waiting prompt checks the owner's answer.
 var hostedPermitPoll = 2 * time.Second
@@ -53,6 +58,10 @@ type hostedPermitRequest struct {
 	turnID  string // the running turn's id, "" when none was running
 	// running reports whether that turn is still the one running in the same process.
 	running func() bool
+	// refiled: this prompt already asked again after a request it joined was withdrawn (it asks again only once),
+	// within the hold that ends at deadline.
+	refiled  bool
+	deadline time.Time
 }
 
 func permitAllow(input map[string]any) map[string]any {
@@ -110,7 +119,7 @@ func (rt *Runtime) hostedControlRequest(ctx context.Context, h *hostedHost, e *h
 
 // hostedPermit decides one permission prompt; see the comment at the top of this file.
 func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[string]any {
-	if !p.guarded {
+	if !p.guarded && !p.refiled {
 		// The owner's own turn, with a session screen open: asked there (slice 4). If the screen goes away before an
 		// answer, it goes to the owner's approvals below.
 		if answer, decided := rt.askOnScreen(ctx, p); decided {
@@ -141,7 +150,7 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 			"tasks delivered to this agent may also run it in that time."
 	}
 	resp := rt.approvalCheck(ctx, args)
-	var check struct{ Decision, ID, Display, Error string }
+	var check struct{ Decision, ID, Display, Error, Created string }
 	if json.Unmarshal(resp.Data, &check) != nil {
 		return permitDeny("Share2Us could not ask the owner of this machine, so this is refused.")
 	}
@@ -156,7 +165,22 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 		}
 		return permitDeny(msg)
 	}
-	timer := time.NewTimer(hostedPermitHold)
+	// Stopping without an answer withdraws the request if this is the last hosted prompt waiting on it (see
+	// leaveApproval); leave reports whether it was withdrawn. Any other way out only stops waiting.
+	left := false
+	leave := func(withdraw bool) bool {
+		if left {
+			return false
+		}
+		left = true
+		return rt.leaveApproval(ctx, check.ID, withdraw)
+	}
+	defer leave(false)
+	withdraw := func() bool { return leave(true) }
+	if p.deadline.IsZero() {
+		p.deadline = time.Now().Add(hostedPermitHold)
+	}
+	timer := time.NewTimer(time.Until(p.deadline)) // asking again keeps the first ask's hold
 	defer timer.Stop()
 	tick := time.NewTicker(hostedPermitPoll)
 	defer tick.Stop()
@@ -164,12 +188,21 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 		select {
 		case <-ctx.Done():
 			// Claude withdrew the request, or the session ended: the answer is not read.
+			withdraw()
 			return permitDeny("Share2Us: this permission request was withdrawn.")
 		case <-timer.C:
+			if !withdraw() {
+				// Not withdrawn: the owner may have answered since the last look (the server refuses to withdraw an
+				// answered request). Honour an approval that came in just in time.
+				if st := rt.approvalStatusOp(ctx, check.ID); statusOf(st) == "approved" {
+					return permitAllow(p.input)
+				}
+			}
 			return permitDeny("Share2Us: the owner of this machine was asked (phone, portal and email) to allow `" + check.Display +
-				"` but has not answered. Don't try it another way: finish what you can, say it is waiting for the owner's approval, and end your turn.")
+				"` but has not answered in time. Don't try it another way: finish what you can, say it needs the owner's approval, and end your turn.")
 		case <-tick.C:
 			if p.turnID != "" && !p.running() {
+				withdraw()
 				return permitDeny("Share2Us: the turn that asked for this has ended.")
 			}
 			st := rt.approvalStatusOp(ctx, check.ID)
@@ -189,11 +222,27 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 					" Don't try it another way; finish what you can without it and say what you couldn't do.")
 			case "used":
 				return permitDeny("Share2Us: the owner allowed `" + check.Display + "` once, and another call already used it. Ask again if it is still needed.")
-			case "expired":
+			case "expired", "withdrawn":
+				// Only with time left to wait for an answer (a minute at least), or the owner is asked about a request
+				// withdrawn again at once.
+				if check.Created != "1" && !p.refiled && time.Until(p.deadline) > hostedRefileMargin {
+					// The request this prompt joined was withdrawn by the prompt that filed it (or ran out) while this
+					// one still waits: ask the owner again, once, instead of refusing what nobody refused.
+					leave(false)
+					p.refiled = true
+					return rt.hostedPermit(ctx, p)
+				}
 				return permitDeny("Share2Us: the owner's approval for `" + check.Display + "` expired before it was used.")
 			}
 		}
 	}
+}
+
+// statusOf is the status in an approvalStatusOp response ("" when unreadable).
+func statusOf(r daemonctl.Response) string {
+	var s struct{ Status string }
+	_ = json.Unmarshal(r.Data, &s)
+	return s.Status
 }
 
 // stillRunning reports whether requestID is the delivered request running headless in session (between its turn

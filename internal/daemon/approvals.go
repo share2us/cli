@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -34,6 +35,126 @@ type approvalClient interface {
 	ConsumeApproval(ctx context.Context, id string) error
 	ContinueApproval(ctx context.Context, id string) (string, error)
 	ListActionGrants(ctx context.Context) ([]clicore.ActionGrant, error)
+}
+
+// approvalCanceller withdraws this device's own pending request (cli-core CancelApproval). Kept apart from
+// approvalClient so a client without it still asks the owner; withdrawing is best effort.
+type approvalCanceller interface {
+	CancelApproval(ctx context.Context, id string) error
+}
+
+// The real client must withdraw: without this, a cli-core without CancelApproval would build and never withdraw.
+var _ approvalCanceller = (*clicore.Client)(nil)
+
+// leaveApproval: a hosted prompt stops waiting on approval id. The last hosted prompt to leave one a hosted prompt
+// filed withdraws it when withdraw is set (it stopped without an answer): nothing would use a late answer, and the
+// same action asked by a later turn would otherwise join it and be refused as taken by another turn. A request the
+// guard hook joined is left pending, since the hook may park it and continue its task on a late approval. It reports
+// whether the request was withdrawn: false when others still wait, it was not a hosted prompt's, the server refused
+// (already answered) or is older, or the client cannot cancel.
+func (rt *Runtime) leaveApproval(ctx context.Context, id string, withdraw bool) bool {
+	s := rt.approvals()
+	s.mu.Lock()
+	s.waiters[id]--
+	last := s.waiters[id] <= 0
+	_, hookJoined := s.hookJoined[id]
+	ours := s.filed[id] && !hookJoined
+	if last {
+		delete(s.waiters, id)
+		delete(s.filed, id)
+		delete(s.hookJoined, id)
+	}
+	s.mu.Unlock()
+	if !withdraw || !last || !ours || id == "" {
+		return false
+	}
+	ac, _, ok := rt.approvalAPI()
+	if !ok {
+		return false
+	}
+	c, ok := ac.(approvalCanceller)
+	if !ok {
+		return false
+	}
+	// Noted before the server is told, so an ask that polls it while the withdraw is on its way reads "withdrawn";
+	// taken back if the server refuses (it was answered).
+	now := time.Now()
+	s.mu.Lock()
+	for k, at := range s.withdrawn {
+		if now.Sub(at) > parkedLifetime {
+			delete(s.withdrawn, k)
+		}
+	}
+	s.withdrawn[id] = now
+	s.mu.Unlock()
+	bg := context.WithoutCancel(ctx)
+	attempt := func() error {
+		ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+		defer cancel()
+		return c.CancelApproval(ctx, id)
+	}
+	unnote := func() {
+		s.mu.Lock()
+		delete(s.withdrawn, id)
+		s.mu.Unlock()
+	}
+	// refused: the server would not withdraw it. It may be withdrawn already (an earlier try reached the server but
+	// its answer was lost) or ran out: then it stays noted. Otherwise it was answered, or is not this device's.
+	refused := func() bool {
+		ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+		defer cancel()
+		if st, err := ac.GetApproval(ctx, id); err == nil && st.Status == "expired" {
+			return true
+		}
+		unnote()
+		return false
+	}
+	err := attempt()
+	if err == nil {
+		return true
+	}
+	if !retryableWithdraw(err) {
+		return refused()
+	}
+	// The server could not be reached (or failed): keep trying for a little while in the background, so a dropped
+	// call does not leave the stale request pending. The prompt goes on as if it was not withdrawn. A try is skipped
+	// once anyone waits on the request again (a hosted prompt or the hook joined it meanwhile).
+	retries := withdrawRetries
+	go func() {
+		for _, wait := range retries {
+			time.Sleep(wait)
+			s.mu.Lock()
+			_, hookJoined := s.hookJoined[id]
+			rejoined := s.waiters[id] > 0 || hookJoined
+			s.mu.Unlock()
+			if rejoined {
+				break
+			}
+			err := attempt()
+			if err == nil {
+				return
+			}
+			if !retryableWithdraw(err) {
+				refused()
+				return
+			}
+		}
+		unnote()
+	}()
+	return false
+}
+
+// withdrawRetries are the waits before each further try of a withdraw the server did not get.
+var withdrawRetries = []time.Duration{2 * time.Second, 10 * time.Second, 30 * time.Second}
+
+// retryableWithdraw: the withdraw may not have reached the server (a network error, or a server error), unlike a
+// refusal (4xx: already answered, or not this device's request).
+func retryableWithdraw(err error) bool {
+	var apiErr *clicore.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Status >= 500
+	}
+	return true
 }
 
 var (
@@ -347,6 +468,14 @@ type approvalState struct {
 	parked   map[string]parkedApproval
 	senders  map[string]string // request -> sender label, for the owner's email
 	headless map[string]string // session -> the request running headless in it (one at a time)
+	// Hosted prompts waiting on an approval (see leaveApproval): how many wait on each, which ones a hosted prompt
+	// filed, and which of those the guard hook joined.
+	waiters    map[string]int
+	filed      map[string]bool
+	hookJoined map[string]time.Time // when the hook joined it; kept parkedLifetime at most
+	// withdrawn: requests this service withdrew, and when; reported as "withdrawn" (not "expired") to an ask still
+	// polling one, so that ask asks again instead of refusing (a hook join can race the withdraw).
+	withdrawn map[string]time.Time
 	// The bridge's client, runners and deps, for continuations started by the watcher.
 	client  AgentClient
 	runners map[string]AgentRunner
@@ -355,7 +484,9 @@ type approvalState struct {
 
 func (rt *Runtime) approvals() *approvalState {
 	rt.approvalsOnce.Do(func() {
-		rt.approvalsState = &approvalState{parked: map[string]parkedApproval{}, senders: map[string]string{}}
+		rt.approvalsState = &approvalState{parked: map[string]parkedApproval{}, senders: map[string]string{},
+			waiters: map[string]int{}, filed: map[string]bool{}, hookJoined: map[string]time.Time{},
+			withdrawn: map[string]time.Time{}}
 	})
 	return rt.approvalsState
 }
@@ -523,6 +654,27 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 			return jsonResp(map[string]string{"decision": "deny", "error": approvalTakenError})
 		}
 	}
+	if _, hosted := args["for_request"]; hosted {
+		// A hosted prompt now waits on it, and calls leaveApproval when it stops.
+		s.mu.Lock()
+		s.waiters[id]++
+		if created {
+			s.filed[id] = true
+		}
+		s.mu.Unlock()
+	} else if !created {
+		// Recorded whether or not a hosted prompt's filing is recorded yet (it may be between creating the request
+		// and recording it), so that prompt never withdraws a request the hook waits on.
+		now := time.Now()
+		s.mu.Lock()
+		for k, at := range s.hookJoined {
+			if now.Sub(at) > parkedLifetime {
+				delete(s.hookJoined, k)
+			}
+		}
+		s.hookJoined[id] = now
+		s.mu.Unlock()
+	}
 	if created && requestID != "" {
 		_ = client.AgentReportResult(ctx, requestID, "running",
 			"Waiting for the target's owner to allow `"+display+"` (asked by email and in the Share2Us portal).")
@@ -535,7 +687,11 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 		}
 		rt.notify("Share2Us: approval needed", what+display+". Approve or decline: "+url)
 	}
-	return jsonResp(map[string]string{"decision": "pending", "id": id, "url": url, "display": display, "agent": b.AgentID, "request": requestID})
+	out := map[string]string{"decision": "pending", "id": id, "url": url, "display": display, "agent": b.AgentID, "request": requestID}
+	if created {
+		out["created"] = "1" // this ask filed it: it may withdraw it when it stops waiting
+	}
+	return jsonResp(out)
 }
 
 // approvalTakenError is approvalCheck's refusal when the same action already waits for the owner for another turn.
@@ -565,7 +721,16 @@ func (rt *Runtime) approvalStatusOp(ctx context.Context, id string) daemonctl.Re
 			}
 		}
 	}
-	return jsonResp(map[string]string{"status": st.Status, "scope": st.Scope, "note": st.Note})
+	status := st.Status
+	if status == "expired" {
+		s := rt.approvals()
+		s.mu.Lock()
+		if _, ok := s.withdrawn[id]; ok {
+			status = "withdrawn" // this service withdrew it: whoever still polls it may ask again
+		}
+		s.mu.Unlock()
+	}
+	return jsonResp(map[string]string{"status": status, "scope": st.Scope, "note": st.Note})
 }
 
 // parkApproval: the hold ran out; watch the request and continue the task when it's allowed.

@@ -420,6 +420,11 @@ var (
 // The third result is the approval page when the owner hasn't decided yet (the request is
 // parked and continues if allowed).
 func askOwner(in hookInput, reason string, hold time.Duration, call func(daemonctl.Request) (daemonctl.Response, bool), sleep func(time.Duration)) (bool, string, string) {
+	return askOwnerOnce(in, reason, hold, call, sleep, false)
+}
+
+// askOwnerOnce is askOwner; reasked is set on its one second ask after a withdrawn join.
+func askOwnerOnce(in hookInput, reason string, hold time.Duration, call func(daemonctl.Request) (daemonctl.Response, bool), sleep func(time.Duration), reasked bool) (bool, string, string) {
 	text := daemon.ActionText(in.ToolName, in.ToolInput)
 	// The guard's message speaks to the agent ("run it yourself"); the owner sees the why only.
 	ownerReason := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(reason, "Share2Us: "), " Run it yourself if you want it."))
@@ -459,6 +464,13 @@ func askOwner(in hookInput, reason string, hold time.Duration, call func(daemonc
 			return true, "Share2Us: the owner allowed `" + check.Display + "`." + note, ""
 		case "denied":
 			return false, "Share2Us: the owner of this machine declined `" + check.Display + "`." + note + " Don't try it another way; finish what you can without it and say what you couldn't do.", ""
+		case "withdrawn":
+			// A hosted prompt of this session withdrew the request this ask had joined (the two raced): ask again,
+			// once, for the time left, instead of refusing what the owner never refused.
+			if left := time.Until(deadline); !reasked && left > 0 {
+				return askOwnerOnce(in, reason, left, call, sleep, true)
+			}
+			return false, reason, ""
 		case "expired", "used":
 			return false, reason, ""
 		}

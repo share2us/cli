@@ -14,6 +14,7 @@ import (
 	"time"
 
 	clicore "github.com/share2us/cli-core"
+	"github.com/share2us/cli-core/daemonctl"
 	"github.com/share2us/cli/internal/hosted"
 )
 
@@ -31,15 +32,48 @@ type permitApprovals struct {
 	merge     bool
 	consumed  bool
 	continued int
+	cancelled []string
+	onCancel  func()  // called as a withdraw reaches the server, before it is applied
+	cancelErr []error // errors the next withdraws fail with, in order
+}
+
+func (f *permitApprovals) CancelApproval(_ context.Context, id string) error {
+	if f.onCancel != nil {
+		f.onCancel()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.cancelErr) > 0 {
+		err := f.cancelErr[0]
+		f.cancelErr = f.cancelErr[1:]
+		if err != nil {
+			return err
+		}
+	}
+	if f.status != "pending" && f.status != "" {
+		return &clicore.APIError{Status: 409, Code: "not_pending"} // like the server: an answered request is not withdrawn
+	}
+	f.cancelled = append(f.cancelled, id)
+	f.status = "expired"
+	return nil
+}
+
+func (f *permitApprovals) withdrawn() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.cancelled)
 }
 
 func (f *permitApprovals) CreateApproval(_ context.Context, in clicore.ApprovalRequest) (string, string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.merge && len(f.created) > 0 && f.created[0].CommandHash == in.CommandHash && f.status != "denied" {
+	if f.merge && len(f.created) > 0 && f.created[0].CommandHash == in.CommandHash && f.status != "denied" && f.status != "expired" {
 		return "appr-p", "https://portal.example/approvals/appr-p/", false, nil
 	}
 	f.created = append(f.created, in)
+	if f.status == "expired" {
+		f.status, f.consumed = "pending", false // a new request waits for its own answer
+	}
 	return "appr-p", "https://portal.example/approvals/appr-p/", true, nil
 }
 
@@ -271,6 +305,7 @@ func TestAnInterruptEndsAWaitingPrompt(t *testing.T) {
 	if r := resultOf(t, ch); !r.Interrupted && !r.IsError {
 		t.Fatalf("the turn went on: %+v", r)
 	}
+	waitUntil(t, "the withdrawn approval", func() bool { return slices.Equal(f.withdrawn(), []string{"appr-p"}) })
 	// The next turn is not held up by the withdrawn prompt.
 	if r := resultOf(t, ownerTurn(t, h, id, "after")); r.Text != "done: after" {
 		t.Fatalf("next turn: %q", r.Text)
@@ -284,6 +319,9 @@ func TestAnUnansweredPromptIsRefusedAfterTheHold(t *testing.T) {
 	r := resultOf(t, ownerTurn(t, h, id, "ASK Bash rm -rf build"))
 	if !strings.Contains(r.Text, "has not answered") || len(f.asked()) != 1 {
 		t.Fatalf("answer: %q", r.Text)
+	}
+	if got := f.withdrawn(); !slices.Equal(got, []string{"appr-p"}) {
+		t.Fatalf("withdrawn after the hold: %q", got)
 	}
 }
 
@@ -316,6 +354,9 @@ func TestAPromptOfAnEndedTurnStopsWaiting(t *testing.T) {
 	case got := <-done:
 		if got["behavior"] != "deny" || !strings.Contains(got["message"].(string), "has ended") {
 			t.Fatalf("answer: %v", got)
+		}
+		if w := f.withdrawn(); !slices.Equal(w, []string{"appr-p"}) {
+			t.Fatalf("withdrawn after the turn ended: %q", w)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("still waiting for the owner after its turn ended")
@@ -576,5 +617,320 @@ func TestTheHookSharesNoApprovalBetweenARequestAndNone(t *testing.T) {
 	defer release()
 	if got := ask(); !strings.Contains(got, `"pending"`) {
 		t.Fatalf("a failed check refused the hook's ask: %s", got)
+	}
+}
+
+// Two prompts of a turn wait on one request (the second joined it): it is withdrawn only when the last of them stops,
+// whichever filed it.
+func TestAnApprovalIsWithdrawnWhenItsLastPromptStops(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	ask := func(ctx context.Context) map[string]any {
+		return rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}
+	filer, stopFiler := context.WithCancel(context.Background())
+	defer stopFiler()
+	first := make(chan map[string]any, 1)
+	go func() { first <- ask(filer) }()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	joiner, stopJoiner := context.WithCancel(context.Background())
+	defer stopJoiner()
+	second := make(chan map[string]any, 1)
+	go func() { second <- ask(joiner) }()
+	waitUntil(t, "the second prompt to join", func() bool { return rt.waitersOn("appr-p") == 2 })
+	stopFiler()
+	<-first
+	if w := f.withdrawn(); len(w) != 0 {
+		t.Fatalf("withdrawn while another prompt still waits on it: %q", w)
+	}
+	stopJoiner()
+	<-second
+	if w := f.withdrawn(); !slices.Equal(w, []string{"appr-p"}) {
+		t.Fatalf("the last prompt to stop did not withdraw it: %q", w)
+	}
+}
+
+// A request withdrawn under a prompt that joined it (it raced the filer's withdraw): that prompt asks the owner
+// again, once, instead of refusing as expired what nobody refused.
+func TestAPromptWhoseJoinedRequestWasWithdrawnAsksAgain(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	f.set("pending", "")
+	f.created = []clicore.ApprovalRequest{{CommandHash: ActionHash("Bash", "rm -rf build")}} // filed by a prompt now gone
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(context.Background(), hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the prompt to join", func() bool { return rt.waitersOn("appr-p") == 1 })
+	f.set("expired", "") // the filer withdrew it
+	waitUntil(t, "a new request", func() bool { return len(f.asked()) == 2 })
+	f.set("approved", "")
+	if got := <-done; got["behavior"] != "allow" {
+		t.Fatalf("answer after asking again: %v", got)
+	}
+}
+
+// A request the guard hook joined is left pending when the hosted prompt that filed it stops: the hook may park it
+// and continue its task on a late approval.
+func TestAnApprovalTheHookJoinedIsNotWithdrawn(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	// The hook asks for the same action (no for_request): the server hands it the pending request.
+	if d := statusOfDecision(rt.approvalCheck(context.Background(), map[string]string{"session": "sess-w", "tool": "Bash", "text": "rm -rf build"})); d != "pending" {
+		t.Fatalf("hook ask: %q", d)
+	}
+	stop()
+	<-done
+	if w := f.withdrawn(); len(w) != 0 {
+		t.Fatalf("a request the hook joined was withdrawn: %q", w)
+	}
+}
+
+func withdrawRuntime(t *testing.T) (*Runtime, string, *permitApprovals) {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	old, oldMargin := hostedPermitPoll, hostedRefileMargin
+	hostedPermitPoll, hostedRefileMargin = 5*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { hostedPermitPoll, hostedRefileMargin = old, oldMargin })
+	project := t.TempDir()
+	if _, _, err := BindSessionInPane(project, "claude", "", "sess-w", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{notifier: NoopNotifier{}}
+	f := &permitApprovals{merge: true, status: "pending"}
+	rt.setApprovalBridge(f, nil, keyedDeps())
+	return rt, project, f
+}
+
+func (rt *Runtime) waitersOn(id string) int {
+	s := rt.approvals()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.waiters[id]
+}
+
+func statusOfDecision(r daemonctl.Response) string {
+	var d struct{ Decision string }
+	_ = json.Unmarshal(r.Data, &d)
+	return d.Decision
+}
+
+// The owner approves just as the hold runs out (after the last look): the server will not withdraw an answered
+// request, and the prompt honours the approval instead of refusing it.
+func TestAnApprovalThatLandsAsTheHoldEndsIsHonoured(t *testing.T) {
+	_, h, id, f := permitRuntime(t)
+	hostedPermitPoll = time.Hour // no look before the hold ends
+	hostedPermitHold = 300 * time.Millisecond
+	f.set("pending", "")
+	ch := ownerTurn(t, h, id, "ASK Bash rm -rf build")
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	f.set("approved", "")
+	if r := resultOf(t, ch); r.Text != "allowed" {
+		t.Fatalf("answer: %q", r.Text)
+	}
+	if w := f.withdrawn(); len(w) != 0 {
+		t.Fatalf("an approved request was withdrawn: %q", w)
+	}
+}
+
+// The hook joins in the gap before the hosted prompt that filed the request has recorded it: still never withdrawn.
+func TestAHookJoinBeforeTheFilingIsRecordedStillKeepsTheApproval(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	s := rt.approvals()
+	s.mu.Lock()
+	s.hookJoined["appr-p"] = time.Now() // the hook joined first
+	s.mu.Unlock()
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	stop()
+	<-done
+	if w := f.withdrawn(); len(w) != 0 {
+		t.Fatalf("a request the hook joined was withdrawn: %q", w)
+	}
+}
+
+// A request this service withdrew reads as "withdrawn" to an ask still polling it; one that ran out reads "expired".
+func TestAWithdrawnApprovalReadsAsWithdrawn(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	stop()
+	<-done
+	if got := statusOf(rt.approvalStatusOp(context.Background(), "appr-p")); got != "withdrawn" {
+		t.Fatalf("status of a withdrawn request = %q", got)
+	}
+	if got := statusOf(rt.approvalStatusOp(context.Background(), "appr-other")); got != "expired" {
+		t.Fatalf("status of a request that ran out = %q", got)
+	}
+}
+
+// The withdraw is noted before the server is told: an ask polling the request while the withdraw is on its way reads
+// "withdrawn", not "expired".
+func TestAWithdrawIsNotedBeforeTheServerIsTold(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	var noted bool
+	f.onCancel = func() {
+		s := rt.approvals()
+		s.mu.Lock()
+		_, noted = s.withdrawn["appr-p"]
+		s.mu.Unlock()
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	stop()
+	<-done
+	if !noted {
+		t.Fatal("the withdraw was not noted before the server was told")
+	}
+}
+
+// Asking again after a withdrawn join keeps the first ask's hold: the prompt never waits longer than one hold.
+func TestAskingAgainKeepsTheFirstHold(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	old := hostedPermitHold
+	hostedPermitHold = time.Second
+	t.Cleanup(func() { hostedPermitHold = old })
+	f.set("pending", "")
+	f.created = []clicore.ApprovalRequest{{CommandHash: ActionHash("Bash", "rm -rf build")}} // filed by a prompt now gone
+	start := time.Now()
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(context.Background(), hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the prompt to join", func() bool { return rt.waitersOn("appr-p") == 1 })
+	time.Sleep(700 * time.Millisecond)
+	f.set("expired", "") // withdrawn late in the hold: it asks again, for what is left
+	waitUntil(t, "a new request", func() bool { return len(f.asked()) == 2 })
+	got := <-done
+	if got["behavior"] != "deny" {
+		t.Fatalf("answer: %v", got)
+	}
+	if d := time.Since(start); d > 1450*time.Millisecond {
+		t.Fatalf("the prompt waited %v, longer than one hold", d)
+	}
+}
+
+// A joined request withdrawn with too little of the hold left: the prompt refuses instead of asking the owner about a
+// request it would withdraw again at once.
+func TestNoAskingAgainAtTheEndOfTheHold(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	old := hostedPermitHold
+	hostedPermitHold = 300 * time.Millisecond
+	t.Cleanup(func() { hostedPermitHold = old })
+	hostedRefileMargin = time.Hour // never enough left
+	f.set("pending", "")
+	f.created = []clicore.ApprovalRequest{{CommandHash: ActionHash("Bash", "rm -rf build")}}
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(context.Background(), hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the prompt to join", func() bool { return rt.waitersOn("appr-p") == 1 })
+	f.set("expired", "")
+	if got := <-done; got["behavior"] != "deny" {
+		t.Fatalf("answer: %v", got)
+	}
+	if n := len(f.asked()); n != 1 {
+		t.Fatalf("asked the owner again with no time left: %d requests", n)
+	}
+}
+
+// A withdraw the server did not get (a network error) is tried again in the background; a refusal is not.
+func TestAWithdrawThatDidNotReachTheServerIsTriedAgain(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	old := withdrawRetries
+	withdrawRetries = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
+	t.Cleanup(func() { withdrawRetries = old })
+	f.cancelErr = []error{errors.New("connection reset"), &clicore.APIError{Status: 502}}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	stop()
+	<-done
+	waitUntil(t, "the withdraw on its third try", func() bool { return slices.Equal(f.withdrawn(), []string{"appr-p"}) })
+}
+
+// A background retry is skipped once someone waits on the request again.
+func TestAWithdrawRetryStopsWhenTheRequestIsJoinedAgain(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	old := withdrawRetries
+	withdrawRetries = []time.Duration{time.Second} // after the hook has joined, even under -race
+	t.Cleanup(func() { withdrawRetries = old })
+	f.cancelErr = []error{errors.New("connection reset")}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	stop()
+	<-done
+	// The hook joins the still-pending request before the retry.
+	if d := statusOfDecision(rt.approvalCheck(context.Background(), map[string]string{"session": "sess-w", "tool": "Bash", "text": "rm -rf build"})); d != "pending" {
+		t.Fatalf("hook ask: %q", d)
+	}
+	if n := len(f.asked()); n != 1 {
+		t.Fatalf("the hook did not join the pending request (%d requests)", n)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if w := f.withdrawn(); len(w) != 0 {
+		t.Fatalf("the retry withdrew a request the hook joined: %q", w)
+	}
+}
+
+// A withdraw whose answer was lost: the next try is refused because the request is already withdrawn, and the
+// request stays noted as withdrawn (an ask polling it asks again, not refuses).
+func TestAWithdrawWhoseAnswerWasLostStaysNoted(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	old := withdrawRetries
+	withdrawRetries = []time.Duration{10 * time.Millisecond}
+	t.Cleanup(func() { withdrawRetries = old })
+	f.onCancel = func() {
+		f.mu.Lock()
+		if len(f.cancelErr) > 0 {
+			f.status = "expired" // the first try reached the server; its answer is lost below
+		}
+		f.mu.Unlock()
+	}
+	f.cancelErr = []error{errors.New("connection reset")}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	stop()
+	<-done
+	time.Sleep(200 * time.Millisecond) // the retry ran, and was refused as not pending
+	if got := statusOf(rt.approvalStatusOp(context.Background(), "appr-p")); got != "withdrawn" {
+		t.Fatalf("status after a lost answer = %q, want withdrawn", got)
 	}
 }
