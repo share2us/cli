@@ -268,14 +268,10 @@ func maskWord(w string) (string, bool) {
 	return m[1] + m[2] + "[secret]" + m[4], true
 }
 
-// secretScanMu serializes the secret scanner: cli-core's is not safe for concurrent use, and approval checks run
-// concurrently (hooks of parallel tool calls, a hosted session's permission prompts).
-var secretScanMu sync.Mutex
-
-// scanSecrets is clicore.ScanBytesForSecrets, one call at a time (see secretScanMu). Every daemon scan goes through it.
+// scanSecrets is clicore.ScanBytesForSecrets with the daemon's options. Every daemon scan goes through it. Approval
+// checks call it concurrently (hooks of parallel tool calls, a hosted session's permission prompts); cli-core is safe
+// for that since v0.98.1.
 func scanSecrets(b []byte) (clicore.SecretScanResult, error) {
-	secretScanMu.Lock()
-	defer secretScanMu.Unlock()
 	return clicore.ScanBytesForSecrets(b, clicore.SecretScanOptions{})
 }
 
