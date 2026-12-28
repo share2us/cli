@@ -95,23 +95,45 @@ func (rt *Runtime) leaveApproval(ctx context.Context, id string, withdraw bool) 
 		delete(s.withdrawn, id)
 		s.mu.Unlock()
 	}
+	// refused: the server would not withdraw it. It may be withdrawn already (an earlier try reached the server but
+	// its answer was lost) or ran out: then it stays noted. Otherwise it was answered, or is not this device's.
+	refused := func() bool {
+		ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+		defer cancel()
+		if st, err := ac.GetApproval(ctx, id); err == nil && st.Status == "expired" {
+			return true
+		}
+		unnote()
+		return false
+	}
 	err := attempt()
 	if err == nil {
 		return true
 	}
 	if !retryableWithdraw(err) {
-		unnote() // refused: it was answered, or is not this device's
-		return false
+		return refused()
 	}
 	// The server could not be reached (or failed): keep trying for a little while in the background, so a dropped
-	// call does not leave the stale request pending. The prompt goes on as if it was not withdrawn.
+	// call does not leave the stale request pending. The prompt goes on as if it was not withdrawn. A try is skipped
+	// once anyone waits on the request again (a hosted prompt or the hook joined it meanwhile).
+	retries := withdrawRetries
 	go func() {
-		for _, wait := range withdrawRetries {
+		for _, wait := range retries {
 			time.Sleep(wait)
-			if err := attempt(); err == nil {
-				return
-			} else if !retryableWithdraw(err) {
+			s.mu.Lock()
+			_, hookJoined := s.hookJoined[id]
+			rejoined := s.waiters[id] > 0 || hookJoined
+			s.mu.Unlock()
+			if rejoined {
 				break
+			}
+			err := attempt()
+			if err == nil {
+				return
+			}
+			if !retryableWithdraw(err) {
+				refused()
+				return
 			}
 		}
 		unnote()

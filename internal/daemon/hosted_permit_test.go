@@ -875,3 +875,62 @@ func TestAWithdrawThatDidNotReachTheServerIsTriedAgain(t *testing.T) {
 	<-done
 	waitUntil(t, "the withdraw on its third try", func() bool { return slices.Equal(f.withdrawn(), []string{"appr-p"}) })
 }
+
+// A background retry is skipped once someone waits on the request again.
+func TestAWithdrawRetryStopsWhenTheRequestIsJoinedAgain(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	old := withdrawRetries
+	withdrawRetries = []time.Duration{time.Second} // after the hook has joined, even under -race
+	t.Cleanup(func() { withdrawRetries = old })
+	f.cancelErr = []error{errors.New("connection reset")}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	stop()
+	<-done
+	// The hook joins the still-pending request before the retry.
+	if d := statusOfDecision(rt.approvalCheck(context.Background(), map[string]string{"session": "sess-w", "tool": "Bash", "text": "rm -rf build"})); d != "pending" {
+		t.Fatalf("hook ask: %q", d)
+	}
+	if n := len(f.asked()); n != 1 {
+		t.Fatalf("the hook did not join the pending request (%d requests)", n)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if w := f.withdrawn(); len(w) != 0 {
+		t.Fatalf("the retry withdrew a request the hook joined: %q", w)
+	}
+}
+
+// A withdraw whose answer was lost: the next try is refused because the request is already withdrawn, and the
+// request stays noted as withdrawn (an ask polling it asks again, not refuses).
+func TestAWithdrawWhoseAnswerWasLostStaysNoted(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	old := withdrawRetries
+	withdrawRetries = []time.Duration{10 * time.Millisecond}
+	t.Cleanup(func() { withdrawRetries = old })
+	f.onCancel = func() {
+		f.mu.Lock()
+		if len(f.cancelErr) > 0 {
+			f.status = "expired" // the first try reached the server; its answer is lost below
+		}
+		f.mu.Unlock()
+	}
+	f.cancelErr = []error{errors.New("connection reset")}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	stop()
+	<-done
+	time.Sleep(200 * time.Millisecond) // the retry ran, and was refused as not pending
+	if got := statusOf(rt.approvalStatusOp(context.Background(), "appr-p")); got != "withdrawn" {
+		t.Fatalf("status after a lost answer = %q, want withdrawn", got)
+	}
+}
