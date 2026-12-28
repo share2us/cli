@@ -385,3 +385,50 @@ func TestLiveScreenMustPassTheSameChecks(t *testing.T) {
 		}
 	}
 }
+
+// After a run's paste error and the wait, only our command (or its start) is cleared; text the owner typed in
+// the meantime is left alone.
+func TestRunPasteErrorClearsOnlyOurCommand(t *testing.T) {
+	for name, c := range map[string]struct {
+		input   string
+		cleared bool
+	}{
+		"owner's text":     {"my own note", false},
+		"our command":      {"! echo hi", true},
+		"start of it":      {"! ech", true},
+		"empty":            {"", false},
+		"ours plus theirs": {"! echo hi and more", false},
+	} {
+		_, _, z := runHarness(t, c.input, clicore.ApprovalState{})
+		clearOnlyOurCommand(context.Background(), z, resolvedZellijPane{Session: "renamed", Pane: "4"}, "echo hi")
+		z.mu.Lock()
+		got := z.live.text
+		z.mu.Unlock()
+		if cleared := got == "" && c.input != ""; cleared != c.cleared {
+			t.Errorf("%s: input now %q, cleared=%v, want %v", name, got, cleared, c.cleared)
+		}
+	}
+}
+
+// A ghost suggestion is probed (a key typed and removed) only once every other check has passed: a prompt held
+// back by another check (here: an earlier hop in this window is still open) neither probes nor scrolls.
+func TestHeldBackPromptDoesNotProbeTheSuggestion(t *testing.T) {
+	fastPasteError(t)
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{text: "! ip -4 addr"} // stable text: a suggestion candidate on every look
+	if _, _, ok := runtime.hub().beginTypedForProcess("win-1", ChannelDelivery{RequestID: "req-earlier"}, 123); !ok {
+		t.Fatal("could not open the earlier hop")
+	}
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
+	ctx, cancel := context.WithCancel(context.Background())
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-held", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	waitIdle(t, runtime)
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if z.scrolls != 0 || len(z.keys) != 0 {
+		t.Fatalf("scrolled %d times and sent keys %v for a held-back prompt", z.scrolls, z.keys)
+	}
+}

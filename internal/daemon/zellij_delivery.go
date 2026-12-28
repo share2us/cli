@@ -84,7 +84,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		rt.noteTypedBlock(req.ID, "a turn is running in that window; it is typed as soon as that turn ends")
 		return false
 	}
-	if !safeClaudeInput(before) && rt.inputIsOnlySuggestion(ctx, z, pane, req.TargetSessionID, before) {
+	if !safeClaudeInput(before) && rt.suggestionCandidate(req.TargetSessionID, before) {
 		before = "" // Claude's ghost-text suggestion, not anyone's draft: typing replaces it
 		suggestion = true
 	} else if st := parseClaudeScreen(before); !safeClaudeInput(before) && !st.InputEmpty {
@@ -174,6 +174,15 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	// shows frozen rows), so a prompt held back by any check does not pull the owner's view down on every poll.
 	// The live screen must say the same, or nothing is typed this time and the next poll judges the live
 	// screen. (Its typed-delivery slot is spent, like any other late refusal; this is rare.)
+	// The suggestion probe types a key and reads the screen, so it too runs only now that every refusal check
+	// has passed. A draft (not a suggestion) is left alone this time and handled as a draft from the next poll.
+	if suggestion && !rt.probeSuggestion(ctx, z, pane, req.TargetSessionID, judged) {
+		rt.hub().withdraw(req.TargetSessionID, req.ID)
+		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		rt.noteTypedBlock(req.ID, typedBlockReason(judged))
+		rt.hopNotStarted(deps, req, newly)
+		return false
+	}
 	if !liveScreenAgrees(ctx, z, pane, judged, suggestion) {
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
@@ -651,31 +660,32 @@ func (rt *Runtime) dropCancelledPaste(req clicore.AgentRequest, deps Deps) {
 		Target: req.TargetSessionID, Mode: "typed", Status: "cancelled"})
 }
 
-// inputIsOnlySuggestion tells Claude's Tab-to-accept suggestion from a real draft. They look
-// the same in a screen dump (no dim attribute survives), so it asks the input: one typed
-// character replaces a suggestion but is appended to a draft. The character is removed at once
-// either way, so a draft is left exactly as it was. Probed only when the text has not changed
-// since the last look (nobody is typing) and never twice for the same draft.
-func (rt *Runtime) inputIsOnlySuggestion(ctx context.Context, z zellijDriver, pane resolvedZellijPane, session, screen string) bool {
+// suggestionCandidate: the input holds one-row text that has stayed the same since the last look and is not
+// already known to be the owner's draft, so it may be Claude's Tab-to-accept suggestion. They look the same in a
+// screen dump (no dim attribute survives); probeSuggestion tells them apart once every other check has passed.
+func (rt *Runtime) suggestionCandidate(session, screen string) bool {
 	st := parseClaudeScreen(screen)
 	if !claudeUIReady(screen) || st.Busy || st.Dialog || st.InputEmpty || st.Input == "" {
 		return false
 	}
 	text := strings.TrimSpace(st.Input)
 	rt.typedBlockMu.Lock()
+	defer rt.typedBlockMu.Unlock()
 	if rt.inputSeen == nil {
 		rt.inputSeen, rt.draftKnown = map[string]string{}, map[string]string{}
 	}
 	stable := rt.inputSeen[session] == text
 	rt.inputSeen[session] = text
-	knownDraft := rt.draftKnown[session] == text
-	rt.typedBlockMu.Unlock()
-	if !stable || knownDraft {
-		return false
-	}
-	// The probe reads the screen back, so it must see the live one: a scrolled-up pane shows frozen rows, where
-	// the probe key never appears and a suggestion would be taken for a draft. Not probed if the live input
-	// differs; the next look starts over.
+	return stable && rt.draftKnown[session] != text
+}
+
+// probeSuggestion asks the input: one typed character replaces a suggestion but is appended to a draft. The
+// character is removed at once either way, so a draft is left exactly as it was, and a draft is recorded so it
+// is never probed twice. The probe reads the screen back, so it scrolls to the live one first: on a scrolled-up
+// pane the key would never show and a suggestion would be taken for a draft. Not probed if the live input
+// differs from what was judged.
+func (rt *Runtime) probeSuggestion(ctx context.Context, z zellijDriver, pane resolvedZellijPane, session, screen string) bool {
+	text := strings.TrimSpace(parseClaudeScreen(screen).Input)
 	toLiveScreen(ctx, z, pane)
 	if live, err := z.Dump(ctx, pane.Session, pane.Pane); err != nil || strings.TrimSpace(parseClaudeScreen(live).Input) != text {
 		return false

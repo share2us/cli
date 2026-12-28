@@ -375,7 +375,9 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	}
 	if !shown {
 		if pasteErr != nil {
-			_ = clearClaudeInput(ctx, z, pane)
+			// 30 s have passed: the input may now hold the owner's own typing. Only our command (or the part
+			// of it that arrived) is cleared; anything else is theirs and left alone.
+			clearOnlyOurCommand(ctx, z, pane, p.command)
 			return runFailed, "typing into the window failed."
 		}
 		_ = clearClaudeInput(ctx, z, pane) // never press Enter on something that is not exactly the command
@@ -395,6 +397,23 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	releaseGuard()
 	// The inline path never offers an owner terminal: only run_terminal.go opens a session.
 	return runDone, rt.collectRunOutput(ctx, z, pane, before, p.command)
+}
+
+// clearOnlyOurCommand empties the input only when it holds the approved command or the start of it (a late or
+// partial paste), never text the owner typed.
+func clearOnlyOurCommand(ctx context.Context, z zellijDriver, pane resolvedZellijPane, command string) {
+	screen, err := z.Dump(ctx, pane.Session, pane.Pane)
+	if err != nil {
+		return
+	}
+	input, ok := bashModeInput(screen)
+	if !ok {
+		input = parseClaudeScreen(screen).Input
+	}
+	got := withoutWhitespace(strings.TrimPrefix(strings.TrimSpace(input), "!"))
+	if got != "" && strings.HasPrefix(withoutWhitespace(command), got) {
+		_ = clearClaudeInput(ctx, z, pane)
+	}
 }
 
 // waitForPastedRun: the input shows exactly the command (Claude may drop or keep the leading
