@@ -77,6 +77,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	judged := before // the screen as read; `before` may be blanked below when it only holds a suggestion
 	suggestion := false
 	var stash setAside // the owner's stale draft, set aside just before the paste and typed back after
+	staleText := ""
 	if turnRunning(before) {
 		// Never typed while a turn runs, even when forced (owner, 2026-12-22). Claude would queue it behind the
 		// running turn and give its prompt hook that turn's id, so the owner's Stop could end the hop's guard
@@ -98,12 +99,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 			rt.noteTypedBlock(req.ID, typedBlockReason(before))
 			return false
 		}
-		kept, err := saveDraftStash(req.TargetSessionID, draft)
-		if err != nil {
-			rt.noteTypedBlock(req.ID, typedBlockReason(before))
-			return false
-		}
-		stash = kept
+		staleText = draft // saved to its file only once every check has passed, just before the input is cleared
 	} else if !safeClaudeInput(before) {
 		rt.noteTypedBlock(req.ID, typedBlockReason(before))
 		return false
@@ -198,8 +194,21 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		rt.hopNotStarted(deps, req, newly)
 		return false
 	}
-	if stash.text != "" {
-		// Only now, with every other check passed, is the owner's draft taken out of the input.
+	if staleText != "" {
+		// Only now, with every other check passed, is the owner's draft saved and taken out of the input. (Saved
+		// earlier, every refused poll would leave another file behind.)
+		kept, err := saveDraftStash(req.TargetSessionID, staleText)
+		if err != nil {
+			if reserved {
+				rt.refundTypedDelivery(req.TargetSessionID)
+			}
+			rt.hub().withdraw(req.TargetSessionID, req.ID)
+			_ = EndTypedGuard(req.TargetSessionID, req.ID)
+			rt.noteTypedBlock(req.ID, typedBlockReason(judged))
+			rt.hopNotStarted(deps, req, newly)
+			return false
+		}
+		stash = kept
 		if !clearClaudeInput(ctx, z, pane) {
 			rt.putBackDraft(ctx, z, pane, req, stash)
 			rt.hub().withdraw(req.TargetSessionID, req.ID)

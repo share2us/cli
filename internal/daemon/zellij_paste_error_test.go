@@ -470,3 +470,27 @@ func TestDraftProbeDoesNotUseATypedSlot(t *testing.T) {
 		t.Fatalf("typed counter = %d %q %v, want 1 (the probe must not use a slot)", n, reason, err)
 	}
 }
+
+// A prompt held back while the owner's stale draft is in the input (here: an earlier hop in this window is
+// still open) saves no draft file: it is saved only just before the input is cleared.
+func TestHeldBackPromptLeavesNoDraftFiles(t *testing.T) {
+	fastPasteError(t) // draftStaleAfter = 0: the draft is stale at once
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{text: "my draft"}
+	runtime.typedBlockMu.Lock() // already probed: the owner's draft, not a suggestion
+	runtime.inputSeen, runtime.draftKnown = map[string]string{"win-1": "my draft"}, map[string]string{"win-1": "my draft"}
+	runtime.typedBlockMu.Unlock()
+	if _, _, ok := runtime.hub().beginTypedForProcess("win-1", ChannelDelivery{RequestID: "req-earlier"}, 123); !ok {
+		t.Fatal("could not open the earlier hop")
+	}
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
+	ctx, cancel := context.WithCancel(context.Background())
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-behind", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	time.Sleep(50 * time.Millisecond) // many hold polls at 1 ms
+	cancel()
+	waitIdle(t, runtime)
+	if n := stashedDrafts(t); n != 0 {
+		t.Fatalf("%d draft files left behind by a held-back prompt", n)
+	}
+}
