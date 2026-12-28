@@ -33,7 +33,8 @@ type permitApprovals struct {
 	consumed  bool
 	continued int
 	cancelled []string
-	onCancel  func() // called as a withdraw reaches the server, before it is applied
+	onCancel  func()  // called as a withdraw reaches the server, before it is applied
+	cancelErr []error // errors the next withdraws fail with, in order
 }
 
 func (f *permitApprovals) CancelApproval(_ context.Context, id string) error {
@@ -42,8 +43,15 @@ func (f *permitApprovals) CancelApproval(_ context.Context, id string) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if len(f.cancelErr) > 0 {
+		err := f.cancelErr[0]
+		f.cancelErr = f.cancelErr[1:]
+		if err != nil {
+			return err
+		}
+	}
 	if f.status != "pending" && f.status != "" {
-		return errors.New("not_pending") // like the server: an answered request is not withdrawn
+		return &clicore.APIError{Status: 409, Code: "not_pending"} // like the server: an answered request is not withdrawn
 	}
 	f.cancelled = append(f.cancelled, id)
 	f.status = "expired"
@@ -847,4 +855,23 @@ func TestNoAskingAgainAtTheEndOfTheHold(t *testing.T) {
 	if n := len(f.asked()); n != 1 {
 		t.Fatalf("asked the owner again with no time left: %d requests", n)
 	}
+}
+
+// A withdraw the server did not get (a network error) is tried again in the background; a refusal is not.
+func TestAWithdrawThatDidNotReachTheServerIsTriedAgain(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	old := withdrawRetries
+	withdrawRetries = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
+	t.Cleanup(func() { withdrawRetries = old })
+	f.cancelErr = []error{errors.New("connection reset"), &clicore.APIError{Status: 502}}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	stop()
+	<-done
+	waitUntil(t, "the withdraw on its third try", func() bool { return slices.Equal(f.withdrawn(), []string{"appr-p"}) })
 }

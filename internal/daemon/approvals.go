@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -83,13 +84,50 @@ func (rt *Runtime) leaveApproval(ctx context.Context, id string, withdraw bool) 
 	}
 	s.withdrawn[id] = now
 	s.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	if c.CancelApproval(ctx, id) != nil {
+	bg := context.WithoutCancel(ctx)
+	attempt := func() error {
+		ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+		defer cancel()
+		return c.CancelApproval(ctx, id)
+	}
+	unnote := func() {
 		s.mu.Lock()
 		delete(s.withdrawn, id)
 		s.mu.Unlock()
+	}
+	err := attempt()
+	if err == nil {
+		return true
+	}
+	if !retryableWithdraw(err) {
+		unnote() // refused: it was answered, or is not this device's
 		return false
+	}
+	// The server could not be reached (or failed): keep trying for a little while in the background, so a dropped
+	// call does not leave the stale request pending. The prompt goes on as if it was not withdrawn.
+	go func() {
+		for _, wait := range withdrawRetries {
+			time.Sleep(wait)
+			if err := attempt(); err == nil {
+				return
+			} else if !retryableWithdraw(err) {
+				break
+			}
+		}
+		unnote()
+	}()
+	return false
+}
+
+// withdrawRetries are the waits before each further try of a withdraw the server did not get.
+var withdrawRetries = []time.Duration{2 * time.Second, 10 * time.Second, 30 * time.Second}
+
+// retryableWithdraw: the withdraw may not have reached the server (a network error, or a server error), unlike a
+// refusal (4xx: already answered, or not this device's request).
+func retryableWithdraw(err error) bool {
+	var apiErr *clicore.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Status >= 500
 	}
 	return true
 }
