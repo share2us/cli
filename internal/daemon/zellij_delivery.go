@@ -142,6 +142,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		return false
 	}
 	count, limitReason, limitErr := rt.reserveTypedDelivery(req.TargetSessionID)
+	reserved := limitErr == nil && limitReason == "" // a slot was taken (a forced send past the cap takes none)
 	if force && limitReason != "" {
 		limitReason = "" // the owner asked for this one
 	}
@@ -173,10 +174,13 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	// Every check says type now: only at this point is the pane scrolled to its live screen (a scrolled-up pane
 	// shows frozen rows), so a prompt held back by any check does not pull the owner's view down on every poll.
 	// The live screen must say the same, or nothing is typed this time and the next poll judges the live
-	// screen. (Its typed-delivery slot is spent, like any other late refusal; this is rare.)
+	// screen. Nothing was typed, so the typed-delivery slot is given back.
 	// The suggestion probe types a key and reads the screen, so it too runs only now that every refusal check
 	// has passed. A draft (not a suggestion) is left alone this time and handled as a draft from the next poll.
 	if suggestion && !rt.probeSuggestion(ctx, z, pane, req.TargetSessionID, judged) {
+		if reserved {
+			rt.refundTypedDelivery(req.TargetSessionID) // nothing was typed: it must not count
+		}
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
 		rt.noteTypedBlock(req.ID, typedBlockReason(judged))
@@ -184,6 +188,9 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		return false
 	}
 	if !liveScreenAgrees(ctx, z, pane, judged, suggestion) {
+		if reserved {
+			rt.refundTypedDelivery(req.TargetSessionID)
+		}
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
 		rt.noteTypedBlock(req.ID, "the window changed while it was checked")
@@ -538,6 +545,13 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				// As on the verified path: the daemon may have ended it (a release, a dead session) with its own
 				// reason, and the typed-guard marker must go with it, or every later tool call stays blocked.
 				msg := rt.hub().takeEndReason(req.ID)
+				if msg == "" && u.pasteErr && !entered {
+					// The owner started a turn of their own while a paste zellij reported as failed was still
+					// unconfirmed: their prompt was not this one (ours binds to this hop), so it never ran.
+					// Back to the wait, not "failed"; the draft stays saved (keepDraft) as their input is busy.
+					backToWait(false)
+					return
+				}
 				if msg == "" {
 					msg = "The typed turn was interrupted by a later owner turn."
 				}

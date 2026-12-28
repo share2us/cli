@@ -134,6 +134,8 @@ func TestEscapeOnlyReachesALiveClaudePane(t *testing.T) {
 		"a shell":    func(p *zellijPaneInfo) { p.Command = "zsh" },
 		"unlisted":   func(*zellijPaneInfo) {},                   // list-panes fails (zellij's 1 s timeout): Esc is still sent
 		"no command": func(p *zellijPaneInfo) { p.Command = "" }, // zellij's 100 ms command lookup timed out
+		"codex":      func(p *zellijPaneInfo) { p.Command = "codex" },
+		"s2u codex":  func(p *zellijPaneInfo) { p.Command = "s2u codex --resume x" },
 	} {
 		runtime, z, _ := typedRuntime(t)
 		change(&z.panes["renamed"][0])
@@ -143,7 +145,7 @@ func TestEscapeOnlyReachesALiveClaudePane(t *testing.T) {
 		}
 		runtime.pressEscape(context.Background(), "win-1", session, "4")
 		want := 0
-		if name == "live" || name == "unlisted" || name == "no command" {
+		if name == "live" || name == "unlisted" || name == "no command" || name == "codex" || name == "s2u codex" {
 			want = 1
 		}
 		if n := escapes(z); n != want {
@@ -430,5 +432,52 @@ func TestHeldBackPromptDoesNotProbeTheSuggestion(t *testing.T) {
 	defer z.mu.Unlock()
 	if z.scrolls != 0 || len(z.keys) != 0 {
 		t.Fatalf("scrolled %d times and sent keys %v for a held-back prompt", z.scrolls, z.keys)
+	}
+}
+
+// A late refusal that types nothing (the probe found the owner's draft, not a suggestion) gives back its
+// typed-delivery slot, so a waiting prompt cannot use up the hourly cap by looking at a draft.
+func TestDraftProbeDoesNotUseATypedSlot(t *testing.T) {
+	fastPasteError(t)
+	old := draftStaleAfter
+	draftStaleAfter = time.Hour // the draft is never set aside here
+	t.Cleanup(func() { draftStaleAfter = old })
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{text: "my draft"}
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
+	ctx, cancel := context.WithCancel(context.Background())
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-probe", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	waitFor(t, func() bool { z.mu.Lock(); defer z.mu.Unlock(); return len(z.keys) >= 2 }) // probed: x, Backspace
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	waitIdle(t, runtime)
+	if n, reason, err := runtime.reserveTypedDelivery("win-1"); err != nil || reason != "" || n != 1 {
+		t.Fatalf("typed counter = %d %q %v, want 1 (the probe must not use a slot)", n, reason, err)
+	}
+}
+
+// An owner turn that starts while a paste zellij reported as failed is unconfirmed sends the prompt back to
+// the wait instead of failing it: the owner's prompt was not this one, so this one never ran.
+func TestOwnerTurnDuringAnUnconfirmedPasteErrorGoesBackToTheWait(t *testing.T) {
+	fastPasteError(t)
+	pasteErrSettle = time.Hour // stays unconfirmed
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{}
+	z.pasteErrs, z.pasteErrLost = 1, true
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-owner", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	waitForReport(t, c, "waiting", "could not be confirmed")
+	if !runtime.hub().abandonTyped("win-1", "req-owner") {
+		t.Fatal("could not abandon the typed hop (the owner's turn)")
+	}
+	waitForReport(t, c, "running", "Delivered") // back in the wait, then typed again once the window was free
+	for _, r := range c.reportsSnapshot() {
+		if r[0] == "failed" {
+			t.Fatalf("an unconfirmed paste was failed by the owner's own turn: %v", c.reportsSnapshot())
+		}
 	}
 }

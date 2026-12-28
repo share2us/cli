@@ -331,16 +331,30 @@ func isClaudePaneCommand(command string) bool {
 }
 
 func isClaudePaneCommandFor(command, currentExecutable string) bool {
+	return isToolPaneCommandFor(command, "claude", currentExecutable)
+}
+
+// isAgentPaneCommand: the pane runs one of the agents Share2Us delivers to (Claude or Codex), directly or
+// through the s2u wrapper. Used where either tool's window may be the target (interrupting a cancelled task).
+func isAgentPaneCommand(command string) bool {
+	wrapper := ""
+	if exe, err := os.Executable(); err == nil {
+		wrapper = strings.ToLower(filepath.Base(exe))
+	}
+	return isToolPaneCommandFor(command, "claude", wrapper) || isToolPaneCommandFor(command, "codex", wrapper)
+}
+
+func isToolPaneCommandFor(command, tool, currentExecutable string) bool {
 	fields := strings.Fields(command)
 	if len(fields) == 0 {
 		return false
 	}
 	base := strings.ToLower(filepath.Base(strings.Trim(fields[0], "'\"")))
-	if base == "claude" || base == "claude.exe" {
+	if base == tool || base == tool+".exe" {
 		return true
 	}
 	knownWrapper := base == "s2u" || base == "s2u.exe" || base == "share2us" || base == "share2us.exe" || base == strings.ToLower(currentExecutable)
-	return knownWrapper && len(fields) > 1 && strings.Trim(fields[1], "'\"") == "claude"
+	return knownWrapper && len(fields) > 1 && strings.Trim(fields[1], "'\"") == tool
 }
 
 var (
