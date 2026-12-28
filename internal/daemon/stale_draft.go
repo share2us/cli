@@ -87,48 +87,54 @@ func (rt *Runtime) staleDraft(session, screen string) (string, bool) {
 	return text, time.Since(d.since) >= draftStaleAfter
 }
 
-// draftStashPath: where a set-aside draft is kept until it is back in the input, so a crash or
-// a failed restore never loses it. Local only (0600); it is never sent anywhere.
-func draftStashPath(session string) string {
+// setAside is an owner's draft taken out of the input for a prompt, and the file it is kept in until it is back
+// in the input, so a crash or a failed restore never loses it. Local only (0600); it is never sent anywhere.
+type setAside struct {
+	text string
+	file string
+}
+
+// draftStashDir: where set-aside drafts are kept.
+func draftStashDir() string {
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		dir = os.TempDir()
 	}
+	return filepath.Join(dir, "share2us", "draft-stash")
+}
+
+// saveDraftStash keeps a draft in a file of its own (a new, unique name every time), so no later draft, from
+// this hop or another one in the same window, can overwrite one the owner may be told about.
+func saveDraftStash(session, text string) (setAside, error) {
+	dir := draftStashDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return setAside{}, err
+	}
 	safe := strings.Map(func(r rune) rune {
-		if r == '/' || r == '\\' || r == '.' || r < ' ' {
+		if r == '/' || r == '\\' || r == '.' || r == '*' || r < ' ' {
 			return '_'
 		}
 		return r
 	}, session)
-	return filepath.Join(dir, "share2us", "draft-stash", safe+".txt")
+	f, err := os.CreateTemp(dir, safe+"-*.txt") // created 0600
+	if err != nil {
+		return setAside{}, err
+	}
+	_, werr := f.WriteString(text)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(f.Name())
+		return setAside{}, werr
+	}
+	return setAside{text: text, file: f.Name()}, nil
 }
 
-func saveDraftStash(session, text string) error {
-	p := draftStashPath(session)
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return err
+func dropDraftStash(d setAside) {
+	if d.file != "" {
+		_ = os.Remove(d.file)
 	}
-	return os.WriteFile(p, []byte(text), 0o600)
-}
-
-func dropDraftStash(session string) { _ = os.Remove(draftStashPath(session)) }
-
-// keepDraftStash moves a draft that could not be put back out of the session's one stash slot, into a file of
-// its own named after the request, and returns where it is. The slot is reused by the next set-aside draft,
-// which would otherwise overwrite the one the owner was just told about. Falls back to the slot's path.
-func keepDraftStash(session, request string) string {
-	slot := draftStashPath(session)
-	safe := strings.Map(func(r rune) rune {
-		if r == '/' || r == '\\' || r == '.' || r < ' ' {
-			return '_'
-		}
-		return r
-	}, request)
-	kept := strings.TrimSuffix(slot, ".txt") + "-" + safe + ".txt"
-	if os.Rename(slot, kept) != nil {
-		return slot
-	}
-	return kept
 }
 
 // clearClaudeInput empties a one-row input (end of line, then delete to the start) and checks it.

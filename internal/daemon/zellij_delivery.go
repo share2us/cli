@@ -76,7 +76,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	}
 	judged := before // the screen as read; `before` may be blanked below when it only holds a suggestion
 	suggestion := false
-	stash := "" // the owner's stale draft, set aside just before the paste and typed back after
+	var stash setAside // the owner's stale draft, set aside just before the paste and typed back after
 	if turnRunning(before) {
 		// Never typed while a turn runs, even when forced (owner, 2026-12-22). Claude would queue it behind the
 		// running turn and give its prompt hook that turn's id, so the owner's Stop could end the hop's guard
@@ -98,11 +98,12 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 			rt.noteTypedBlock(req.ID, typedBlockReason(before))
 			return false
 		}
-		if err := saveDraftStash(req.TargetSessionID, draft); err != nil {
+		kept, err := saveDraftStash(req.TargetSessionID, draft)
+		if err != nil {
 			rt.noteTypedBlock(req.ID, typedBlockReason(before))
 			return false
 		}
-		stash = draft
+		stash = kept
 	} else if !safeClaudeInput(before) {
 		rt.noteTypedBlock(req.ID, typedBlockReason(before))
 		return false
@@ -197,7 +198,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		rt.hopNotStarted(deps, req, newly)
 		return false
 	}
-	if stash != "" {
+	if stash.text != "" {
 		// Only now, with every other check passed, is the owner's draft taken out of the input.
 		if !clearClaudeInput(ctx, z, pane) {
 			rt.putBackDraft(ctx, z, pane, req, stash)
@@ -265,7 +266,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 			unverifiedPaste{visible: visible, draft: stash})
 		return true
 	}
-	if stash != "" {
+	if stash.text != "" {
 		rt.putBackDraft(ctx, z, pane, req, stash)
 	}
 	rt.finishTypedInject(ctx, client, deps, req, shown, result, aborted, waited, pane)
@@ -274,12 +275,12 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 
 // putBackDraft types the owner's set-aside draft back into the input. If that can't be done
 // exactly, the draft stays in its local stash file and the owner is told where it is.
-func (rt *Runtime) putBackDraft(ctx context.Context, z zellijDriver, pane resolvedZellijPane, req clicore.AgentRequest, draft string) {
-	if restoreDraft(ctx, z, pane, draft) {
-		dropDraftStash(req.TargetSessionID)
+func (rt *Runtime) putBackDraft(ctx context.Context, z zellijDriver, pane resolvedZellijPane, req clicore.AgentRequest, draft setAside) {
+	if restoreDraft(ctx, z, pane, draft.text) {
+		dropDraftStash(draft)
 		return
 	}
-	rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and couldn't be put back. It is saved in "+keepDraftStash(req.TargetSessionID, req.ID)+".")
+	rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and couldn't be put back. It is saved in "+draft.file+".")
 }
 
 func safeTerminalText(s string) (string, bool) {
@@ -472,7 +473,7 @@ type unverifiedPaste struct {
 	// draft is the owner's text set aside for this prompt ("" when none). It is typed back once the input is
 	// empty again (after our Enter, or when the text never arrived); if the hop ends another way it stays in
 	// its stash file and the owner is told where.
-	draft string
+	draft setAside
 	// pasteErr: zellij reported an error for the paste, so whether it arrived is unknown. An empty input then
 	// only counts as "never arrived" once the live screen shows it on pasteErrEmptyReads reads spanning at
 	// least pasteErrSettle (Claude draws a bracketed paste late; a scrolled pane shows frozen rows), and a
@@ -516,18 +517,18 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		backToWait := func(putBack bool) {
 			rt.hub().withdraw(req.TargetSessionID, req.ID)
 			_ = EndTypedGuard(req.TargetSessionID, req.ID)
-			if putBack && draft != "" && u.allowEnter {
+			if putBack && draft.text != "" && u.allowEnter {
 				// Our text never arrived (or was cleared): the input is the owner's again.
 				rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft)
-				draft = ""
+				draft = setAside{}
 			}
 			rt.holdInject(ctx, client, runner, deps, req, shown, prompt, senderName, cwd)
 		}
 		// keepDraft: the hop ends with the draft still set aside; it stays in its stash file.
 		keepDraft := func() {
-			if draft != "" {
-				rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and was not put back. It is saved in "+keepDraftStash(req.TargetSessionID, req.ID)+".")
-				draft = ""
+			if draft.text != "" {
+				rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and was not put back. It is saved in "+draft.file+".")
+				draft = setAside{}
 			}
 		}
 		defer keepDraft()
@@ -545,13 +546,6 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				// As on the verified path: the daemon may have ended it (a release, a dead session) with its own
 				// reason, and the typed-guard marker must go with it, or every later tool call stays blocked.
 				msg := rt.hub().takeEndReason(req.ID)
-				if msg == "" && u.pasteErr && !entered {
-					// The owner started a turn of their own while a paste zellij reported as failed was still
-					// unconfirmed: their prompt was not this one (ours binds to this hop), so it never ran.
-					// Back to the wait, not "failed"; the draft stays saved (keepDraft) as their input is busy.
-					backToWait(false)
-					return
-				}
 				if msg == "" {
 					msg = "The typed turn was interrupted by a later owner turn."
 				}
@@ -628,9 +622,9 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 						if rt.paneDriver().Enter(ctx, pane.Session, pane.Pane) == nil {
 							pressed = true
 							deps.logf("agent-bridge: typed inject %s submitted after re-check", req.ID)
-							if draft != "" {
+							if draft.text != "" {
 								rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft) // as on the verified path
-								draft = ""
+								draft = setAside{}
 							}
 						}
 					case !pressed && !state.Busy && state.InputEmpty && !holdEmpty:

@@ -334,16 +334,6 @@ func isClaudePaneCommandFor(command, currentExecutable string) bool {
 	return isToolPaneCommandFor(command, "claude", currentExecutable)
 }
 
-// isAgentPaneCommand: the pane runs one of the agents Share2Us delivers to (Claude or Codex), directly or
-// through the s2u wrapper. Used where either tool's window may be the target (interrupting a cancelled task).
-func isAgentPaneCommand(command string) bool {
-	wrapper := ""
-	if exe, err := os.Executable(); err == nil {
-		wrapper = strings.ToLower(filepath.Base(exe))
-	}
-	return isToolPaneCommandFor(command, "claude", wrapper) || isToolPaneCommandFor(command, "codex", wrapper)
-}
-
 func isToolPaneCommandFor(command, tool, currentExecutable string) bool {
 	fields := strings.Fields(command)
 	if len(fields) == 0 {

@@ -55,7 +55,7 @@ func TestPasteErrorThatLandedIsSubmittedOnce(t *testing.T) {
 	if z.enters() != 1 {
 		t.Fatalf("enter=%d, want the prompt submitted once", z.enters())
 	}
-	waitFor(t, func() bool { _, err := os.Stat(draftStashPath("win-1")); return os.IsNotExist(err) })
+	waitFor(t, func() bool { return stashedDrafts(t) == 0 })
 }
 
 // The paste reports an error and never arrived: the draft is typed back into the empty input, and the
@@ -122,7 +122,7 @@ func TestDeliveryScrollsThePaneToItsLiveScreenFirst(t *testing.T) {
 	}
 }
 
-// Esc goes only to a live Claude pane: zellij's send-keys exits 0 for a pane that is gone, and on a held
+// Esc goes only to a pane that is still there and not exited or held: zellij's send-keys exits 0 for a pane that is gone, and on a held
 // command pane Esc drops to a shell.
 func TestEscapeOnlyReachesALiveClaudePane(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -135,7 +135,7 @@ func TestEscapeOnlyReachesALiveClaudePane(t *testing.T) {
 		"unlisted":   func(*zellijPaneInfo) {},                   // list-panes fails (zellij's 1 s timeout): Esc is still sent
 		"no command": func(p *zellijPaneInfo) { p.Command = "" }, // zellij's 100 ms command lookup timed out
 		"codex":      func(p *zellijPaneInfo) { p.Command = "codex" },
-		"s2u codex":  func(p *zellijPaneInfo) { p.Command = "s2u codex --resume x" },
+		"npm codex":  func(p *zellijPaneInfo) { p.Command = "node /usr/lib/node_modules/@openai/codex/bin/codex.js" },
 	} {
 		runtime, z, _ := typedRuntime(t)
 		change(&z.panes["renamed"][0])
@@ -145,8 +145,8 @@ func TestEscapeOnlyReachesALiveClaudePane(t *testing.T) {
 		}
 		runtime.pressEscape(context.Background(), "win-1", session, "4")
 		want := 0
-		if name == "live" || name == "unlisted" || name == "no command" || name == "codex" || name == "s2u codex" {
-			want = 1
+		if name != "gone" && name != "held" && name != "exited" {
+			want = 1 // what runs in the pane is not checked: only gone, exited or held panes are refused
 		}
 		if n := escapes(z); n != want {
 			t.Errorf("%s pane: %d Esc sent, want %d", name, n, want)
@@ -308,20 +308,34 @@ func TestFrozenBusyScreenIsCheckedOnTheLiveScreen(t *testing.T) {
 	}
 }
 
-// A draft that could not be put back is moved out of the session's one stash slot, so the next set-aside draft
-// cannot overwrite the one the owner was told about.
-func TestKeptDraftIsNotOverwrittenByTheNext(t *testing.T) {
+// Every set-aside draft gets a file of its own, so a later one (from this hop or another in the window) can
+// never overwrite one the owner may be told about.
+func TestEachSetAsideDraftHasItsOwnFile(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	if err := saveDraftStash("win-1", "first draft"); err != nil {
+	first, err := saveDraftStash("win-1", "first draft")
+	if err != nil {
 		t.Fatal(err)
 	}
-	kept := keepDraftStash("win-1", "req-1")
-	if err := saveDraftStash("win-1", "second draft"); err != nil {
+	second, err := saveDraftStash("win-1", "second draft")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if b, err := os.ReadFile(kept); err != nil || string(b) != "first draft" {
-		t.Fatalf("kept draft at %s = %q, %v", kept, b, err)
+	if first.file == second.file {
+		t.Fatalf("both drafts went to %s", first.file)
 	}
+	if b, err := os.ReadFile(first.file); err != nil || string(b) != "first draft" {
+		t.Fatalf("first draft at %s = %q, %v", first.file, b, err)
+	}
+	if fi, err := os.Stat(first.file); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("first draft file mode = %v, %v", fi, err)
+	}
+}
+
+// stashedDrafts counts the set-aside draft files still kept.
+func stashedDrafts(t *testing.T) int {
+	t.Helper()
+	entries, _ := os.ReadDir(draftStashDir())
+	return len(entries)
 }
 
 // A prompt refused by a late check (here: its sender cancelled it) does not scroll the owner's pane: the
@@ -454,30 +468,5 @@ func TestDraftProbeDoesNotUseATypedSlot(t *testing.T) {
 	waitIdle(t, runtime)
 	if n, reason, err := runtime.reserveTypedDelivery("win-1"); err != nil || reason != "" || n != 1 {
 		t.Fatalf("typed counter = %d %q %v, want 1 (the probe must not use a slot)", n, reason, err)
-	}
-}
-
-// An owner turn that starts while a paste zellij reported as failed is unconfirmed sends the prompt back to
-// the wait instead of failing it: the owner's prompt was not this one, so this one never ran.
-func TestOwnerTurnDuringAnUnconfirmedPasteErrorGoesBackToTheWait(t *testing.T) {
-	fastPasteError(t)
-	pasteErrSettle = time.Hour // stays unconfirmed
-	runtime, z, dir := typedRuntime(t)
-	z.live = &liveInput{}
-	z.pasteErrs, z.pasteErrLost = 1, true
-	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
-		signedReq(t, clicore.AgentRequest{ID: "req-owner", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
-	waitForReport(t, c, "waiting", "could not be confirmed")
-	if !runtime.hub().abandonTyped("win-1", "req-owner") {
-		t.Fatal("could not abandon the typed hop (the owner's turn)")
-	}
-	waitForReport(t, c, "running", "Delivered") // back in the wait, then typed again once the window was free
-	for _, r := range c.reportsSnapshot() {
-		if r[0] == "failed" {
-			t.Fatalf("an unconfirmed paste was failed by the owner's own turn: %v", c.reportsSnapshot())
-		}
 	}
 }
