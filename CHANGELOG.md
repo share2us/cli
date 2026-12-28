@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261228105915] - 2026-12-28
+
 ### Fixed
 
 - Agents: a prompt typed into a Claude window in zellij is no longer typed twice when zellij reports an error for a paste that still arrived (zellij gives up waiting after one second but finishes the paste). It is sent once, only if the input holds exactly that prompt, and your unsent text is typed back after it. An approved command in the same situation runs once instead of being left typed but not run.
