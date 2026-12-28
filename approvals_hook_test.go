@@ -77,3 +77,27 @@ func TestAskOwnerSaysWhenTheActionWaitsForAnotherTurn(t *testing.T) {
 		t.Fatalf("ok=%v why=%q", ok, why)
 	}
 }
+
+// A request the hook joined was withdrawn by a hosted prompt of the session (they raced): the hook asks again, once,
+// and the owner's answer to the new request counts. A second withdrawal is refused like an expiry.
+func TestAskOwnerAsksAgainAfterAWithdrawnJoin(t *testing.T) {
+	noSleep := func(time.Duration) {}
+	in := hookInput{SessionID: "sess-1", ToolName: "Bash", ToolInput: map[string]any{"command": "ip -4 addr"}}
+	f := &fakeApprovalDaemon{decision: "pending", statuses: []string{"withdrawn", "approved"}}
+	if ok, why, _ := askOwner(in, "guard", approvalHold, f.call, noSleep); !ok {
+		t.Fatalf("after a withdrawn join: %q (calls %q)", why, f.calls)
+	}
+	checks := 0
+	for _, c := range f.calls {
+		if c == "approval-check" {
+			checks++
+		}
+	}
+	if checks != 2 {
+		t.Fatalf("approval-check calls = %d, want 2 (asked again once): %q", checks, f.calls)
+	}
+	f = &fakeApprovalDaemon{decision: "pending", statuses: []string{"withdrawn", "withdrawn"}}
+	if ok, why, _ := askOwner(in, "guard", approvalHold, f.call, noSleep); ok || why != "guard" {
+		t.Fatalf("withdrawn twice: ok=%v %q", ok, why)
+	}
+}

@@ -214,7 +214,7 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 					" Don't try it another way; finish what you can without it and say what you couldn't do.")
 			case "used":
 				return permitDeny("Share2Us: the owner allowed `" + check.Display + "` once, and another call already used it. Ask again if it is still needed.")
-			case "expired":
+			case "expired", "withdrawn":
 				if check.Created != "1" && !p.refiled {
 					// The request this prompt joined was withdrawn by the prompt that filed it (or ran out) while this
 					// one still waits: ask the owner again, once, instead of refusing what nobody refused.

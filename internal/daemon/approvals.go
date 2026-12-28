@@ -74,7 +74,19 @@ func (rt *Runtime) leaveApproval(ctx context.Context, id string, withdraw bool) 
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	return c.CancelApproval(ctx, id) == nil
+	if c.CancelApproval(ctx, id) != nil {
+		return false
+	}
+	now := time.Now()
+	s.mu.Lock()
+	for k, at := range s.withdrawn {
+		if now.Sub(at) > parkedLifetime {
+			delete(s.withdrawn, k)
+		}
+	}
+	s.withdrawn[id] = now
+	s.mu.Unlock()
+	return true
 }
 
 var (
@@ -393,6 +405,9 @@ type approvalState struct {
 	waiters    map[string]int
 	filed      map[string]bool
 	hookJoined map[string]time.Time // when the hook joined it; kept parkedLifetime at most
+	// withdrawn: requests this service withdrew, and when; reported as "withdrawn" (not "expired") to an ask still
+	// polling one, so that ask asks again instead of refusing (a hook join can race the withdraw).
+	withdrawn map[string]time.Time
 	// The bridge's client, runners and deps, for continuations started by the watcher.
 	client  AgentClient
 	runners map[string]AgentRunner
@@ -402,7 +417,8 @@ type approvalState struct {
 func (rt *Runtime) approvals() *approvalState {
 	rt.approvalsOnce.Do(func() {
 		rt.approvalsState = &approvalState{parked: map[string]parkedApproval{}, senders: map[string]string{},
-			waiters: map[string]int{}, filed: map[string]bool{}, hookJoined: map[string]time.Time{}}
+			waiters: map[string]int{}, filed: map[string]bool{}, hookJoined: map[string]time.Time{},
+			withdrawn: map[string]time.Time{}}
 	})
 	return rt.approvalsState
 }
@@ -637,7 +653,16 @@ func (rt *Runtime) approvalStatusOp(ctx context.Context, id string) daemonctl.Re
 			}
 		}
 	}
-	return jsonResp(map[string]string{"status": st.Status, "scope": st.Scope, "note": st.Note})
+	status := st.Status
+	if status == "expired" {
+		s := rt.approvals()
+		s.mu.Lock()
+		if _, ok := s.withdrawn[id]; ok {
+			status = "withdrawn" // this service withdrew it: whoever still polls it may ask again
+		}
+		s.mu.Unlock()
+	}
+	return jsonResp(map[string]string{"status": status, "scope": st.Scope, "note": st.Note})
 }
 
 // parkApproval: the hold ran out; watch the request and continue the task when it's allowed.

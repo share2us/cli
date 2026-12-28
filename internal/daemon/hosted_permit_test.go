@@ -59,6 +59,9 @@ func (f *permitApprovals) CreateApproval(_ context.Context, in clicore.ApprovalR
 		return "appr-p", "https://portal.example/approvals/appr-p/", false, nil
 	}
 	f.created = append(f.created, in)
+	if f.status == "expired" {
+		f.status, f.consumed = "pending", false // a new request waits for its own answer
+	}
 	return "appr-p", "https://portal.example/approvals/appr-p/", true, nil
 }
 
@@ -742,5 +745,25 @@ func TestAHookJoinBeforeTheFilingIsRecordedStillKeepsTheApproval(t *testing.T) {
 	<-done
 	if w := f.withdrawn(); len(w) != 0 {
 		t.Fatalf("a request the hook joined was withdrawn: %q", w)
+	}
+}
+
+// A request this service withdrew reads as "withdrawn" to an ask still polling it; one that ran out reads "expired".
+func TestAWithdrawnApprovalReadsAsWithdrawn(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	stop()
+	<-done
+	if got := statusOf(rt.approvalStatusOp(context.Background(), "appr-p")); got != "withdrawn" {
+		t.Fatalf("status of a withdrawn request = %q", got)
+	}
+	if got := statusOf(rt.approvalStatusOp(context.Background(), "appr-other")); got != "expired" {
+		t.Fatalf("status of a request that ran out = %q", got)
 	}
 }
