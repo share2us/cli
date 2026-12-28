@@ -801,7 +801,7 @@ func TestAWithdrawIsNotedBeforeTheServerIsTold(t *testing.T) {
 func TestAskingAgainKeepsTheFirstHold(t *testing.T) {
 	rt, project, f := withdrawRuntime(t)
 	old := hostedPermitHold
-	hostedPermitHold = 600 * time.Millisecond
+	hostedPermitHold = time.Second
 	t.Cleanup(func() { hostedPermitHold = old })
 	f.set("pending", "")
 	f.created = []clicore.ApprovalRequest{{CommandHash: ActionHash("Bash", "rm -rf build")}} // filed by a prompt now gone
@@ -812,14 +812,14 @@ func TestAskingAgainKeepsTheFirstHold(t *testing.T) {
 			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
 	}()
 	waitUntil(t, "the prompt to join", func() bool { return rt.waitersOn("appr-p") == 1 })
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(700 * time.Millisecond)
 	f.set("expired", "") // withdrawn late in the hold: it asks again, for what is left
 	waitUntil(t, "a new request", func() bool { return len(f.asked()) == 2 })
 	got := <-done
 	if got["behavior"] != "deny" {
 		t.Fatalf("answer: %v", got)
 	}
-	if d := time.Since(start); d > 900*time.Millisecond {
+	if d := time.Since(start); d > 1450*time.Millisecond {
 		t.Fatalf("the prompt waited %v, longer than one hold", d)
 	}
 }
