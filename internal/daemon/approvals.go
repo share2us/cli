@@ -72,11 +72,8 @@ func (rt *Runtime) leaveApproval(ctx context.Context, id string, withdraw bool) 
 	if !ok {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	if c.CancelApproval(ctx, id) != nil {
-		return false
-	}
+	// Noted before the server is told, so an ask that polls it while the withdraw is on its way reads "withdrawn";
+	// taken back if the server refuses (it was answered).
 	now := time.Now()
 	s.mu.Lock()
 	for k, at := range s.withdrawn {
@@ -86,6 +83,14 @@ func (rt *Runtime) leaveApproval(ctx context.Context, id string, withdraw bool) 
 	}
 	s.withdrawn[id] = now
 	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if c.CancelApproval(ctx, id) != nil {
+		s.mu.Lock()
+		delete(s.withdrawn, id)
+		s.mu.Unlock()
+		return false
+	}
 	return true
 }
 

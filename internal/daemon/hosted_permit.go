@@ -55,8 +55,10 @@ type hostedPermitRequest struct {
 	turnID  string // the running turn's id, "" when none was running
 	// running reports whether that turn is still the one running in the same process.
 	running func() bool
-	// refiled: this prompt already asked again after a request it joined was withdrawn (it asks again only once).
-	refiled bool
+	// refiled: this prompt already asked again after a request it joined was withdrawn (it asks again only once),
+	// within the hold that ends at deadline.
+	refiled  bool
+	deadline time.Time
 }
 
 func permitAllow(input map[string]any) map[string]any {
@@ -114,7 +116,7 @@ func (rt *Runtime) hostedControlRequest(ctx context.Context, h *hostedHost, e *h
 
 // hostedPermit decides one permission prompt; see the comment at the top of this file.
 func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[string]any {
-	if !p.guarded {
+	if !p.guarded && !p.refiled {
 		// The owner's own turn, with a session screen open: asked there (slice 4). If the screen goes away before an
 		// answer, it goes to the owner's approvals below.
 		if answer, decided := rt.askOnScreen(ctx, p); decided {
@@ -172,7 +174,10 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 	}
 	defer leave(false)
 	withdraw := func() bool { return leave(true) }
-	timer := time.NewTimer(hostedPermitHold)
+	if p.deadline.IsZero() {
+		p.deadline = time.Now().Add(hostedPermitHold)
+	}
+	timer := time.NewTimer(time.Until(p.deadline)) // asking again keeps the first ask's hold
 	defer timer.Stop()
 	tick := time.NewTicker(hostedPermitPoll)
 	defer tick.Stop()
