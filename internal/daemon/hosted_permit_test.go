@@ -37,10 +37,11 @@ type permitApprovals struct {
 func (f *permitApprovals) CancelApproval(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.cancelled = append(f.cancelled, id)
-	if f.status == "pending" || f.status == "" {
-		f.status = "expired"
+	if f.status != "pending" && f.status != "" {
+		return errors.New("not_pending") // like the server: an answered request is not withdrawn
 	}
+	f.cancelled = append(f.cancelled, id)
+	f.status = "expired"
 	return nil
 }
 
@@ -603,9 +604,9 @@ func TestTheHookSharesNoApprovalBetweenARequestAndNone(t *testing.T) {
 	}
 }
 
-// Only the prompt that filed a request withdraws it: one that joined it (the same turn asking again) leaves it for
-// the prompt that still waits.
-func TestOnlyThePromptThatFiledAnApprovalWithdrawsIt(t *testing.T) {
+// A request another ask joined (the same turn asking again) is not withdrawn: neither by the ask that joined it nor by
+// the one that filed it, since the other may still be waiting on it.
+func TestAnApprovalAnotherAskJoinedIsNotWithdrawn(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	old := hostedPermitPoll
 	hostedPermitPoll = 5 * time.Millisecond
@@ -637,7 +638,25 @@ func TestOnlyThePromptThatFiledAnApprovalWithdrawsIt(t *testing.T) {
 	}
 	stopFiler()
 	<-first
-	if w := f.withdrawn(); !slices.Equal(w, []string{"appr-p"}) {
-		t.Fatalf("the prompt that filed it did not withdraw it: %q", w)
+	if w := f.withdrawn(); len(w) != 0 {
+		t.Fatalf("a request another ask joined was withdrawn: %q", w)
+	}
+}
+
+// The owner approves just as the hold runs out (after the last look): the server will not withdraw an answered
+// request, and the prompt honours the approval instead of refusing it.
+func TestAnApprovalThatLandsAsTheHoldEndsIsHonoured(t *testing.T) {
+	_, h, id, f := permitRuntime(t)
+	hostedPermitPoll = time.Hour // no look before the hold ends
+	hostedPermitHold = 300 * time.Millisecond
+	f.set("pending", "")
+	ch := ownerTurn(t, h, id, "ASK Bash rm -rf build")
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	f.set("approved", "")
+	if r := resultOf(t, ch); r.Text != "allowed" {
+		t.Fatalf("answer: %q", r.Text)
+	}
+	if w := f.withdrawn(); len(w) != 0 {
+		t.Fatalf("an approved request was withdrawn: %q", w)
 	}
 }

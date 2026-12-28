@@ -42,21 +42,27 @@ type approvalCanceller interface {
 	CancelApproval(ctx context.Context, id string) error
 }
 
-// withdrawApproval tells the server an approval this device filed is no longer needed, so the next ask for the same
-// action files a new request instead of joining this one. Best effort: an older server, or a request already
-// answered, is left as it is.
-func (rt *Runtime) withdrawApproval(ctx context.Context, id string) {
+// withdrawApproval is called by the ask that filed approval id when it stops waiting. Unless another ask joined it
+// (and may still be waiting on it), it tells the server the request is no longer needed, so the next ask for the same
+// action files a new request instead of joining this one. It reports whether the request was withdrawn: false when
+// another ask joined it, the server refused (already answered) or is older, or the client cannot cancel.
+func (rt *Runtime) withdrawApproval(ctx context.Context, id string) bool {
+	s := rt.approvals()
+	s.mu.Lock()
+	joined := s.joined[id]
+	delete(s.joined, id) // only its filer withdraws, and it asks once
+	s.mu.Unlock()
 	ac, _, ok := rt.approvalAPI()
-	if !ok || id == "" {
-		return
+	if joined || !ok || id == "" {
+		return false
 	}
 	c, ok := ac.(approvalCanceller)
 	if !ok {
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	_ = c.CancelApproval(ctx, id)
+	return c.CancelApproval(ctx, id) == nil
 }
 
 var (
@@ -370,6 +376,9 @@ type approvalState struct {
 	parked   map[string]parkedApproval
 	senders  map[string]string // request -> sender label, for the owner's email
 	headless map[string]string // session -> the request running headless in it (one at a time)
+	// joined: approvals another ask joined (the server handed the pending request back to it). Whoever filed one
+	// leaves it pending then, since the other ask may still be waiting on it.
+	joined map[string]bool
 	// The bridge's client, runners and deps, for continuations started by the watcher.
 	client  AgentClient
 	runners map[string]AgentRunner
@@ -545,6 +554,14 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 		case explicit && st.RequestID != requestID, !explicit && (requestID == "") != (st.RequestID == ""):
 			return jsonResp(map[string]string{"decision": "deny", "error": approvalTakenError})
 		}
+	}
+	if !created {
+		s.mu.Lock()
+		if s.joined == nil {
+			s.joined = map[string]bool{}
+		}
+		s.joined[id] = true
+		s.mu.Unlock()
 	}
 	if created && requestID != "" {
 		_ = client.AgentReportResult(ctx, requestID, "running",

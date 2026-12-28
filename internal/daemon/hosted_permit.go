@@ -11,6 +11,8 @@ import (
 	"maps"
 	"strings"
 	"time"
+
+	"github.com/share2us/cli-core/daemonctl"
 )
 
 // Permission prompts of a hosted Claude (ADR-062 P1, slice 3). The process runs with --permission-prompt-tool stdio:
@@ -159,10 +161,9 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 	// A prompt that stops waiting withdraws the request it filed: nothing would use a late answer, and the same action
 	// asked by a later turn would otherwise join it and be refused as taken by another turn. A request it joined
 	// belongs to the prompt that filed it.
-	withdraw := func() {
-		if check.Created == "1" {
-			rt.withdrawApproval(ctx, check.ID)
-		}
+	// It reports whether the request was withdrawn (see withdrawApproval).
+	withdraw := func() bool {
+		return check.Created == "1" && rt.withdrawApproval(ctx, check.ID)
 	}
 	timer := time.NewTimer(hostedPermitHold)
 	defer timer.Stop()
@@ -175,9 +176,15 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 			withdraw()
 			return permitDeny("Share2Us: this permission request was withdrawn.")
 		case <-timer.C:
-			withdraw()
+			if !withdraw() {
+				// Not withdrawn: the owner may have answered since the last look (the server refuses to withdraw an
+				// answered request). Honour an approval that came in just in time.
+				if st := rt.approvalStatusOp(ctx, check.ID); statusOf(st) == "approved" {
+					return permitAllow(p.input)
+				}
+			}
 			return permitDeny("Share2Us: the owner of this machine was asked (phone, portal and email) to allow `" + check.Display +
-				"` but has not answered, so the request was withdrawn. Don't try it another way: finish what you can, say it needs the owner's approval, and end your turn.")
+				"` but has not answered in time. Don't try it another way: finish what you can, say it needs the owner's approval, and end your turn.")
 		case <-tick.C:
 			if p.turnID != "" && !p.running() {
 				withdraw()
@@ -205,6 +212,13 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 			}
 		}
 	}
+}
+
+// statusOf is the status in an approvalStatusOp response ("" when unreadable).
+func statusOf(r daemonctl.Response) string {
+	var s struct{ Status string }
+	_ = json.Unmarshal(r.Data, &s)
+	return s.Status
 }
 
 // stillRunning reports whether requestID is the delivered request running headless in session (between its turn
