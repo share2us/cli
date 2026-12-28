@@ -12,6 +12,10 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Changed
+
+- Secret checks on an agent's tool calls run in parallel again instead of one at a time (cli-core v0.98.1 made the scanner safe for concurrent use).
+
 ## [20261228105915] - 2026-12-28
 
 ### Fixed
