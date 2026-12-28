@@ -687,9 +687,9 @@ func TestAnApprovalTheHookJoinedIsNotWithdrawn(t *testing.T) {
 func withdrawRuntime(t *testing.T) (*Runtime, string, *permitApprovals) {
 	t.Helper()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	old := hostedPermitPoll
-	hostedPermitPoll = 5 * time.Millisecond
-	t.Cleanup(func() { hostedPermitPoll = old })
+	old, oldMargin := hostedPermitPoll, hostedRefileMargin
+	hostedPermitPoll, hostedRefileMargin = 5*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { hostedPermitPoll, hostedRefileMargin = old, oldMargin })
 	project := t.TempDir()
 	if _, _, err := BindSessionInPane(project, "claude", "", "sess-w", nil); err != nil {
 		t.Fatal(err)
@@ -821,5 +821,30 @@ func TestAskingAgainKeepsTheFirstHold(t *testing.T) {
 	}
 	if d := time.Since(start); d > 900*time.Millisecond {
 		t.Fatalf("the prompt waited %v, longer than one hold", d)
+	}
+}
+
+// A joined request withdrawn with too little of the hold left: the prompt refuses instead of asking the owner about a
+// request it would withdraw again at once.
+func TestNoAskingAgainAtTheEndOfTheHold(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	old := hostedPermitHold
+	hostedPermitHold = 300 * time.Millisecond
+	t.Cleanup(func() { hostedPermitHold = old })
+	hostedRefileMargin = time.Hour // never enough left
+	f.set("pending", "")
+	f.created = []clicore.ApprovalRequest{{CommandHash: ActionHash("Bash", "rm -rf build")}}
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(context.Background(), hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the prompt to join", func() bool { return rt.waitersOn("appr-p") == 1 })
+	f.set("expired", "")
+	if got := <-done; got["behavior"] != "deny" {
+		t.Fatalf("answer: %v", got)
+	}
+	if n := len(f.asked()); n != 1 {
+		t.Fatalf("asked the owner again with no time left: %d requests", n)
 	}
 }

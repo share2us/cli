@@ -31,6 +31,9 @@ import (
 // hostedPermitHold is the longest a permission prompt waits for the owner.
 var hostedPermitHold = 30 * time.Minute
 
+// hostedRefileMargin is the least time left in the hold for a prompt to ask again after a withdrawn join.
+var hostedRefileMargin = time.Minute
+
 // hostedPermitPoll is how often a waiting prompt checks the owner's answer.
 var hostedPermitPoll = 2 * time.Second
 
@@ -220,7 +223,9 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 			case "used":
 				return permitDeny("Share2Us: the owner allowed `" + check.Display + "` once, and another call already used it. Ask again if it is still needed.")
 			case "expired", "withdrawn":
-				if check.Created != "1" && !p.refiled {
+				// Only with time left to wait for an answer (a minute at least), or the owner is asked about a request
+				// withdrawn again at once.
+				if check.Created != "1" && !p.refiled && time.Until(p.deadline) > hostedRefileMargin {
 					// The request this prompt joined was withdrawn by the prompt that filed it (or ran out) while this
 					// one still waits: ask the owner again, once, instead of refusing what nobody refused.
 					leave(false)
