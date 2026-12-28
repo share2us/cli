@@ -183,6 +183,10 @@ func (z *systemZellij) NewCommandPane(ctx context.Context, session, cwd, name st
 	if len(argv) == 0 {
 		return "", errors.New("no command")
 	}
+	// No --tab-id/--no-focus on purpose: zellij opens the pane in the tab the owner is looking at and
+	// focuses it, so whatever the owner types at the machine (a sudo password) goes into the command.
+	// Placed in Claude's tab without focus, it would land in Claude's input box instead; focus-pane-id
+	// would switch the owner's tab (zellij v0.46.1, checked live 2026-12-28).
 	args := []string{"--session", session, "run", "--name", name}
 	if cwd != "" {
 		args = append(args, "--cwd", cwd)
