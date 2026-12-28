@@ -333,8 +333,12 @@ func (h *hostedHost) launchLocked(e *hostedEntry) error {
 	self := &hostedSelf{} // which process a result comes from; set below, read under h.mu
 	cfg := hosted.Config{
 		Dir: e.rec.Project,
-		// Claude's permission prompts come to the service on its stream (can_use_tool), not to a terminal.
-		Args: append([]string{"--settings", settings, "--permission-prompt-tool", "stdio"}, hostedExtraArgs...),
+		// Claude's permission prompts come to the service on its stream (can_use_tool), not to a terminal. The mode is
+		// always default: the owner's own default (auto, acceptEdits, bypassPermissions) would let a hosted Claude
+		// use tools nobody was asked about. The flag wins over any defaultMode in the user's or the project's settings,
+		// and it comes last so no extra flag can override it (Claude takes the last one).
+		Args: append(append([]string{"--settings", settings, "--permission-prompt-tool", "stdio"}, hostedExtraArgs...),
+			"--permission-mode", "default"),
 		// The folder's agent id (ADR-050), so what it posts to a sharenet is the agent's, under its own grants.
 		Env: append(AgentEnv(os.Environ(), e.rec.Project), HostedSessionEnv+"="+e.rec.SessionID),
 		OnStart: func(t hosted.Turn) bool {

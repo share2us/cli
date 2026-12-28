@@ -156,6 +156,20 @@ func TestHostedClaudeSendsPermissionPromptsToTheService(t *testing.T) {
 	if i < 0 || i+1 >= len(args) || args[i+1] != "stdio" {
 		t.Fatalf("permission prompts are not routed to the service: %q", args)
 	}
+	// The owner's own default mode (auto, bypassPermissions) never asks: a hosted Claude always runs in default.
+	// The last one counts, so check that it is the last; and nothing may skip permissions.
+	mode := ""
+	for i, a := range args {
+		if a == "--permission-mode" && i+1 < len(args) {
+			mode = args[i+1]
+		}
+		if a == "--dangerously-skip-permissions" || a == "--allow-dangerously-skip-permissions" {
+			t.Fatalf("a hosted Claude skips permissions: %q", args)
+		}
+	}
+	if mode != "default" {
+		t.Fatalf("a hosted Claude does not run in the default permission mode: %q", args)
+	}
 	if starts()[0].OnControl == nil {
 		t.Fatal("nothing answers the hosted Claude's permission prompts")
 	}

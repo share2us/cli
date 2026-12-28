@@ -148,8 +148,7 @@ func TestLiveHostedPermissionPrompt(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	oldExe, oldArgs, oldPoll := hostedHookExe, hostedExtraArgs, hostedPermitPoll
 	hostedHookExe = func() (string, error) { return bin, nil }
-	// The owner's own setting could be auto or acceptEdits, which never asks: force the mode that does.
-	hostedExtraArgs = []string{"--model", "haiku", "--permission-mode", "default"}
+	hostedExtraArgs = []string{"--model", "haiku"} // the service itself starts Claude in the default permission mode
 	hostedPermitPoll = 200 * time.Millisecond
 	defer func() { hostedHookExe, hostedExtraArgs, hostedPermitPoll = oldExe, oldArgs, oldPoll }()
 
@@ -237,7 +236,7 @@ func TestLiveHostedScreen(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", cfgDir)
 	oldExe, oldArgs := hostedHookExe, hostedExtraArgs
 	hostedHookExe = func() (string, error) { return bin, nil }
-	hostedExtraArgs = []string{"--model", "haiku", "--permission-mode", "default"}
+	hostedExtraArgs = []string{"--model", "haiku"}
 	defer func() { hostedHookExe, hostedExtraArgs = oldExe, oldArgs }()
 
 	ctx, cancel := context.WithCancel(context.Background())
