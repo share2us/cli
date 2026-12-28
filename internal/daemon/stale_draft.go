@@ -94,8 +94,11 @@ type setAside struct {
 	file string
 }
 
-// draftStashDir: where set-aside drafts are kept.
+// draftStashDir: where set-aside drafts are kept, beside the daemon's other local state (the bindings file).
 func draftStashDir() string {
+	if bindings, err := BindingsPath(); err == nil {
+		return filepath.Join(filepath.Dir(bindings), "draft-stash")
+	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		dir = os.TempDir()

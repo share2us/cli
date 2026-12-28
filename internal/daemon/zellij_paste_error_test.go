@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -326,7 +327,7 @@ func TestEachSetAsideDraftHasItsOwnFile(t *testing.T) {
 	if b, err := os.ReadFile(first.file); err != nil || string(b) != "first draft" {
 		t.Fatalf("first draft at %s = %q, %v", first.file, b, err)
 	}
-	if fi, err := os.Stat(first.file); err != nil || fi.Mode().Perm() != 0o600 {
+	if fi, err := os.Stat(first.file); err != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600) {
 		t.Fatalf("first draft file mode = %v, %v", fi, err)
 	}
 }
