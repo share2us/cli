@@ -216,16 +216,25 @@ type paneScroller interface {
 	ScrollToBottom(ctx context.Context, session, pane string) error
 }
 
-// liveScreenAgrees scrolls the pane to its live screen and reads it again; true when it still shows no turn
-// running, no dialog, and the same input as `judged` (the screen the decision to type was made on).
-func liveScreenAgrees(ctx context.Context, z zellijDriver, pane resolvedZellijPane, judged string) bool {
+// liveScreenAgrees scrolls the pane to its live screen and reads it again; true when that screen passes the
+// same checks as `judged` (the screen the decision to type was made on): Claude's own input UI, no turn
+// running, no dialog, and the same input. An empty input must still be empty. suggestion: `judged` held only
+// Claude's ghost suggestion (already probed), which may since have gone or been redrawn as empty.
+func liveScreenAgrees(ctx context.Context, z zellijDriver, pane resolvedZellijPane, judged string, suggestion bool) bool {
 	toLiveScreen(ctx, z, pane)
 	now, err := z.Dump(ctx, pane.Session, pane.Pane)
-	if err != nil || turnRunning(now) {
+	if err != nil || turnRunning(now) || !claudeUIReady(now) {
 		return false
 	}
 	a, b := parseClaudeScreen(judged), parseClaudeScreen(now)
-	return !b.Busy && !b.Dialog && a.Input == b.Input && a.InputEmpty == b.InputEmpty
+	switch {
+	case b.Busy || b.Dialog:
+		return false
+	case b.InputEmpty:
+		return a.InputEmpty || suggestion
+	default:
+		return !a.InputEmpty && a.Input == b.Input
+	}
 }
 
 // toLiveScreen scrolls the pane down before its screen is judged. While a pane is scrolled up, zellij

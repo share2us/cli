@@ -342,3 +342,46 @@ func TestRefusedPromptDoesNotScrollThePane(t *testing.T) {
 		t.Fatalf("scrolled %d times and typed %q for a cancelled prompt", z.scrolls, z.pasted)
 	}
 }
+
+// An approved command whose paste reported an error and arrives only after the usual 1 s check is still found
+// and run once, not cleared too early and left behind in the owner's input.
+func TestRunLatePasteAfterAnErrorRunsOnce(t *testing.T) {
+	runtime, f, z := runHarness(t, "", clicore.ApprovalState{ID: "r-1", Kind: "run", Status: "approved"})
+	z.pasteErrs, z.pasteLate = 1, 60 // about 1.5 s of reads: after the first pasteVerifyWindow
+	runtime.approvals().mu.Lock()
+	runtime.approvals().headless = map[string]string{"win-1": "req-9"}
+	runtime.approvals().mu.Unlock()
+	suggest(t, runtime, "echo hi")
+	waitIdle(t, runtime)
+	if pasted := pastedSnapshot(z.fakeZellij); len(pasted) != 1 || z.enters() != 1 {
+		t.Fatalf("typed %v, enter=%d, want it found late and run once", pasted, z.enters())
+	}
+	waitForReport(t, &f.fakeAgentClient, "done", "")
+}
+
+// The screen read after scrolling must pass the same checks: Claude's own input UI (divider and footer), no
+// turn, no dialog, the same input.
+func TestLiveScreenMustPassTheSameChecks(t *testing.T) {
+	pane := resolvedZellijPane{Session: "s", Pane: "4"}
+	idle := claudeFixture("│ ❯  │")
+	for name, c := range map[string]struct {
+		live       string
+		judged     string
+		suggestion bool
+		want       bool
+	}{
+		"same idle":               {idle, idle, false, true},
+		"no Claude footer":        {"│ ❯  │", idle, false, false},
+		"turn running":            {claudeFixture("│ ❯  │\nesc to interrupt"), idle, false, false},
+		"text appeared":           {claudeFixture("│ ❯ hello │"), idle, false, false},
+		"same draft":              {claudeFixture("│ ❯ draft │"), claudeFixture("│ ❯ draft │"), false, true},
+		"draft gone":              {idle, claudeFixture("│ ❯ draft │"), false, false},
+		"suggestion gone":         {idle, claudeFixture("│ ❯ ! ip │"), true, true},
+		"suggestion now owner's?": {claudeFixture("│ ❯ other │"), claudeFixture("│ ❯ ! ip │"), true, false},
+	} {
+		z := &fakeZellij{screens: []string{c.live}, scrollReadsNext: true}
+		if got := liveScreenAgrees(context.Background(), z, pane, c.judged, c.suggestion); got != c.want {
+			t.Errorf("%s: agrees=%v, want %v", name, got, c.want)
+		}
+	}
+}

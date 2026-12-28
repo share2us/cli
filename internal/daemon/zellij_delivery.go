@@ -75,7 +75,8 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		}
 	}
 	judged := before // the screen as read; `before` may be blanked below when it only holds a suggestion
-	stash := ""      // the owner's stale draft, set aside just before the paste and typed back after
+	suggestion := false
+	stash := "" // the owner's stale draft, set aside just before the paste and typed back after
 	if turnRunning(before) {
 		// Never typed while a turn runs, even when forced (owner, 2026-12-22). Claude would queue it behind the
 		// running turn and give its prompt hook that turn's id, so the owner's Stop could end the hop's guard
@@ -85,6 +86,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	}
 	if !safeClaudeInput(before) && rt.inputIsOnlySuggestion(ctx, z, pane, req.TargetSessionID, before) {
 		before = "" // Claude's ghost-text suggestion, not anyone's draft: typing replaces it
+		suggestion = true
 	} else if st := parseClaudeScreen(before); !safeClaudeInput(before) && !st.InputEmpty {
 		// The owner's unsent text. Delivered anyway once it has stayed the same for
 		// draftStaleAfter (owner, 2026-11-30); the draft is kept safe and put back.
@@ -172,7 +174,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	// shows frozen rows), so a prompt held back by any check does not pull the owner's view down on every poll.
 	// The live screen must say the same, or nothing is typed this time and the next poll judges the live
 	// screen. (Its typed-delivery slot is spent, like any other late refusal; this is rare.)
-	if !liveScreenAgrees(ctx, z, pane, judged) {
+	if !liveScreenAgrees(ctx, z, pane, judged, suggestion) {
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
 		rt.noteTypedBlock(req.ID, "the window changed while it was checked")
@@ -466,7 +468,7 @@ type unverifiedPaste struct {
 // error is taken as never arrived and the prompt goes back to the wait.
 var (
 	pasteErrEmptyReads = 3
-	pasteErrSettle     = 3 * time.Second
+	pasteErrSettle     = 30 * time.Second
 )
 
 // watchUnverifiedPaste owns a hop after Paste succeeded but safe submission could not be
@@ -578,7 +580,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 					holdEmpty := false // an empty input not yet trusted after a paste error
 					if u.pasteErr && !entered && !state.Busy && state.InputEmpty {
 						// Judge "never arrived" on the live screen only, and only when it holds.
-						if liveScreenAgrees(ctx, rt.paneDriver(), pane, screen) {
+						if liveScreenAgrees(ctx, rt.paneDriver(), pane, screen, false) {
 							emptyReads++
 						} else {
 							emptyReads = 0
@@ -669,6 +671,13 @@ func (rt *Runtime) inputIsOnlySuggestion(ctx context.Context, z zellijDriver, pa
 	knownDraft := rt.draftKnown[session] == text
 	rt.typedBlockMu.Unlock()
 	if !stable || knownDraft {
+		return false
+	}
+	// The probe reads the screen back, so it must see the live one: a scrolled-up pane shows frozen rows, where
+	// the probe key never appears and a suggestion would be taken for a draft. Not probed if the live input
+	// differs; the next look starts over.
+	toLiveScreen(ctx, z, pane)
+	if live, err := z.Dump(ctx, pane.Session, pane.Pane); err != nil || strings.TrimSpace(parseClaudeScreen(live).Input) != text {
 		return false
 	}
 	if z.Key(ctx, pane.Session, pane.Pane, "x") != nil {

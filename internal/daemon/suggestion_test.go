@@ -22,8 +22,9 @@ func TestSuggestionIsTypedOver(t *testing.T) {
 	runtime, z, dir := typedRuntime(t,
 		"│ ❯ ! ip -4 addr │", // first look: not yet known to be stable
 		"│ ❯ ! ip -4 addr │", // same text: probe it
+		"│ ❯ ! ip -4 addr │", // the live screen before the probe (scrolled down): still the same
 		"│ ❯ x │",            // the probe key replaced it: a suggestion
-		"│ ❯ ! ip -4 addr │", // the live screen after the probe key is removed: the suggestion is back
+		"│ ❯  │",             // the live screen before typing: the suggestion is gone after the probe
 		"│ ❯ [Pasted text #1 +5 lines] │",
 	)
 	z.scrollReadsNext = true

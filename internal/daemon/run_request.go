@@ -355,7 +355,7 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	defer releaseGuard()
 	// Scrolled to its live screen only now that the run is about to be typed, so busy retries do not pull the
 	// owner's view down every time; the live screen must still show the same idle, empty input.
-	if !liveScreenAgrees(ctx, z, pane, before) {
+	if !liveScreenAgrees(ctx, z, pane, before, false) {
 		log.Printf("agent run %s: busy: the live screen differs from the one checked", id)
 		return runBusy, ""
 	}
@@ -366,7 +366,14 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	// A paste error does not mean nothing was typed (zellij exits non-zero after 1 s while the queued paste
 	// still lands), so the input is read either way: Enter only on exactly the command, else it is cleared.
 	pasteErr := z.Paste(ctx, pane.Session, pane.Pane, typed)
-	if !waitForPastedRun(ctx, z, pane, p.command) {
+	shown := waitForPastedRun(ctx, z, pane, p.command)
+	// After a paste error the paste may still be queued in zellij: give it as long as a typed prompt gets
+	// (pasteErrSettle) before clearing, so a late `! command` is not left behind in the owner's input.
+	for deadline := time.Now().Add(pasteErrSettle); pasteErr != nil && !shown && time.Now().Before(deadline) && ctx.Err() == nil; {
+		time.Sleep(pasteVerifyPoll) // a failed read returns at once: do not spin
+		shown = waitForPastedRun(ctx, z, pane, p.command)
+	}
+	if !shown {
 		if pasteErr != nil {
 			_ = clearClaudeInput(ctx, z, pane)
 			return runFailed, "typing into the window failed."
