@@ -423,13 +423,13 @@ func TranscriptLastReply(path, request string) string {
 			if strings.Contains(text, "[Share2Us] from device ") && strings.Contains(text, marker) {
 				seen, reply = true, "" // the delivered prompt: replies start after it
 			} else if seen && strings.TrimSpace(text) != "" && !strings.Contains(string(entry.Message.Content), `"tool_result"`) {
-				return capReply(reply) // a later human prompt: the delivered turn is over
+				return reply // a later human prompt: the delivered turn is over (replyForSender scans, then caps)
 			}
 		case seen && entry.Type == "assistant" && strings.TrimSpace(text) != "":
 			reply = strings.TrimSpace(text)
 		}
 	}
-	return capReply(reply)
+	return reply
 }
 
 // capReply keeps a reply within what a result may carry, cut on a character boundary: a split multi-byte character

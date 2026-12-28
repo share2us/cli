@@ -1345,9 +1345,8 @@ func (rt *Runtime) runHeadless(ctx context.Context, client AgentClient, runner A
 	if herr := AppendHop(hop); herr != nil {
 		deps.logf("agent-bridge: could not record hop %s: %v", req.ID, herr)
 	}
-	if len(out) > maxReportedResult {
-		out = capReply(out)
-	}
+	// The run's output goes to the sender's device: the same secret check as a transcript reply (whole, then capped).
+	out = replyForSender(out)
 	if err != nil {
 		deps.logf("agent-bridge: inject %s failed: %v", req.ID, err)
 		if out == "" {

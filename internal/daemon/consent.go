@@ -34,6 +34,12 @@ func (rt *Runtime) consentAPI() (consentClient, AgentClient, bool) {
 
 // consentRequestOp files a request for the agent bound to args["session"].
 func (rt *Runtime) consentRequestOp(ctx context.Context, args map[string]string) daemonctl.Response {
+	// The owner reads all of it in a browser and an email; checked here too, so a client that skips `s2u agent
+	// consent` cannot send a credential (or text the scanner cannot read).
+	if res, err := scanSecrets([]byte(args["summary"] + "\n" + args["details"] + "\n" + args["commands"])); err != nil ||
+		res.Skipped || res.Truncated || res.HasHighConfidenceSecret() {
+		return daemonctl.Response{Err: "refused: the request looks like it contains a secret; your owner reads it in a browser and an email"}
+	}
 	session := args["session"]
 	list, _ := LoadBindings()
 	b, bound := BindingForSession(list, session)

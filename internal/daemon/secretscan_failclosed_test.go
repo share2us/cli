@@ -49,3 +49,27 @@ func TestCappedReplyWithAMultiByteCharacterAtTheCutIsDelivered(t *testing.T) {
 		}
 	}
 }
+
+// A consent request filed straight on the daemon socket is checked by the daemon too.
+func TestConsentRequestOpRefusesSecretsAndUnreadableText(t *testing.T) {
+	for name, args := range map[string]map[string]string{
+		"key in details":  {"session": "win-1", "summary": "deploy", "details": "use AKIAIOSFODNN7EXAMPLE"},
+		"key in commands": {"session": "win-1", "summary": "deploy", "commands": "aws --key AKIAIOSFODNN7EXAMPLE"},
+		"nul in summary":  {"session": "win-1", "summary": "deploy\x00"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if resp := rt().consentRequestOp(context.Background(), args); !strings.Contains(resp.Err, "contains a secret") {
+				t.Fatalf("not refused: %+v", resp)
+			}
+		})
+	}
+}
+
+// A secret the result cap would split is still caught: the reply is scanned whole, then capped.
+func TestReplyIsScannedBeforeItIsCapped(t *testing.T) {
+	// The key ID straddles the cap: what is left after the cut (AKIAIOSFOD) matches nothing on its own.
+	reply := strings.Repeat("a", maxReportedResult-11) + " AKIAIOSFODNN7EXAMPLE and more"
+	if got := replyForSender(reply); strings.Contains(got, "AKIAIOSFOD") {
+		t.Fatalf("part of the key reached the sender (%d bytes)", len(got))
+	}
+}

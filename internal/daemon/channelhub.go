@@ -634,5 +634,6 @@ func replyForSender(reply string) string {
 	if err != nil || res.Skipped || res.Truncated || len(res.Findings) > 0 {
 		return "The session finished, but its reply was withheld because it looks like it contains a secret. Ask its owner for the result."
 	}
-	return reply
+	// Scanned whole, cut afterwards: a credential the cut splits would no longer be recognised.
+	return capReply(reply)
 }

@@ -15,6 +15,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 ### Security
 
 - Secret checks fail closed everywhere text leaves this device: a run request, a consent request, `sharenet say`/`dm`, and a session reply sent back to the asker are refused or withheld when the scanner could not read the text in full (a NUL byte, invalid UTF-8, over its size limit, or a scanner error). Before, such text was passed on unscanned.
+- A reply sent back to the asker (typed, Codex or headless) is scanned whole before it is cut to the result limit, so a key the cut would split is still caught, and the cut never splits a character. Headless run output is now checked too, and the background service checks consent requests itself.
 
 ### Changed
 
