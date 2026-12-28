@@ -81,30 +81,7 @@ func reserveUsageAt(path, session string, limit int, now time.Time) (count int, 
 		return len(times), "cooldown active", nil
 	}
 	usage[session] = append(times, now.UTC())
-	raw, err := json.Marshal(usage)
-	if err != nil {
-		return 0, "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return 0, "", err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".typed-usage-*.tmp")
-	if err != nil {
-		return 0, "", err
-	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return 0, "", err
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		tmp.Close()
-		return 0, "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return 0, "", err
-	}
-	if err := renameReplace(tmp.Name(), path); err != nil {
+	if err := writeTypedUsage(path, usage); err != nil {
 		return 0, "", err
 	}
 	return len(usage[session]), "", nil
@@ -129,4 +106,58 @@ func (rt *Runtime) reserveRun(session string) (int, string, error) {
 		return 0, "", err
 	}
 	return reserveUsageAt(path, "run:"+session, runHourlyCap, time.Now())
+}
+
+func writeTypedUsage(path string, usage typedUsage) error {
+	raw, err := json.Marshal(usage)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".typed-usage-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := renameReplace(tmp.Name(), path); err != nil {
+		return err
+	}
+	return nil
+}
+
+// refundTypedDelivery gives back the slot just reserved for session when nothing was typed after all (a late
+// refusal: the input was a draft, or the live screen differed), so such checks never use up the hourly cap.
+func (rt *Runtime) refundTypedDelivery(session string) {
+	rt.typedMu.Lock()
+	defer rt.typedMu.Unlock()
+	path, err := typedUsagePath()
+	if err != nil {
+		return
+	}
+	usage := typedUsage{}
+	raw, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(raw, &usage) != nil {
+		return
+	}
+	times := usage[session]
+	if len(times) == 0 {
+		return
+	}
+	if usage[session] = times[:len(times)-1]; len(usage[session]) == 0 {
+		delete(usage, session)
+	}
+	_ = writeTypedUsage(path, usage)
 }

@@ -55,31 +55,58 @@ func (rt *Runtime) staleDraft(session, screen string) (string, bool) {
 	return text, time.Since(d.since) >= draftStaleAfter
 }
 
-// draftStashPath: where a set-aside draft is kept until it is back in the input, so a crash or
-// a failed restore never loses it. Local only (0600); it is never sent anywhere.
-func draftStashPath(session string) string {
+// setAside is an owner's draft taken out of the input for a prompt, and the file it is kept in until it is back
+// in the input, so a crash or a failed restore never loses it. Local only (0600); it is never sent anywhere.
+type setAside struct {
+	text string
+	file string
+}
+
+// draftStashDir: where set-aside drafts are kept, beside the daemon's other local state (the bindings file).
+func draftStashDir() string {
+	if bindings, err := BindingsPath(); err == nil {
+		return filepath.Join(filepath.Dir(bindings), "draft-stash")
+	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		dir = os.TempDir()
 	}
+	return filepath.Join(dir, "share2us", "draft-stash")
+}
+
+// saveDraftStash keeps a draft in a file of its own (a new, unique name every time), so no later draft, from
+// this hop or another one in the same window, can overwrite one the owner may be told about.
+func saveDraftStash(session, text string) (setAside, error) {
+	dir := draftStashDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return setAside{}, err
+	}
 	safe := strings.Map(func(r rune) rune {
-		if r == '/' || r == '\\' || r == '.' || r < ' ' {
+		if r == '/' || r == '\\' || r == '.' || r == '*' || r < ' ' {
 			return '_'
 		}
 		return r
 	}, session)
-	return filepath.Join(dir, "share2us", "draft-stash", safe+".txt")
-}
-
-func saveDraftStash(session, text string) error {
-	p := draftStashPath(session)
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return err
+	f, err := os.CreateTemp(dir, safe+"-*.txt") // created 0600
+	if err != nil {
+		return setAside{}, err
 	}
-	return os.WriteFile(p, []byte(text), 0o600)
+	_, werr := f.WriteString(text)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(f.Name())
+		return setAside{}, werr
+	}
+	return setAside{text: text, file: f.Name()}, nil
 }
 
-func dropDraftStash(session string) { _ = os.Remove(draftStashPath(session)) }
+func dropDraftStash(d setAside) {
+	if d.file != "" {
+		_ = os.Remove(d.file)
+	}
+}
 
 // clearClaudeInput empties a one-row input (end of line, then delete to the start) and checks it.
 func clearClaudeInput(ctx context.Context, z zellijDriver, pane resolvedZellijPane) bool {

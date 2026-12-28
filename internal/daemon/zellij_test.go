@@ -23,7 +23,27 @@ type fakeZellij struct {
 	keys     []string
 	entered  int
 	onPaste  func()
-	newTabs  []string // tab names opened via NewTab
+	// pasteErrs: this many next pastes report an error (zellij's 1 s action timeout); pasteErrLost makes
+	// such a paste never arrive, otherwise it still lands as zellij's queued paste does.
+	pasteErrs int
+	// scrolls counts ScrollToBottom calls; scrolledBeforePaste is set when one came before the first paste.
+	scrolls             int
+	scrolledBeforePaste bool
+	rereadLast          bool
+	scrollReadsNext     bool // the read after a scroll takes the next scripted screen
+	lastScreen          string
+	dumped              bool
+	pasteErrLost        bool
+	// pasteLate: an errored paste reaches the live input only after this many more reads (Claude draws a
+	// bracketed paste late); 0 = at once.
+	pasteLate int
+	late      string
+	// onPasteErr runs (unlocked) when a paste reports an error.
+	onPasteErr func()
+	// sessionsErr makes list-sessions fail (zellij busy); onScroll runs (locked) on ScrollToBottom.
+	sessionsErr error
+	onScroll    func()
+	newTabs     []string // tab names opened via NewTab
 	// live, when set, models Claude's input box instead of the fixed screens: keys, pastes
 	// and Enter change it, and Dump renders it.
 	live *liveInput
@@ -54,7 +74,14 @@ func claudeFixture(input string) string {
 	return "────────────────────────\n" + input + "\n⏵⏵ auto mode on"
 }
 
-func (f *fakeZellij) Sessions(context.Context) ([]string, error) { return f.sessions, nil }
+func (f *fakeZellij) Sessions(context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sessionsErr != nil {
+		return nil, f.sessionsErr
+	}
+	return f.sessions, nil
+}
 func (f *fakeZellij) Panes(_ context.Context, session string) ([]zellijPaneInfo, error) {
 	p, ok := f.panes[session]
 	if !ok {
@@ -66,24 +93,72 @@ func (f *fakeZellij) Dump(context.Context, string, string) (string, error) {
 	if f.live != nil {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.late != "" {
+			if f.pasteLate--; f.pasteLate < 0 {
+				f.live.text += folded(f.late)
+				f.late = ""
+			}
+		}
 		return f.live.screen(), nil
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.rereadLast && f.dumped {
+		// The read right after a scroll: a scripted screen list models a pane that was not scrolled up.
+		f.rereadLast = false
+		return f.lastScreen, nil
+	}
 	if len(f.screens) == 0 {
 		return "", errors.New("no screen")
 	}
 	s := f.screens[0]
 	f.screens = f.screens[1:]
+	f.lastScreen, f.dumped = s, true
 	return s, nil
 }
+
+// folded is how Claude shows a paste in its input: a multi-line paste as one [Pasted text] marker.
+func folded(text string) string {
+	if strings.Contains(text, "\n") {
+		return fmt.Sprintf("[Pasted text #1 +%d lines]", strings.Count(text, "\n"))
+	}
+	return text
+}
+
+func (f *fakeZellij) ScrollToBottom(context.Context, string, string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.scrolls++
+	if f.onScroll != nil {
+		f.onScroll()
+	}
+	f.rereadLast = !f.scrollReadsNext
+	return nil
+}
+
 func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {
+	f.mu.Lock()
+	if len(f.pasted) == 0 && f.scrolls > 0 {
+		f.scrolledBeforePaste = true
+	}
+	failed := f.pasteErrs > 0
+	if failed {
+		f.pasteErrs--
+	}
+	lost := failed && f.pasteErrLost
+	f.mu.Unlock()
+	if failed && f.onPasteErr != nil {
+		f.onPasteErr()
+	}
+	if lost {
+		return errors.New("zellij: action timed out")
+	}
 	if f.live != nil {
 		f.mu.Lock()
-		if strings.Contains(text, "\n") {
-			f.live.text += fmt.Sprintf("[Pasted text #1 +%d lines]", strings.Count(text, "\n"))
+		if failed && f.pasteLate > 0 {
+			f.late = text // lands a few reads later
 		} else {
-			f.live.text += text
+			f.live.text += folded(text)
 		}
 		f.mu.Unlock()
 	}
@@ -92,6 +167,9 @@ func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {
 	f.mu.Unlock()
 	if f.onPaste != nil {
 		f.onPaste()
+	}
+	if failed {
+		return errors.New("zellij: action timed out") // ...but the text landed
 	}
 	return nil
 }
@@ -281,6 +359,11 @@ func TestResolveZellijPaneRequiresOneExactLiveMatch(t *testing.T) {
 		t.Fatal("exited pane was accepted")
 	}
 	z.panes["renamed"][0].Exited = false
+	z.panes["renamed"][0].Held = true // paused before its first run: zellij leaves exited false
+	if _, err := resolveZellijPaneWith(context.Background(), z, binding, session, process); err == nil {
+		t.Fatal("held pane was accepted")
+	}
+	z.panes["renamed"][0].Held = false
 	wrongProcess := func(int) *ZellijPane { return &ZellijPane{Session: "another", Pane: "4"} }
 	if _, err := resolveZellijPaneWith(context.Background(), z, binding, session, wrongProcess); err == nil {
 		t.Fatal("a process that moved panes was accepted")

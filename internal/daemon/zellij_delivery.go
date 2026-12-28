@@ -66,7 +66,10 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if err != nil {
 		return false
 	}
-	stash := "" // the owner's stale draft, set aside just before the paste and typed back after
+	judged := before // the screen as read; `before` may be blanked below when it only holds a suggestion
+	suggestion := false
+	var stash setAside // the owner's stale draft, set aside just before the paste and typed back after
+	staleText := ""
 	if turnRunning(before) {
 		// Never typed while a turn runs, even when forced (owner, 2026-12-22). Claude would queue it behind the
 		// running turn and give its prompt hook that turn's id, so the owner's Stop could end the hop's guard
@@ -74,8 +77,9 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		rt.noteTypedBlock(req.ID, "a turn is running in that window; it is typed as soon as that turn ends")
 		return false
 	}
-	if !safeClaudeInput(before) && rt.inputIsOnlySuggestion(ctx, z, pane, req.TargetSessionID, before) {
+	if !safeClaudeInput(before) && rt.suggestionCandidate(req.TargetSessionID, before) {
 		before = "" // Claude's ghost-text suggestion, not anyone's draft: typing replaces it
+		suggestion = true
 	} else if st := parseClaudeScreen(before); !safeClaudeInput(before) && !st.InputEmpty {
 		// The owner's unsent text. Delivered anyway once it has stayed the same for
 		// draftStaleAfter (owner, 2026-11-30); the draft is kept safe and put back.
@@ -87,11 +91,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 			rt.noteTypedBlock(req.ID, typedBlockReason(before))
 			return false
 		}
-		if err := saveDraftStash(req.TargetSessionID, draft); err != nil {
-			rt.noteTypedBlock(req.ID, typedBlockReason(before))
-			return false
-		}
-		stash = draft
+		staleText = draft // saved to its file only once every check has passed, just before the input is cleared
 	} else if !safeClaudeInput(before) {
 		rt.noteTypedBlock(req.ID, typedBlockReason(before))
 		return false
@@ -131,6 +131,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		return false
 	}
 	count, limitReason, limitErr := rt.reserveTypedDelivery(req.TargetSessionID)
+	reserved := limitErr == nil && limitReason == "" // a slot was taken (a forced send past the cap takes none)
 	if force && limitReason != "" {
 		limitReason = "" // the owner asked for this one
 	}
@@ -159,8 +160,47 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		rt.hopNotStarted(deps, req, newly)
 		return false // the hold path sees the cancel and drops it
 	}
-	if stash != "" {
-		// Only now, with every other check passed, is the owner's draft taken out of the input.
+	// Every check says type now: only at this point is the pane scrolled to its live screen (a scrolled-up pane
+	// shows frozen rows), so a prompt held back by any check does not pull the owner's view down on every poll.
+	// The live screen must say the same, or nothing is typed this time and the next poll judges the live
+	// screen. Nothing was typed, so the typed-delivery slot is given back.
+	// The suggestion probe types a key and reads the screen, so it too runs only now that every refusal check
+	// has passed. A draft (not a suggestion) is left alone this time and handled as a draft from the next poll.
+	if suggestion && !rt.probeSuggestion(ctx, z, pane, req.TargetSessionID, judged) {
+		if reserved {
+			rt.refundTypedDelivery(req.TargetSessionID) // nothing was typed: it must not count
+		}
+		rt.hub().withdraw(req.TargetSessionID, req.ID)
+		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		rt.noteTypedBlock(req.ID, typedBlockReason(judged))
+		rt.hopNotStarted(deps, req, newly)
+		return false
+	}
+	if !liveScreenAgrees(ctx, z, pane, judged, suggestion) {
+		if reserved {
+			rt.refundTypedDelivery(req.TargetSessionID)
+		}
+		rt.hub().withdraw(req.TargetSessionID, req.ID)
+		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		rt.noteTypedBlock(req.ID, "the window changed while it was checked")
+		rt.hopNotStarted(deps, req, newly)
+		return false
+	}
+	if staleText != "" {
+		// Only now, with every other check passed, is the owner's draft saved and taken out of the input. (Saved
+		// earlier, every refused poll would leave another file behind.)
+		kept, err := saveDraftStash(req.TargetSessionID, staleText)
+		if err != nil {
+			if reserved {
+				rt.refundTypedDelivery(req.TargetSessionID)
+			}
+			rt.hub().withdraw(req.TargetSessionID, req.ID)
+			_ = EndTypedGuard(req.TargetSessionID, req.ID)
+			rt.noteTypedBlock(req.ID, typedBlockReason(judged))
+			rt.hopNotStarted(deps, req, newly)
+			return false
+		}
+		stash = kept
 		if !clearClaudeInput(ctx, z, pane) {
 			rt.putBackDraft(ctx, z, pane, req, stash)
 			rt.hub().withdraw(req.TargetSessionID, req.ID)
@@ -171,14 +211,17 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		}
 	}
 	if err := z.Paste(ctx, pane.Session, pane.Pane, visible); err != nil {
-		if stash != "" {
-			rt.putBackDraft(ctx, z, pane, req, stash)
-		}
-		rt.hub().withdraw(req.TargetSessionID, req.ID)
-		_ = EndTypedGuard(req.TargetSessionID, req.ID)
-		// The paste failed and is retried from the wait, as before. It stays started: part of it may have reached
-		// the input, so after a restart a copy is refused rather than typed again.
-		return false
+		// An error does not mean nothing was typed: every zellij action gives up after 1 s and exits non-zero
+		// while the queued paste still lands (zellij v0.46.1 route.rs ACTION_COMPLETION_TIMEOUT). Pasting again
+		// or typing the draft back now could double the prompt or merge it with the draft, so the hop is
+		// watched like an unconfirmed paste: Enter only if the input holds exactly this prompt, and back to
+		// the wait if it stays empty (the draft typed back) or the pane is shown gone on two reads in a row.
+		deps.logf("agent-bridge: paste for %s reported an error (it may still have landed): %v", req.ID, err)
+		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
+			unverifiedPaste{visible: visible, allowEnter: true, draft: stash, pasteErr: true, current: func() (resolvedZellijPane, error) {
+				return resolveZellijPaneWith(ctx, z, binding, session, processPane)
+			}})
+		return true
 	}
 	rt.notify("Share2Us", fmt.Sprintf("A prompt reached your open %s input (%d/%d typed deliveries this hour)", req.Tool, count, typedDeliveryCap))
 	if !waitForPastedClaudeInput(ctx, z, pane, visible) {
@@ -186,7 +229,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		// keep the guard active: the pasted remote text may still be submitted
 		// manually, and it must not run with the window's unrestricted policy.
 		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
-			unverifiedPaste{visible: visible, allowEnter: true, current: func() (resolvedZellijPane, error) {
+			unverifiedPaste{visible: visible, allowEnter: true, draft: stash, current: func() (resolvedZellijPane, error) {
 				return resolveZellijPaneWith(ctx, z, binding, session, processPane)
 			}})
 		return true
@@ -197,7 +240,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	current, err := resolveZellijPaneWith(ctx, z, binding, session, processPane)
 	if err != nil || current != pane {
 		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
-			unverifiedPaste{visible: visible, allowEnter: true, current: func() (resolvedZellijPane, error) {
+			unverifiedPaste{visible: visible, allowEnter: true, draft: stash, current: func() (resolvedZellijPane, error) {
 				return resolveZellijPaneWith(ctx, z, binding, session, processPane)
 			}})
 		return true
@@ -221,10 +264,10 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		// error. Retrying could run the same hop twice, so enter the same guarded
 		// uncertain state and never paste this request again (nor press Enter again).
 		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
-			unverifiedPaste{visible: visible})
+			unverifiedPaste{visible: visible, draft: stash})
 		return true
 	}
-	if stash != "" {
+	if stash.text != "" {
 		rt.putBackDraft(ctx, z, pane, req, stash)
 	}
 	rt.finishTypedInject(ctx, client, deps, req, shown, result, aborted, waited, pane)
@@ -233,12 +276,12 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 
 // putBackDraft types the owner's set-aside draft back into the input. If that can't be done
 // exactly, the draft stays in its local stash file and the owner is told where it is.
-func (rt *Runtime) putBackDraft(ctx context.Context, z zellijDriver, pane resolvedZellijPane, req clicore.AgentRequest, draft string) {
-	if restoreDraft(ctx, z, pane, draft) {
-		dropDraftStash(req.TargetSessionID)
+func (rt *Runtime) putBackDraft(ctx context.Context, z zellijDriver, pane resolvedZellijPane, req clicore.AgentRequest, draft setAside) {
+	if restoreDraft(ctx, z, pane, draft.text) {
+		dropDraftStash(draft)
 		return
 	}
-	rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and couldn't be put back. It is saved in "+draftStashPath(req.TargetSessionID)+".")
+	rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and couldn't be put back. It is saved in "+draft.file+".")
 }
 
 func safeTerminalText(s string) (string, bool) {
@@ -428,7 +471,23 @@ type unverifiedPaste struct {
 	allowEnter bool
 	// current re-resolves the pane right before Enter (the owner may have quit Claude).
 	current func() (resolvedZellijPane, error)
+	// draft is the owner's text set aside for this prompt ("" when none). It is typed back once the input is
+	// empty again (after our Enter, or when the text never arrived); if the hop ends another way it stays in
+	// its stash file and the owner is told where.
+	draft setAside
+	// pasteErr: zellij reported an error for the paste, so whether it arrived is unknown. An empty input then
+	// only counts as "never arrived" once the live screen shows it on pasteErrEmptyReads reads spanning at
+	// least pasteErrSettle (Claude draws a bracketed paste late; a scrolled pane shows frozen rows), and a
+	// pane that is gone sends the hop back to the wait instead of watching it until it expires.
+	pasteErr bool
 }
+
+// pasteErrEmptyReads and pasteErrSettle: how sure an empty input must be before a paste that reported an
+// error is taken as never arrived and the prompt goes back to the wait.
+var (
+	pasteErrEmptyReads = 3
+	pasteErrSettle     = 30 * time.Second
+)
 
 // watchUnverifiedPaste owns a hop after Paste succeeded but safe submission could not be
 // proved yet. It never pastes again and never submits anyone else's text. It re-reads the
@@ -453,6 +512,27 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		// cleared input then means the turn ran, not that the owner discarded our text).
 		checks, unclean, entered, pressed, stuckReported := 0, 0, !u.allowEnter, false, false
 		approvals := approvalWatch{}
+		draft := u.draft
+		started, emptyReads, goneReads := time.Now(), 0, 0
+		// backToWait releases this attempt and returns the prompt to the ordinary wait/retry path.
+		backToWait := func(putBack bool) {
+			rt.hub().withdraw(req.TargetSessionID, req.ID)
+			_ = EndTypedGuard(req.TargetSessionID, req.ID)
+			if putBack && draft.text != "" && u.allowEnter {
+				// Our text never arrived (or was cleared): the input is the owner's again.
+				rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft)
+				draft = setAside{}
+			}
+			rt.holdInject(ctx, client, runner, deps, req, shown, prompt, senderName, cwd)
+		}
+		// keepDraft: the hop ends with the draft still set aside; it stays in its stash file.
+		keepDraft := func() {
+			if draft.text != "" {
+				rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and was not put back. It is saved in "+draft.file+".")
+				draft = setAside{}
+			}
+		}
+		defer keepDraft()
 		next := func() time.Duration {
 			if checks < len(recheck) {
 				return recheck[checks]
@@ -502,11 +582,33 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 					rt.dropCancelledPaste(req, deps)
 					return
 				}
+				if u.pasteErr && !entered && u.current != nil {
+					if cur, cerr := u.current(); paneMovedOrGone(pane, cur, cerr) {
+						if goneReads++; goneReads >= 2 {
+							backToWait(false) // the pane is gone: the draft cannot go back there (keepDraft tells the owner)
+							return
+						}
+					} else {
+						goneReads = 0
+					}
+				}
 				screen, err := rt.paneDriver().Dump(ctx, pane.Session, pane.Pane)
 				if err == nil {
 					state := parseClaudeScreen(screen)
+					holdEmpty := false // an empty input not yet trusted after a paste error
+					if u.pasteErr && !entered && !state.Busy && state.InputEmpty {
+						// Judge "never arrived" on the live screen only, and only when it holds.
+						if liveScreenAgrees(ctx, rt.paneDriver(), pane, screen, false) {
+							emptyReads++
+						} else {
+							emptyReads = 0
+						}
+						holdEmpty = emptyReads < pasteErrEmptyReads || time.Since(started) < pasteErrSettle
+					} else {
+						emptyReads = 0
+					}
 					switch {
-					case !entered && u.visible != "" && ourInputExactly(screen, u.visible, checks <= len(recheck)):
+					case !entered && u.visible != "" && ourInputExactly(screen, u.visible, checks <= len(recheck) || (u.pasteErr && time.Since(started) < pasteErrSettle)):
 						// Exactly our text and nothing else: safe to submit, once.
 						if u.current != nil {
 							if cur, cerr := u.current(); cerr != nil || cur != pane {
@@ -521,14 +623,16 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 						if rt.paneDriver().Enter(ctx, pane.Session, pane.Pane) == nil {
 							pressed = true
 							deps.logf("agent-bridge: typed inject %s submitted after re-check", req.ID)
+							if draft.text != "" {
+								rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft) // as on the verified path
+								draft = setAside{}
+							}
 						}
-					case !pressed && !state.Busy && state.InputEmpty:
+					case !pressed && !state.Busy && state.InputEmpty && !holdEmpty:
 						// The owner cleared the unsubmitted text (or, after an uncertain
 						// Enter, nothing is pending). Release the guard and return to the
 						// ordinary wait/retry path.
-						rt.hub().withdraw(req.TargetSessionID, req.ID)
-						_ = EndTypedGuard(req.TargetSessionID, req.ID)
-						rt.holdInject(ctx, client, runner, deps, req, shown, prompt, senderName, cwd)
+						backToWait(true)
 						return
 					case !entered && !state.Busy && !state.InputEmpty:
 						unclean++
@@ -565,26 +669,34 @@ func (rt *Runtime) dropCancelledPaste(req clicore.AgentRequest, deps Deps) {
 		Target: req.TargetSessionID, Mode: "typed", Status: "cancelled"})
 }
 
-// inputIsOnlySuggestion tells Claude's Tab-to-accept suggestion from a real draft. They look
-// the same in a screen dump (no dim attribute survives), so it asks the input: one typed
-// character replaces a suggestion but is appended to a draft. The character is removed at once
-// either way, so a draft is left exactly as it was. Probed only when the text has not changed
-// since the last look (nobody is typing) and never twice for the same draft.
-func (rt *Runtime) inputIsOnlySuggestion(ctx context.Context, z zellijDriver, pane resolvedZellijPane, session, screen string) bool {
+// suggestionCandidate: the input holds one-row text that has stayed the same since the last look and is not
+// already known to be the owner's draft, so it may be Claude's Tab-to-accept suggestion. They look the same in a
+// screen dump (no dim attribute survives); probeSuggestion tells them apart once every other check has passed.
+func (rt *Runtime) suggestionCandidate(session, screen string) bool {
 	st := parseClaudeScreen(screen)
 	if !claudeUIReady(screen) || st.Busy || st.Dialog || st.InputEmpty || st.Input == "" {
 		return false
 	}
 	text := strings.TrimSpace(st.Input)
 	rt.typedBlockMu.Lock()
+	defer rt.typedBlockMu.Unlock()
 	if rt.inputSeen == nil {
 		rt.inputSeen, rt.draftKnown = map[string]string{}, map[string]string{}
 	}
 	stable := rt.inputSeen[session] == text
 	rt.inputSeen[session] = text
-	knownDraft := rt.draftKnown[session] == text
-	rt.typedBlockMu.Unlock()
-	if !stable || knownDraft {
+	return stable && rt.draftKnown[session] != text
+}
+
+// probeSuggestion asks the input: one typed character replaces a suggestion but is appended to a draft. The
+// character is removed at once either way, so a draft is left exactly as it was, and a draft is recorded so it
+// is never probed twice. The probe reads the screen back, so it scrolls to the live one first: on a scrolled-up
+// pane the key would never show and a suggestion would be taken for a draft. Not probed if the live input
+// differs from what was judged.
+func (rt *Runtime) probeSuggestion(ctx context.Context, z zellijDriver, pane resolvedZellijPane, session, screen string) bool {
+	text := strings.TrimSpace(parseClaudeScreen(screen).Input)
+	toLiveScreen(ctx, z, pane)
+	if live, err := z.Dump(ctx, pane.Session, pane.Pane); err != nil || strings.TrimSpace(parseClaudeScreen(live).Input) != text {
 		return false
 	}
 	if z.Key(ctx, pane.Session, pane.Pane, "x") != nil {

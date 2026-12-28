@@ -22,9 +22,12 @@ func TestSuggestionIsTypedOver(t *testing.T) {
 	runtime, z, dir := typedRuntime(t,
 		"│ ❯ ! ip -4 addr │", // first look: not yet known to be stable
 		"│ ❯ ! ip -4 addr │", // same text: probe it
+		"│ ❯ ! ip -4 addr │", // the live screen before the probe (scrolled down): still the same
 		"│ ❯ x │",            // the probe key replaced it: a suggestion
+		"│ ❯  │",             // the live screen before typing: the suggestion is gone after the probe
 		"│ ❯ [Pasted text #1 +5 lines] │",
 	)
+	z.scrollReadsNext = true
 	c := &fakeAgentClient{reportNotify: make(chan struct{}, 16)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

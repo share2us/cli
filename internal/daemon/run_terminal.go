@@ -89,7 +89,9 @@ func newPaneMarker() (string, error) {
 // verifyOwnedPane proves `pane` is still the pane this run created: present once in the session's list,
 // a terminal (not a plugin), not exited, launched with OUR marker and the exact approved command, and
 // not the Claude pane. It returns the pane's current info.
-func verifyOwnedPane(ctx context.Context, z zellijDriver, pane, claude resolvedZellijPane, marker, command string) (zellijPaneInfo, error) {
+// forClose accepts a pane zellij holds after its command ended (exited or held): it must still be closed, or
+// Enter there would run the approved command again. Typing into one is always refused.
+func verifyOwnedPane(ctx context.Context, z zellijDriver, pane, claude resolvedZellijPane, marker, command string, forClose bool) (zellijPaneInfo, error) {
 	if pane.Session == "" || pane.Pane == "" || (pane.Session == claude.Session && pane.Pane == claude.Pane) {
 		return zellijPaneInfo{}, errors.New("not a pane this run created")
 	}
@@ -107,7 +109,7 @@ func verifyOwnedPane(ctx context.Context, z zellijDriver, pane, claude resolvedZ
 		return zellijPaneInfo{}, errors.New("the run's pane is gone or ambiguous")
 	}
 	p := found[0]
-	if p.Exited {
+	if (p.Exited || p.Held) && !forClose { // held: paused for the owner; Enter there would run the command again
 		return zellijPaneInfo{}, errors.New("the run's pane has exited")
 	}
 	if !strings.Contains(p.TerminalCommand, marker) || !strings.Contains(p.TerminalCommand, command) {
@@ -182,18 +184,22 @@ func (rt *Runtime) runTerminalOnce(ctx context.Context, client AgentClient, id s
 	}
 	pane := resolvedZellijPane{Session: claude.Session, Pane: newID}
 	verify := func(c context.Context) (zellijPaneInfo, error) {
-		return verifyOwnedPane(c, z, pane, claude, marker, p.command)
+		return verifyOwnedPane(c, z, pane, claude, marker, p.command, false)
+	}
+	verifyToClose := func(c context.Context) (zellijPaneInfo, error) {
+		return verifyOwnedPane(c, z, pane, claude, marker, p.command, true)
 	}
 	closePane := func() {
 		// Re-prove it is still ours first: never close a pane we cannot identify. A transient list/verify
 		// failure must not leak the pane, so retry; if verify still fails only for a transient reason (the
 		// list could not be read), fall back to the pane id this daemon created. A verify that answers
-		// "gone", "exited" or "not our command" means there is nothing of ours to close.
+		// "gone" or "not our command" means there is nothing of ours to close; an exited or held pane of ours
+		// is closed (Enter there would run the command again).
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		var lastErr error
 		for i := 0; i < 3; i++ {
-			if _, lastErr = verify(cctx); lastErr == nil {
+			if _, lastErr = verifyToClose(cctx); lastErr == nil {
 				if err := z.ClosePane(cctx, pane.Session, pane.Pane); err == nil {
 					return
 				}

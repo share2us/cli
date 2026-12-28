@@ -189,14 +189,6 @@ func TestTerminalModePaneSwappedReusedOrGoneClosesAndTypesNothing(t *testing.T) 
 			}
 			return p
 		},
-		"exited": func(p []zellijPaneInfo) []zellijPaneInfo {
-			for i := range p {
-				if p[i].ID == 20 {
-					p[i].Exited = true
-				}
-			}
-			return p
-		},
 		"gone": func(p []zellijPaneInfo) []zellijPaneInfo {
 			var out []zellijPaneInfo
 			for _, x := range p {
@@ -454,4 +446,39 @@ func TestTerminalModePaneListDownStillClosesTheCreatedPane(t *testing.T) {
 		t.Fatalf("closed %q", got)
 	}
 	quiet(t, e)
+}
+
+// A pane of ours that zellij holds after the command ended (exited, or held with exited still false on its first
+// run) is never typed into, and it is closed: Enter there would run the approved command again.
+func TestTerminalModeExitedOrHeldPaneIsClosedNotTyped(t *testing.T) {
+	for name, mark := range map[string]func(*zellijPaneInfo){
+		"exited": func(p *zellijPaneInfo) { p.Exited = true },
+		"held":   func(p *zellijPaneInfo) { p.Held = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, z := terminalModeEnv(t)
+			e.start(t)
+			b := e.open(t)
+			b.waitScreen("password")
+			z.setMutate(func(p []zellijPaneInfo) []zellijPaneInfo {
+				for i := range p {
+					if p[i].ID == 20 {
+						mark(&p[i])
+					}
+				}
+				return p
+			})
+			b.send(`{"t":"text","s":"secret"}`)
+			b.send(`{"t":"key","k":"Enter"}`)
+			b.waitClosed("pane_changed")
+			eventually(t, "pane closed", func() bool { return len(z.closedPanes()) == 1 })
+			if got := z.typedLog(); len(got) != 0 {
+				t.Fatalf("typed into a pane whose command had ended: %v", got)
+			}
+			if got := z.closedPanes()[0]; got != "renamed/20" {
+				t.Fatalf("closed %q", got)
+			}
+			quiet(t, e)
+		})
+	}
 }

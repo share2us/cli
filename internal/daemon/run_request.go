@@ -353,14 +353,33 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	var releaseOnce sync.Once
 	releaseGuard := func() { releaseOnce.Do(func() { _ = EndTypedGuard(p.session, guardID) }) }
 	defer releaseGuard()
+	// Scrolled to its live screen only now that the run is about to be typed, so busy retries do not pull the
+	// owner's view down every time; the live screen must still show the same idle, empty input.
+	if !liveScreenAgrees(ctx, z, pane, before, false) {
+		log.Printf("agent run %s: busy: the live screen differs from the one checked", id)
+		return runBusy, ""
+	}
 	if _, reason, err := rt.reserveRun(p.session); err != nil || reason != "" {
 		return runFailed, "too many owner-approved commands this hour in this session."
 	}
 	typed := "! " + p.command
-	if err := z.Paste(ctx, pane.Session, pane.Pane, typed); err != nil {
-		return runFailed, "typing into the window failed."
+	// A paste error does not mean nothing was typed (zellij exits non-zero after 1 s while the queued paste
+	// still lands), so the input is read either way: Enter only on exactly the command, else it is cleared.
+	pasteErr := z.Paste(ctx, pane.Session, pane.Pane, typed)
+	shown := waitForPastedRun(ctx, z, pane, p.command)
+	// After a paste error the paste may still be queued in zellij: give it as long as a typed prompt gets
+	// (pasteErrSettle) before clearing, so a late `! command` is not left behind in the owner's input.
+	for deadline := time.Now().Add(pasteErrSettle); pasteErr != nil && !shown && time.Now().Before(deadline) && ctx.Err() == nil; {
+		time.Sleep(pasteVerifyPoll) // a failed read returns at once: do not spin
+		shown = waitForPastedRun(ctx, z, pane, p.command)
 	}
-	if !waitForPastedRun(ctx, z, pane, p.command) {
+	if !shown {
+		if pasteErr != nil {
+			// 30 s have passed: the input may now hold the owner's own typing. Only our command (or the part
+			// of it that arrived) is cleared; anything else is theirs and left alone.
+			clearOnlyOurCommand(ctx, z, pane, p.command)
+			return runFailed, "typing into the window failed."
+		}
 		_ = clearClaudeInput(ctx, z, pane) // never press Enter on something that is not exactly the command
 		return runFailed, "the window did not take the command exactly, so nothing was run."
 	}
@@ -378,6 +397,23 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 	releaseGuard()
 	// The inline path never offers an owner terminal: only run_terminal.go opens a session.
 	return runDone, rt.collectRunOutput(ctx, z, pane, before, p.command)
+}
+
+// clearOnlyOurCommand empties the input only when it holds the approved command or the start of it (a late or
+// partial paste), never text the owner typed.
+func clearOnlyOurCommand(ctx context.Context, z zellijDriver, pane resolvedZellijPane, command string) {
+	screen, err := z.Dump(ctx, pane.Session, pane.Pane)
+	if err != nil {
+		return
+	}
+	input, ok := bashModeInput(screen)
+	if !ok {
+		input = parseClaudeScreen(screen).Input
+	}
+	got := withoutWhitespace(strings.TrimPrefix(strings.TrimSpace(input), "!"))
+	if got != "" && strings.HasPrefix(withoutWhitespace(command), got) {
+		_ = clearClaudeInput(ctx, z, pane)
+	}
 }
 
 // waitForPastedRun: the input shows exactly the command (Claude may drop or keep the leading

@@ -5,7 +5,6 @@ package daemon
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -141,10 +140,10 @@ func TestStaleDraftIsSetAsideAndPutBack(t *testing.T) {
 	}
 	// The stash goes once the draft reads back in the input (just after its paste).
 	for end := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if _, err := os.Stat(draftStashPath("win-1")); os.IsNotExist(err) {
+		if stashedDrafts(t) == 0 {
 			break
 		} else if time.Now().After(end) {
-			t.Fatalf("the stash was not removed after the draft was put back: %v", err)
+			t.Fatalf("the stash was not removed after the draft was put back: %d kept", stashedDrafts(t))
 		}
 	}
 }

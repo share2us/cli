@@ -48,10 +48,14 @@ type zellijPaneInfo struct {
 	Command string `json:"pane_command"` // the foreground process now
 	// TerminalCommand is the argv the pane was LAUNCHED with (zellij 0.46 terminal_command); unlike
 	// Command it does not change while the pane runs, so it is what a launched pane is identified by.
-	TerminalCommand   string `json:"terminal_command"`
-	CWD               string `json:"pane_cwd"`
-	Exited            bool   `json:"exited"`
-	CursorCoordinates []int  `json:"cursor_coordinates_in_pane"`
+	TerminalCommand string `json:"terminal_command"`
+	CWD             string `json:"pane_cwd"`
+	Exited          bool   `json:"exited"`
+	// Held: a command pane paused waiting for the owner (exited, or not started yet). zellij sets exited only
+	// after the first run (v0.46.1: exited = is_held && !first_run), so a held pane is checked on its own: Enter
+	// there re-runs the command, Esc drops to a shell, Ctrl-c closes it.
+	Held              bool  `json:"is_held"`
+	CursorCoordinates []int `json:"cursor_coordinates_in_pane"`
 }
 
 func (p zellijPaneInfo) paneID() string { return strconv.Itoa(p.ID) }
@@ -201,6 +205,49 @@ func (z *systemZellij) ClosePane(ctx context.Context, session, pane string) erro
 	return err
 }
 
+// ScrollToBottom brings a pane back to its live screen (zellij action scroll-to-bottom --pane-id).
+func (z *systemZellij) ScrollToBottom(ctx context.Context, session, pane string) error {
+	_, err := z.run(ctx, "--session", session, "action", "scroll-to-bottom", "--pane-id", "terminal_"+pane)
+	return err
+}
+
+// paneScroller is implemented by a zellij driver that can scroll a pane to its live screen.
+type paneScroller interface {
+	ScrollToBottom(ctx context.Context, session, pane string) error
+}
+
+// liveScreenAgrees scrolls the pane to its live screen and reads it again; true when that screen passes the
+// same checks as `judged` (the screen the decision to type was made on): Claude's own input UI, no turn
+// running, no dialog, and the same input. An empty input must still be empty. suggestion: `judged` held only
+// Claude's ghost suggestion (already probed), which may since have gone or been redrawn as empty.
+func liveScreenAgrees(ctx context.Context, z zellijDriver, pane resolvedZellijPane, judged string, suggestion bool) bool {
+	toLiveScreen(ctx, z, pane)
+	now, err := z.Dump(ctx, pane.Session, pane.Pane)
+	if err != nil || turnRunning(now) || !claudeUIReady(now) {
+		return false
+	}
+	a, b := parseClaudeScreen(judged), parseClaudeScreen(now)
+	switch {
+	case b.Busy || b.Dialog:
+		return false
+	case b.InputEmpty:
+		return a.InputEmpty || suggestion
+	default:
+		return !a.InputEmpty && a.Input == b.Input
+	}
+}
+
+// toLiveScreen scrolls the pane down before its screen is judged. While a pane is scrolled up, zellij
+// holds back everything the program writes and shows the old rows (v0.46.1 tab/mod.rs handle_pty_bytes
+// buffers into pending_vte_events), so dump-screen would show a stale Claude, for example an idle input
+// while a turn runs. Done only once Share2Us has decided to type into the window, which the owner sees anyway.
+// Best effort: the zellij call can time out and still land, and the next checks read the screen again.
+func toLiveScreen(ctx context.Context, z zellijDriver, pane resolvedZellijPane) {
+	if s, ok := z.(paneScroller); ok {
+		_ = s.ScrollToBottom(ctx, pane.Session, pane.Pane)
+	}
+}
+
 // RenamePane retitles one pane by id (zellij action rename-pane --pane-id). Used only for the
 // "[owner terminal open]" marker; callers ignore failures.
 func (z *systemZellij) RenamePane(ctx context.Context, session, pane, name string) error {
@@ -215,6 +262,22 @@ func resolveZellijPane(ctx context.Context, z zellijDriver, binding Binding, ses
 	return resolveZellijPaneWith(ctx, z, binding, session, ProcessZellijPane)
 }
 
+// errPaneLookup marks a pane resolution that failed because zellij could not be asked (its 1 s action
+// timeout under load), as opposed to an answer that shows the pane gone or changed.
+var errPaneLookup = errors.New("zellij could not be asked")
+
+// paneShownGone: the pane lookup was answered and the pane is not there (or is not the same Claude).
+func paneShownGone(err error) bool { return err != nil && !errors.Is(err, errPaneLookup) }
+
+// paneMovedOrGone: a resolution (cur, err) shows that `was` is no longer this Claude's pane. A renamed tab
+// is the same pane; a lookup zellij could not answer proves nothing.
+func paneMovedOrGone(was, cur resolvedZellijPane, err error) bool {
+	if err != nil {
+		return paneShownGone(err)
+	}
+	return cur.Session != was.Session || cur.Pane != was.Pane
+}
+
 func resolveZellijPaneWith(ctx context.Context, z zellijDriver, binding Binding, session DiscoveredSession, processPane func(int) *ZellijPane) (resolvedZellijPane, error) {
 	if binding.Zellij == nil || session.PID <= 1 || binding.SessionID != session.SessionID || session.Tool != "claude" {
 		return resolvedZellijPane{}, errors.New("bound session has no live zellij identity")
@@ -225,22 +288,33 @@ func resolveZellijPaneWith(ctx context.Context, z zellijDriver, binding Binding,
 	}
 	sessions, err := z.Sessions(ctx)
 	if err != nil {
-		return resolvedZellijPane{}, err
+		return resolvedZellijPane{}, fmt.Errorf("%w: %v", errPaneLookup, err)
 	}
 	var matches []resolvedZellijPane
+	// unsure: a live pane with our id that could be our Claude, but zellij left out its pane_cwd or pane_command
+	// (each has its own 100 ms lookup, dropped on timeout under load). Exited or held panes never count: their
+	// process is gone, so zellij cannot report a cwd for them.
+	unsure := false
 	for _, zsession := range sessions {
 		panes, err := z.Panes(ctx, zsession)
 		if err != nil {
 			// Fail closed. If even one listed session cannot be inspected, it
 			// could contain another pane with the same id/project identity.
-			return resolvedZellijPane{}, fmt.Errorf("inspect zellij session %q: %w", zsession, err)
+			return resolvedZellijPane{}, fmt.Errorf("inspect zellij session %q: %w: %v", zsession, errPaneLookup, err)
 		}
 		for _, pane := range panes {
-			if pane.Plugin || pane.Exited || pane.paneID() != binding.Zellij.Pane || !SameProject(pane.CWD, binding.Project) || !isClaudePaneCommand(pane.Command) {
+			if !pane.Plugin && !pane.Exited && !pane.Held && pane.paneID() == binding.Zellij.Pane &&
+				(pane.CWD == "" || pane.Command == "") && (pane.Command == "" || isClaudePaneCommand(pane.Command)) {
+				unsure = true
+			}
+			if pane.Plugin || pane.Exited || pane.Held || pane.paneID() != binding.Zellij.Pane || !SameProject(pane.CWD, binding.Project) || !isClaudePaneCommand(pane.Command) {
 				continue
 			}
 			matches = append(matches, resolvedZellijPane{Session: zsession, Pane: pane.paneID(), TabName: pane.TabName})
 		}
+	}
+	if len(matches) == 0 && unsure {
+		return resolvedZellijPane{}, fmt.Errorf("%w: a pane's cwd or command was not reported", errPaneLookup)
 	}
 	if len(matches) != 1 {
 		return resolvedZellijPane{}, fmt.Errorf("zellij pane match is ambiguous: found %d", len(matches))
@@ -257,16 +331,20 @@ func isClaudePaneCommand(command string) bool {
 }
 
 func isClaudePaneCommandFor(command, currentExecutable string) bool {
+	return isToolPaneCommandFor(command, "claude", currentExecutable)
+}
+
+func isToolPaneCommandFor(command, tool, currentExecutable string) bool {
 	fields := strings.Fields(command)
 	if len(fields) == 0 {
 		return false
 	}
 	base := strings.ToLower(filepath.Base(strings.Trim(fields[0], "'\"")))
-	if base == "claude" || base == "claude.exe" {
+	if base == tool || base == tool+".exe" {
 		return true
 	}
 	knownWrapper := base == "s2u" || base == "s2u.exe" || base == "share2us" || base == "share2us.exe" || base == strings.ToLower(currentExecutable)
-	return knownWrapper && len(fields) > 1 && strings.Trim(fields[1], "'\"") == "claude"
+	return knownWrapper && len(fields) > 1 && strings.Trim(fields[1], "'\"") == tool
 }
 
 var (

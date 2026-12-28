@@ -282,6 +282,7 @@ func TestUnsafeOrWrongPaneTypesNothing(t *testing.T) {
 			runtime.handleInject(ctx, &fakeAgentClient{}, typedRunner(dir), keyedDeps(),
 				signedReq(t, clicore.AgentRequest{ID: "req-safe", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "do it"}))
 			cancel()
+			waitIdle(t, runtime) // the hold goroutine reads package timings that later tests change
 			if len(z.pasted) != 0 || z.enters() != 0 {
 				t.Fatalf("unsafe pane received paste=%q enter=%d", z.pasted, z.enters())
 			}
