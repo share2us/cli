@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,7 +29,9 @@ func fastPasteError(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	oldP, oldS, oldR := injectHoldPoll, draftStaleAfter, unverifiedRecheck
 	injectHoldPoll, draftStaleAfter, unverifiedRecheck = time.Millisecond, 0, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
-	t.Cleanup(func() { injectHoldPoll, draftStaleAfter, unverifiedRecheck = oldP, oldS, oldR })
+	oldE := pasteErrSettle
+	pasteErrSettle = 20 * time.Millisecond
+	t.Cleanup(func() { injectHoldPoll, draftStaleAfter, unverifiedRecheck, pasteErrSettle = oldP, oldS, oldR, oldE })
 }
 
 // The paste reports an error but landed: it is submitted once, never pasted again, and the owner's draft is
@@ -124,21 +127,97 @@ func TestDeliveryScrollsThePaneToItsLiveScreenFirst(t *testing.T) {
 func TestEscapeOnlyReachesALiveClaudePane(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	for name, change := range map[string]func(p *zellijPaneInfo){
-		"live":    func(*zellijPaneInfo) {},
-		"gone":    func(p *zellijPaneInfo) { p.ID = 99 },
-		"held":    func(p *zellijPaneInfo) { p.Held = true },
-		"exited":  func(p *zellijPaneInfo) { p.Exited = true },
-		"a shell": func(p *zellijPaneInfo) { p.Command = "zsh" },
+		"live":     func(*zellijPaneInfo) {},
+		"gone":     func(p *zellijPaneInfo) { p.ID = 99 },
+		"held":     func(p *zellijPaneInfo) { p.Held = true },
+		"exited":   func(p *zellijPaneInfo) { p.Exited = true },
+		"a shell":  func(p *zellijPaneInfo) { p.Command = "zsh" },
+		"unlisted": func(*zellijPaneInfo) {}, // list-panes fails (zellij's 1 s timeout): Esc is still sent
 	} {
 		runtime, z, _ := typedRuntime(t)
 		change(&z.panes["renamed"][0])
-		runtime.pressEscape(context.Background(), "win-1", "renamed", "4")
+		session := "renamed"
+		if name == "unlisted" {
+			session = "no-such-listing"
+		}
+		runtime.pressEscape(context.Background(), "win-1", session, "4")
 		want := 0
-		if name == "live" {
+		if name == "live" || name == "unlisted" {
 			want = 1
 		}
 		if n := escapes(z); n != want {
 			t.Errorf("%s pane: %d Esc sent, want %d", name, n, want)
 		}
+	}
+}
+
+// A paste that reported an error and shows up late (Claude draws it after a couple of reads) is not taken as
+// "never arrived" on the first empty read: it is not typed again, the draft is not typed into it, and it is
+// submitted once.
+func TestLatePasteAfterAnErrorIsNotTypedTwice(t *testing.T) {
+	fastPasteError(t)
+	pasteErrSettle = 200 * time.Millisecond
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{text: "my half-written draft"}
+	z.pasteErrs, z.pasteLate = 1, 2
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 32)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-late", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	waitForReport(t, c, "running", "Delivered")
+	waitFor(t, func() bool { return len(pastedSnapshot(z)) >= 2 })
+	time.Sleep(50 * time.Millisecond) // a second paste of the prompt would show up here
+	pasted := pastedSnapshot(z)
+	if len(pasted) != 2 || pasted[1] != "my half-written draft" {
+		t.Fatalf("pasted %q, want the prompt once, then the draft typed back after it", pasted)
+	}
+	if z.enters() != 1 {
+		t.Fatalf("enter=%d, want the prompt submitted once", z.enters())
+	}
+}
+
+// A paste error on a pane that is gone is a real failure: the prompt goes straight back to the wait instead
+// of being watched until it expires.
+func TestPasteErrorOnAGonePaneGoesBackToTheWait(t *testing.T) {
+	fastPasteError(t)
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{}
+	z.pasteErrs, z.pasteErrLost = 1, true
+	gone := false
+	z.onPasteErr = func() { z.mu.Lock(); defer z.mu.Unlock(); z.panes["renamed"] = nil; gone = true }
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 32)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-gone", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	waitFor(t, func() bool { z.mu.Lock(); defer z.mu.Unlock(); return gone })
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	waitIdle(t, runtime)
+	for _, r := range c.reportsSnapshot() {
+		if strings.Contains(r[1], "could not be confirmed") {
+			t.Fatalf("a paste into a closed pane was watched as unconfirmed: %v", c.reportsSnapshot())
+		}
+	}
+}
+
+// A prompt waiting behind a running turn does not scroll the owner's pane on every poll: the pane is scrolled
+// only once Share2Us has decided to type.
+func TestWaitingPromptDoesNotScrollThePane(t *testing.T) {
+	fastPasteError(t)
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{busy: true}
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
+	ctx, cancel := context.WithCancel(context.Background())
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-wait", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	time.Sleep(50 * time.Millisecond) // many hold polls at 1 ms
+	cancel()
+	waitIdle(t, runtime)
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if z.scrolls != 0 || len(z.pasted) != 0 {
+		t.Fatalf("scrolled %d times and typed %q while a turn ran", z.scrolls, z.pasted)
 	}
 }

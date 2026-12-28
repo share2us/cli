@@ -216,10 +216,22 @@ type paneScroller interface {
 	ScrollToBottom(ctx context.Context, session, pane string) error
 }
 
+// liveScreenAgrees scrolls the pane to its live screen and reads it again; true when it still shows no turn
+// running, no dialog, and the same input as `judged` (the screen the decision to type was made on).
+func liveScreenAgrees(ctx context.Context, z zellijDriver, pane resolvedZellijPane, judged string) bool {
+	toLiveScreen(ctx, z, pane)
+	now, err := z.Dump(ctx, pane.Session, pane.Pane)
+	if err != nil || turnRunning(now) {
+		return false
+	}
+	a, b := parseClaudeScreen(judged), parseClaudeScreen(now)
+	return !b.Busy && !b.Dialog && a.Input == b.Input && a.InputEmpty == b.InputEmpty
+}
+
 // toLiveScreen scrolls the pane down before its screen is judged. While a pane is scrolled up, zellij
 // holds back everything the program writes and shows the old rows (v0.46.1 tab/mod.rs handle_pty_bytes
 // buffers into pending_vte_events), so dump-screen would show a stale Claude, for example an idle input
-// while a turn runs. Done only right before Share2Us types into the window, which the owner sees anyway.
+// while a turn runs. Done only once Share2Us has decided to type into the window, which the owner sees anyway.
 // Best effort: the zellij call can time out and still land, and the next checks read the screen again.
 func toLiveScreen(ctx context.Context, z zellijDriver, pane resolvedZellijPane) {
 	if s, ok := z.(paneScroller); ok {

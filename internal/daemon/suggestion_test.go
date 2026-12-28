@@ -23,8 +23,10 @@ func TestSuggestionIsTypedOver(t *testing.T) {
 		"│ ❯ ! ip -4 addr │", // first look: not yet known to be stable
 		"│ ❯ ! ip -4 addr │", // same text: probe it
 		"│ ❯ x │",            // the probe key replaced it: a suggestion
+		"│ ❯ ! ip -4 addr │", // the live screen after the probe key is removed: the suggestion is back
 		"│ ❯ [Pasted text #1 +5 lines] │",
 	)
+	z.scrollReadsNext = true
 	c := &fakeAgentClient{reportNotify: make(chan struct{}, 16)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

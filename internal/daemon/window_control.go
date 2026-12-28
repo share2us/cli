@@ -107,11 +107,13 @@ func (rt *Runtime) pressEscape(ctx context.Context, session, zSession, zPane str
 // claudePaneLive checks the stored pane right before Esc is sent to it. zellij's send-keys exits 0 for a
 // pane id that no longer exists (v0.46.1), so success proves nothing and the window's own control socket
 // would never be tried; and on a held command pane Esc drops to a shell. Esc goes only to a live pane that
-// runs Claude. The screen is not required to show a turn: a missed interrupt is worse than an extra Esc.
+// runs Claude. It refuses only what the pane list shows: when the list cannot be read (zellij's 1 s action
+// timeout under load) the Esc is sent as before, and the screen is not required to show a turn, because a
+// missed interrupt is worse than an extra Esc.
 func claudePaneLive(ctx context.Context, z zellijDriver, zSession, zPane string) bool {
 	panes, err := z.Panes(ctx, zSession)
 	if err != nil {
-		return false
+		return true
 	}
 	found := 0
 	for _, p := range panes {

@@ -29,8 +29,18 @@ type fakeZellij struct {
 	// scrolls counts ScrollToBottom calls; scrolledBeforePaste is set when one came before the first paste.
 	scrolls             int
 	scrolledBeforePaste bool
+	rereadLast          bool
+	scrollReadsNext     bool // the read after a scroll takes the next scripted screen
+	lastScreen          string
+	dumped              bool
 	pasteErrLost        bool
-	newTabs             []string // tab names opened via NewTab
+	// pasteLate: an errored paste reaches the live input only after this many more reads (Claude draws a
+	// bracketed paste late); 0 = at once.
+	pasteLate int
+	late      string
+	// onPasteErr runs (unlocked) when a paste reports an error.
+	onPasteErr func()
+	newTabs    []string // tab names opened via NewTab
 	// live, when set, models Claude's input box instead of the fixed screens: keys, pastes
 	// and Enter change it, and Dump renders it.
 	live *liveInput
@@ -73,21 +83,43 @@ func (f *fakeZellij) Dump(context.Context, string, string) (string, error) {
 	if f.live != nil {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.late != "" {
+			if f.pasteLate--; f.pasteLate < 0 {
+				f.live.text += folded(f.late)
+				f.late = ""
+			}
+		}
 		return f.live.screen(), nil
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.rereadLast && f.dumped {
+		// The read right after a scroll: a scripted screen list models a pane that was not scrolled up.
+		f.rereadLast = false
+		return f.lastScreen, nil
+	}
 	if len(f.screens) == 0 {
 		return "", errors.New("no screen")
 	}
 	s := f.screens[0]
 	f.screens = f.screens[1:]
+	f.lastScreen, f.dumped = s, true
 	return s, nil
 }
+
+// folded is how Claude shows a paste in its input: a multi-line paste as one [Pasted text] marker.
+func folded(text string) string {
+	if strings.Contains(text, "\n") {
+		return fmt.Sprintf("[Pasted text #1 +%d lines]", strings.Count(text, "\n"))
+	}
+	return text
+}
+
 func (f *fakeZellij) ScrollToBottom(context.Context, string, string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.scrolls++
+	f.rereadLast = !f.scrollReadsNext
 	return nil
 }
 
@@ -102,15 +134,18 @@ func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {
 	}
 	lost := failed && f.pasteErrLost
 	f.mu.Unlock()
+	if failed && f.onPasteErr != nil {
+		f.onPasteErr()
+	}
 	if lost {
 		return errors.New("zellij: action timed out")
 	}
 	if f.live != nil {
 		f.mu.Lock()
-		if strings.Contains(text, "\n") {
-			f.live.text += fmt.Sprintf("[Pasted text #1 +%d lines]", strings.Count(text, "\n"))
+		if failed && f.pasteLate > 0 {
+			f.late = text // lands a few reads later
 		} else {
-			f.live.text += text
+			f.live.text += folded(text)
 		}
 		f.mu.Unlock()
 	}
