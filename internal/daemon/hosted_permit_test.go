@@ -723,3 +723,24 @@ func TestAnApprovalThatLandsAsTheHoldEndsIsHonoured(t *testing.T) {
 		t.Fatalf("an approved request was withdrawn: %q", w)
 	}
 }
+
+// The hook joins in the gap before the hosted prompt that filed the request has recorded it: still never withdrawn.
+func TestAHookJoinBeforeTheFilingIsRecordedStillKeepsTheApproval(t *testing.T) {
+	rt, project, f := withdrawRuntime(t)
+	s := rt.approvals()
+	s.mu.Lock()
+	s.hookJoined["appr-p"] = time.Now() // the hook joined first
+	s.mu.Unlock()
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- rt.hostedPermit(ctx, hostedPermitRequest{session: "sess-w", project: project, tool: "Bash",
+			input: map[string]any{"command": "rm -rf build"}, running: func() bool { return true }})
+	}()
+	waitUntil(t, "the approval", func() bool { return len(f.asked()) == 1 })
+	stop()
+	<-done
+	if w := f.withdrawn(); len(w) != 0 {
+		t.Fatalf("a request the hook joined was withdrawn: %q", w)
+	}
+}

@@ -53,7 +53,8 @@ func (rt *Runtime) leaveApproval(ctx context.Context, id string, withdraw bool) 
 	s.mu.Lock()
 	s.waiters[id]--
 	last := s.waiters[id] <= 0
-	ours := s.filed[id] && !s.hookJoined[id]
+	_, hookJoined := s.hookJoined[id]
+	ours := s.filed[id] && !hookJoined
 	if last {
 		delete(s.waiters, id)
 		delete(s.filed, id)
@@ -391,7 +392,7 @@ type approvalState struct {
 	// filed, and which of those the guard hook joined.
 	waiters    map[string]int
 	filed      map[string]bool
-	hookJoined map[string]bool
+	hookJoined map[string]time.Time // when the hook joined it; kept parkedLifetime at most
 	// The bridge's client, runners and deps, for continuations started by the watcher.
 	client  AgentClient
 	runners map[string]AgentRunner
@@ -401,7 +402,7 @@ type approvalState struct {
 func (rt *Runtime) approvals() *approvalState {
 	rt.approvalsOnce.Do(func() {
 		rt.approvalsState = &approvalState{parked: map[string]parkedApproval{}, senders: map[string]string{},
-			waiters: map[string]int{}, filed: map[string]bool{}, hookJoined: map[string]bool{}}
+			waiters: map[string]int{}, filed: map[string]bool{}, hookJoined: map[string]time.Time{}}
 	})
 	return rt.approvalsState
 }
@@ -578,10 +579,16 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 		}
 		s.mu.Unlock()
 	} else if !created {
+		// Recorded whether or not a hosted prompt's filing is recorded yet (it may be between creating the request
+		// and recording it), so that prompt never withdraws a request the hook waits on.
+		now := time.Now()
 		s.mu.Lock()
-		if s.filed[id] {
-			s.hookJoined[id] = true
+		for k, at := range s.hookJoined {
+			if now.Sub(at) > parkedLifetime {
+				delete(s.hookJoined, k)
+			}
 		}
+		s.hookJoined[id] = now
 		s.mu.Unlock()
 	}
 	if created && requestID != "" {
