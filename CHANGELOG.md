@@ -16,6 +16,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 - Agents: a prompt typed into a Claude window in zellij is no longer typed twice when zellij reports an error for a paste that still arrived (zellij gives up waiting after one second but finishes the paste). It is sent once, only if the input holds exactly that prompt, and your unsent text is typed back after it. An approved command in the same situation runs once instead of being left typed but not run.
 - Agents: before typing into a Claude window in zellij, Share2Us scrolls it back to the bottom. While a pane is scrolled up, zellij stops updating what it shows, so an old screen could look like an idle Claude.
+- Agents: the pane an approved command runs in (`Run in a terminal`) is now closed when its command has ended, also when zellij keeps it open waiting for a key; before, Enter there could run the command again.
 - Agents: cancelling a running task presses Esc only in a live Claude pane. A pane that has closed, or a finished command pane waiting for a key, is no longer sent the key, and the window's own interrupt is tried instead.
 
 ## [20261227181435] - 2026-12-27

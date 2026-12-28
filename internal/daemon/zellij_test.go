@@ -40,7 +40,10 @@ type fakeZellij struct {
 	late      string
 	// onPasteErr runs (unlocked) when a paste reports an error.
 	onPasteErr func()
-	newTabs    []string // tab names opened via NewTab
+	// sessionsErr makes list-sessions fail (zellij busy); onScroll runs (locked) on ScrollToBottom.
+	sessionsErr error
+	onScroll    func()
+	newTabs     []string // tab names opened via NewTab
 	// live, when set, models Claude's input box instead of the fixed screens: keys, pastes
 	// and Enter change it, and Dump renders it.
 	live *liveInput
@@ -71,7 +74,14 @@ func claudeFixture(input string) string {
 	return "────────────────────────\n" + input + "\n⏵⏵ auto mode on"
 }
 
-func (f *fakeZellij) Sessions(context.Context) ([]string, error) { return f.sessions, nil }
+func (f *fakeZellij) Sessions(context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sessionsErr != nil {
+		return nil, f.sessionsErr
+	}
+	return f.sessions, nil
+}
 func (f *fakeZellij) Panes(_ context.Context, session string) ([]zellijPaneInfo, error) {
 	p, ok := f.panes[session]
 	if !ok {
@@ -119,6 +129,9 @@ func (f *fakeZellij) ScrollToBottom(context.Context, string, string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.scrolls++
+	if f.onScroll != nil {
+		f.onScroll()
+	}
 	f.rereadLast = !f.scrollReadsNext
 	return nil
 }

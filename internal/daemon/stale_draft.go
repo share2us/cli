@@ -27,6 +27,38 @@ type seenDraft struct {
 	since time.Time
 }
 
+// frozenBusyAfter: how long a "turn running" screen must stay exactly the same before the pane is scrolled to
+// check it. A running Claude redraws its spinner and timer all the time; a screen that never changes is most
+// likely a pane the owner scrolled up, which zellij stops updating, so the turn may long be over.
+var frozenBusyAfter = 60 * time.Second
+
+type seenBusy struct {
+	screen         string
+	since, checked time.Time
+}
+
+// frozenBusy reports whether a busy screen has stayed the same for frozenBusyAfter and was not checked within
+// that time; it then counts as checked. At most one scroll per frozenBusyAfter per window.
+func (rt *Runtime) frozenBusy(session, screen string) bool {
+	rt.typedBlockMu.Lock()
+	defer rt.typedBlockMu.Unlock()
+	if rt.busySeen == nil {
+		rt.busySeen = map[string]seenBusy{}
+	}
+	now := time.Now()
+	b, ok := rt.busySeen[session]
+	if !ok || b.screen != screen {
+		rt.busySeen[session] = seenBusy{screen: screen, since: now, checked: b.checked}
+		return false
+	}
+	if now.Sub(b.since) < frozenBusyAfter || now.Sub(b.checked) < frozenBusyAfter {
+		return false
+	}
+	b.checked = now
+	rt.busySeen[session] = b
+	return true
+}
+
 // staleDraft returns the owner's draft when it can be set aside: one row, not too long, and
 // unchanged for draftStaleAfter. It also records the text, so the clock starts on the first look.
 func (rt *Runtime) staleDraft(session, screen string) (string, bool) {
@@ -80,6 +112,24 @@ func saveDraftStash(session, text string) error {
 }
 
 func dropDraftStash(session string) { _ = os.Remove(draftStashPath(session)) }
+
+// keepDraftStash moves a draft that could not be put back out of the session's one stash slot, into a file of
+// its own named after the request, and returns where it is. The slot is reused by the next set-aside draft,
+// which would otherwise overwrite the one the owner was just told about. Falls back to the slot's path.
+func keepDraftStash(session, request string) string {
+	slot := draftStashPath(session)
+	safe := strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' || r == '.' || r < ' ' {
+			return '_'
+		}
+		return r
+	}, request)
+	kept := strings.TrimSuffix(slot, ".txt") + "-" + safe + ".txt"
+	if os.Rename(slot, kept) != nil {
+		return slot
+	}
+	return kept
+}
 
 // clearClaudeInput empties a one-row input (end of line, then delete to the start) and checks it.
 func clearClaudeInput(ctx context.Context, z zellijDriver, pane resolvedZellijPane) bool {

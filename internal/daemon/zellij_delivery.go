@@ -66,6 +66,14 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if err != nil {
 		return false
 	}
+	if turnRunning(before) && rt.frozenBusy(req.TargetSessionID, before) {
+		// The same "turn running" screen for a long time: probably a pane scrolled up, which zellij stops
+		// updating. Look at the live screen once (rate-limited) instead of waiting behind it forever.
+		toLiveScreen(ctx, z, pane)
+		if before, err = z.Dump(ctx, pane.Session, pane.Pane); err != nil {
+			return false
+		}
+	}
 	judged := before // the screen as read; `before` may be blanked below when it only holds a suggestion
 	stash := ""      // the owner's stale draft, set aside just before the paste and typed back after
 	if turnRunning(before) {
@@ -185,8 +193,9 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		// watched like an unconfirmed paste: Enter only if the input holds exactly this prompt, and back to
 		// the wait (with the draft typed back) if it stays empty.
 		deps.logf("agent-bridge: paste for %s reported an error (it may still have landed): %v", req.ID, err)
-		if cur, rerr := resolveZellijPaneWith(ctx, z, binding, session, processPane); rerr != nil || cur != pane {
-			// The pane is gone (a real failure, not a slow paste): nothing can land there. Retried from the
+		if cur, rerr := resolveZellijPaneWith(ctx, z, binding, session, processPane); paneShownGone(rerr) || (rerr == nil && cur != pane) {
+			// zellij answered and the pane is gone (a real failure, not a slow paste): nothing can land there.
+			// A lookup that itself failed (zellij busy, likely why the paste timed out) proves nothing: watched. Retried from the
 			// wait, as before; the draft cannot go back into a closed pane, so the owner is told where it is.
 			if stash != "" {
 				rt.putBackDraft(ctx, z, pane, req, stash)
@@ -259,7 +268,7 @@ func (rt *Runtime) putBackDraft(ctx context.Context, z zellijDriver, pane resolv
 		dropDraftStash(req.TargetSessionID)
 		return
 	}
-	rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and couldn't be put back. It is saved in "+draftStashPath(req.TargetSessionID)+".")
+	rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and couldn't be put back. It is saved in "+keepDraftStash(req.TargetSessionID, req.ID)+".")
 }
 
 func safeTerminalText(s string) (string, bool) {
@@ -506,7 +515,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		// keepDraft: the hop ends with the draft still set aside; it stays in its stash file.
 		keepDraft := func() {
 			if draft != "" {
-				rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and was not put back. It is saved in "+draftStashPath(req.TargetSessionID)+".")
+				rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and was not put back. It is saved in "+keepDraftStash(req.TargetSessionID, req.ID)+".")
 				draft = ""
 			}
 		}
@@ -561,7 +570,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 					return
 				}
 				if u.pasteErr && !entered && u.current != nil {
-					if cur, cerr := u.current(); cerr != nil || cur != pane {
+					if cur, cerr := u.current(); paneShownGone(cerr) || (cerr == nil && cur != pane) {
 						if goneReads++; goneReads >= 2 {
 							backToWait(false) // the pane is gone: the draft cannot go back there (keepDraft tells the owner)
 							return

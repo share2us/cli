@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -219,5 +220,77 @@ func TestWaitingPromptDoesNotScrollThePane(t *testing.T) {
 	defer z.mu.Unlock()
 	if z.scrolls != 0 || len(z.pasted) != 0 {
 		t.Fatalf("scrolled %d times and typed %q while a turn ran", z.scrolls, z.pasted)
+	}
+}
+
+// zellij too busy to answer list-sessions after a paste error is not "the pane is gone": the paste may still
+// land, so it is watched, submitted once, and the draft comes back only after it.
+func TestPasteErrorWithZellijBusyIsWatchedNotRetried(t *testing.T) {
+	fastPasteError(t)
+	unverifiedRecheck = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{text: "my half-written draft"}
+	z.pasteErrs = 1
+	z.onPasteErr = func() {
+		z.mu.Lock()
+		z.sessionsErr = errors.New("zellij: action timed out")
+		z.mu.Unlock()
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			z.mu.Lock()
+			z.sessionsErr = nil
+			z.mu.Unlock()
+		}()
+	}
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 32)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-busy", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	waitForReport(t, c, "running", "Delivered")
+	waitFor(t, func() bool { return len(pastedSnapshot(z)) >= 2 })
+	time.Sleep(30 * time.Millisecond)
+	if pasted := pastedSnapshot(z); len(pasted) != 2 || pasted[1] != "my half-written draft" {
+		t.Fatalf("pasted %q, want the prompt once, then the draft typed back after it", pasted)
+	}
+	if z.enters() != 1 {
+		t.Fatalf("enter=%d, want the prompt submitted once", z.enters())
+	}
+}
+
+// A "turn running" screen that never changes (a pane the owner scrolled up, which zellij stops updating) is
+// checked on the live screen, at most once per frozenBusyAfter; the prompt is then delivered.
+func TestFrozenBusyScreenIsCheckedOnTheLiveScreen(t *testing.T) {
+	fastPasteError(t)
+	old := frozenBusyAfter
+	frozenBusyAfter = 20 * time.Millisecond
+	t.Cleanup(func() { frozenBusyAfter = old })
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{busy: true}
+	z.onScroll = func() { z.live.busy = false } // the live screen: the turn ended long ago
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-frozen", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	waitForReport(t, c, "running", "Delivered")
+	if z.enters() != 1 {
+		t.Fatalf("enter=%d", z.enters())
+	}
+}
+
+// A draft that could not be put back is moved out of the session's one stash slot, so the next set-aside draft
+// cannot overwrite the one the owner was told about.
+func TestKeptDraftIsNotOverwrittenByTheNext(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := saveDraftStash("win-1", "first draft"); err != nil {
+		t.Fatal(err)
+	}
+	kept := keepDraftStash("win-1", "req-1")
+	if err := saveDraftStash("win-1", "second draft"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(kept); err != nil || string(b) != "first draft" {
+		t.Fatalf("kept draft at %s = %q, %v", kept, b, err)
 	}
 }
