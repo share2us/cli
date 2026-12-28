@@ -288,27 +288,6 @@ func TestPasteErrorWithZellijBusyIsWatchedNotRetried(t *testing.T) {
 	}
 }
 
-// A "turn running" screen that never changes (a pane the owner scrolled up, which zellij stops updating) is
-// checked on the live screen, at most once per frozenBusyAfter; the prompt is then delivered.
-func TestFrozenBusyScreenIsCheckedOnTheLiveScreen(t *testing.T) {
-	fastPasteError(t)
-	old := frozenBusyAfter
-	frozenBusyAfter = 20 * time.Millisecond
-	t.Cleanup(func() { frozenBusyAfter = old })
-	runtime, z, dir := typedRuntime(t)
-	z.live = &liveInput{busy: true}
-	z.onScroll = func() { z.live.busy = false } // the live screen: the turn ended long ago
-	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
-		signedReq(t, clicore.AgentRequest{ID: "req-frozen", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
-	waitForReport(t, c, "running", "Delivered")
-	if z.enters() != 1 {
-		t.Fatalf("enter=%d", z.enters())
-	}
-}
-
 // Every set-aside draft gets a file of its own, so a later one (from this hop or another in the window) can
 // never overwrite one the owner may be told about.
 func TestEachSetAsideDraftHasItsOwnFile(t *testing.T) {
@@ -493,5 +472,24 @@ func TestHeldBackPromptLeavesNoDraftFiles(t *testing.T) {
 	waitIdle(t, runtime)
 	if n := stashedDrafts(t); n != 0 {
 		t.Fatalf("%d draft files left behind by a held-back prompt", n)
+	}
+}
+
+// A paste that reported an error and lands after the first rechecks, but within pasteErrSettle, is still
+// recognised by Claude's folded [Pasted text] marker and submitted once.
+func TestPasteErrorLandingLateInTheSettleWindowIsSubmitted(t *testing.T) {
+	fastPasteError(t)
+	pasteErrSettle = time.Hour
+	runtime, z, dir := typedRuntime(t)
+	z.live = &liveInput{}
+	z.pasteErrs, z.pasteLate = 1, 12 // lands after both rechecks, in the ordinary hold polls
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-latewin", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
+	waitFor(t, func() bool { return z.enters() == 1 })
+	if pasted := pastedSnapshot(z); len(pasted) != 1 {
+		t.Fatalf("pasted %d times, want once", len(pasted))
 	}
 }

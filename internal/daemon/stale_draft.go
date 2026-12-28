@@ -27,38 +27,6 @@ type seenDraft struct {
 	since time.Time
 }
 
-// frozenBusyAfter: how long a "turn running" screen must stay exactly the same before the pane is scrolled to
-// check it. A running Claude redraws its spinner and timer all the time; a screen that never changes is most
-// likely a pane the owner scrolled up, which zellij stops updating, so the turn may long be over.
-var frozenBusyAfter = 60 * time.Second
-
-type seenBusy struct {
-	screen         string
-	since, checked time.Time
-}
-
-// frozenBusy reports whether a busy screen has stayed the same for frozenBusyAfter and was not checked within
-// that time; it then counts as checked. At most one scroll per frozenBusyAfter per window.
-func (rt *Runtime) frozenBusy(session, screen string) bool {
-	rt.typedBlockMu.Lock()
-	defer rt.typedBlockMu.Unlock()
-	if rt.busySeen == nil {
-		rt.busySeen = map[string]seenBusy{}
-	}
-	now := time.Now()
-	b, ok := rt.busySeen[session]
-	if !ok || b.screen != screen {
-		rt.busySeen[session] = seenBusy{screen: screen, since: now, checked: b.checked}
-		return false
-	}
-	if now.Sub(b.since) < frozenBusyAfter || now.Sub(b.checked) < frozenBusyAfter {
-		return false
-	}
-	b.checked = now
-	rt.busySeen[session] = b
-	return true
-}
-
 // staleDraft returns the owner's draft when it can be set aside: one row, not too long, and
 // unchanged for draftStaleAfter. It also records the text, so the clock starts on the first look.
 func (rt *Runtime) staleDraft(session, screen string) (string, bool) {

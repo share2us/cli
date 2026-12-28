@@ -137,9 +137,6 @@ type Runtime struct {
 	// draftSeen: per session, the owner's draft and since when it has stayed the same
 	// (staleDraft).
 	draftSeen map[string]seenDraft
-	// busySeen: per session, the busy screen a waiting typed hop last saw, since when it has not changed, and
-	// when the pane was last scrolled to check it (guarded by typedBlockMu).
-	busySeen map[string]seenBusy
 
 	// sentMu guards the fast result-polling window after this device sends.
 	sentMu        sync.Mutex

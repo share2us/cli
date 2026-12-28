@@ -66,14 +66,6 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if err != nil {
 		return false
 	}
-	if turnRunning(before) && rt.frozenBusy(req.TargetSessionID, before) {
-		// The same "turn running" screen for a long time: probably a pane scrolled up, which zellij stops
-		// updating. Look at the live screen once (rate-limited) instead of waiting behind it forever.
-		toLiveScreen(ctx, z, pane)
-		if before, err = z.Dump(ctx, pane.Session, pane.Pane); err != nil {
-			return false
-		}
-	}
 	judged := before // the screen as read; `before` may be blanked below when it only holds a suggestion
 	suggestion := false
 	var stash setAside // the owner's stale draft, set aside just before the paste and typed back after
@@ -616,7 +608,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 						emptyReads = 0
 					}
 					switch {
-					case !entered && u.visible != "" && ourInputExactly(screen, u.visible, checks <= len(recheck)):
+					case !entered && u.visible != "" && ourInputExactly(screen, u.visible, checks <= len(recheck) || (u.pasteErr && time.Since(started) < pasteErrSettle)):
 						// Exactly our text and nothing else: safe to submit, once.
 						if u.current != nil {
 							if cur, cerr := u.current(); cerr != nil || cur != pane {
