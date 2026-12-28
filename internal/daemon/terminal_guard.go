@@ -435,10 +435,15 @@ func TranscriptLastReply(path, request string) string {
 // capReply keeps a reply within what a result may carry, cut on a character boundary: a split multi-byte character
 // would leave invalid UTF-8, which the secret scanner refuses to read (and replyForSender then withholds).
 func capReply(s string) string {
-	if len(s) <= maxReportedResult {
+	return capTo(s, maxReportedResult)
+}
+
+// capTo cuts s to at most n bytes on a character boundary.
+func capTo(s string, n int) string {
+	if len(s) <= n {
 		return s
 	}
-	cut := maxReportedResult
+	cut := n
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}

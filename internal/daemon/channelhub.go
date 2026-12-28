@@ -629,8 +629,13 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 // replyForSender keeps a transcript reply from carrying a secret off this device: the
 // agent never chose to send it (unlike a channel report), so a hit withholds it whole. A reply the scanner could
 // not read in full (a NUL byte, invalid UTF-8, over its size limit) is withheld too.
+// replyScanMargin: bytes past the result cap that replyForSender still scans (longer than any single-line key).
+const replyScanMargin = 1024
+
 func replyForSender(reply string) string {
-	res, err := scanSecrets([]byte(reply))
+	// Scan what is sent plus a margin, so a key the cap splits is still recognised, but text the sender never
+	// receives (a long log's tail) can neither withhold the reply nor make the scan slow.
+	res, err := scanSecrets([]byte(capTo(reply, maxReportedResult+replyScanMargin)))
 	if err != nil || res.Skipped || res.Truncated || len(res.Findings) > 0 {
 		return "The session finished, but its reply was withheld because it looks like it contains a secret. Ask its owner for the result."
 	}

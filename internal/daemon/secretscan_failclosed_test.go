@@ -73,3 +73,20 @@ func TestReplyIsScannedBeforeItIsCapped(t *testing.T) {
 		t.Fatalf("part of the key reached the sender (%d bytes)", len(got))
 	}
 }
+
+// Text past what the sender receives (beyond the cap plus the scan margin) cannot withhold the reply: a long log,
+// or a weak match deep in it, still delivers the first part.
+func TestReplyTailPastTheCapDoesNotWithholdIt(t *testing.T) {
+	for name, tail := range map[string]string{
+		"huge log":            strings.Repeat("log line\n", 700000), // over the scanner's 5 MB limit
+		"secret far past cap": strings.Repeat("b", 20000) + " AKIAIOSFODNN7EXAMPLE",
+	} {
+		t.Run(name, func(t *testing.T) {
+			reply := strings.Repeat("a", maxReportedResult+replyScanMargin+10) + tail
+			got := replyForSender(reply)
+			if got != capReply(reply) {
+				t.Fatalf("withheld: %.80q", got)
+			}
+		})
+	}
+}
