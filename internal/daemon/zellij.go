@@ -33,11 +33,9 @@ type zellijDriver interface {
 	// NewTab opens a new, named tab in a session. Used only to surface a loud
 	// foreground warning when a bound pane cannot be located for a waiting prompt.
 	NewTab(ctx context.Context, session, name string) error
-	// NewCommandPane opens a NEW pane in a session that runs argv in a real PTY (cwd, name) and returns the
-	// new pane's id. With tabID >= 0 it opens in that tab (zellij's stable tab id) without taking anyone's
-	// focus; otherwise zellij puts it in the owner's current tab and focuses it. Used only by the owner-terminal
-	// run (ADR-059).
-	NewCommandPane(ctx context.Context, session string, tabID int, cwd, name string, argv []string) (string, error)
+	// NewCommandPane opens a NEW pane in a session that runs argv in a real PTY (cwd, name) without
+	// taking focus, and returns the new pane's id. Used only by the owner-terminal run (ADR-059).
+	NewCommandPane(ctx context.Context, session, cwd, name string, argv []string) (string, error)
 	// ClosePane closes one pane by id (best effort for callers).
 	ClosePane(ctx context.Context, session, pane string) error
 }
@@ -58,8 +56,6 @@ type zellijPaneInfo struct {
 	// there re-runs the command, Esc drops to a shell, Ctrl-c closes it.
 	Held              bool  `json:"is_held"`
 	CursorCoordinates []int `json:"cursor_coordinates_in_pane"`
-	// TabID is zellij's stable tab id (list-panes tab_id; absent in older zellij).
-	TabID *int `json:"tab_id"`
 }
 
 func (p zellijPaneInfo) paneID() string { return strconv.Itoa(p.ID) }
@@ -68,7 +64,6 @@ type resolvedZellijPane struct {
 	Session string
 	Pane    string
 	TabName string
-	TabID   int // zellij's stable tab id, -1 when zellij did not report one
 }
 
 // ZellijLocation is safe display metadata for a pane whose process identity
@@ -184,21 +179,20 @@ var newPaneID = regexp.MustCompile(`^terminal_(\d+)$`)
 // NewCommandPane runs `zellij run` (verified against zellij 0.46: it prints the created pane id as
 // terminal_<n>). --no-focus is NOT used: it places the pane relative to the pane the command was issued
 // from, and the daemon is not in one ("Target pane not found", verified zellij 0.46.0 2026-12-11).
-func (z *systemZellij) NewCommandPane(ctx context.Context, session string, tabID int, cwd, name string, argv []string) (string, error) {
+func (z *systemZellij) NewCommandPane(ctx context.Context, session, cwd, name string, argv []string) (string, error) {
 	if len(argv) == 0 {
 		return "", errors.New("no command")
 	}
+	// No --tab-id/--no-focus on purpose: zellij opens the pane in the tab the owner is looking at and
+	// focuses it, so whatever the owner types at the machine (a sudo password) goes into the command.
+	// Placed in Claude's tab without focus, it would land in Claude's input box instead; focus-pane-id
+	// would switch the owner's tab (zellij v0.46.1, checked live 2026-12-28).
 	args := []string{"--session", session, "run", "--name", name}
-	if tabID >= 0 && z.placesByTab(ctx) {
-		// Beside the Claude pane it serves, without moving the owner's focus (zellij v0.46.1 route.rs
-		// new_pane_routing: --tab-id with --no-focus is TabIndexNoFocus, which needs no client). Verified
-		// live 2026-12-28: without it the pane opened in the owner's current tab and took focus.
-		args = append(args, "--tab-id", strconv.Itoa(tabID), "--no-focus")
-	}
 	if cwd != "" {
 		args = append(args, "--cwd", cwd)
 	}
-	args = append(append(args, "--"), argv...)
+	args = append(args, "--")
+	args = append(args, argv...)
 	raw, err := z.run(ctx, args...)
 	if err != nil {
 		return "", err
@@ -208,35 +202,6 @@ func (z *systemZellij) NewCommandPane(ctx context.Context, session string, tabID
 		return "", errors.New("zellij did not report the new pane id")
 	}
 	return m[1], nil
-}
-
-// placesByTab: whether this zellij's run takes both --tab-id and --no-focus. Read from the tagged sources:
-// 0.44.0 has neither, 0.44.1 has --tab-id only, 0.45.0 has both. Asked each time (runs are rare), so an
-// upgrade while the daemon runs is picked up; an unreadable version keeps the plain placement.
-func (z *systemZellij) placesByTab(ctx context.Context) bool {
-	raw, err := z.run(ctx, "--version")
-	if err != nil {
-		return false
-	}
-	return zellijAtLeast(string(raw), 0, 45)
-}
-
-// zellijAtLeast parses `zellij --version` output ("zellij 0.46.1") and compares major.minor.
-func zellijAtLeast(out string, major, minor int) bool {
-	f := strings.Fields(out)
-	if len(f) < 2 {
-		return false
-	}
-	parts := strings.SplitN(f[1], ".", 3)
-	if len(parts) < 2 {
-		return false
-	}
-	ma, err1 := strconv.Atoi(parts[0])
-	mi, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return ma > major || (ma == major && mi >= minor)
 }
 
 func (z *systemZellij) ClosePane(ctx context.Context, session, pane string) error {
@@ -349,11 +314,7 @@ func resolveZellijPaneWith(ctx context.Context, z zellijDriver, binding Binding,
 			if pane.Plugin || pane.Exited || pane.Held || pane.paneID() != binding.Zellij.Pane || !SameProject(pane.CWD, binding.Project) || !isClaudePaneCommand(pane.Command) {
 				continue
 			}
-			tabID := -1
-			if pane.TabID != nil {
-				tabID = *pane.TabID
-			}
-			matches = append(matches, resolvedZellijPane{Session: zsession, Pane: pane.paneID(), TabName: pane.TabName, TabID: tabID})
+			matches = append(matches, resolvedZellijPane{Session: zsession, Pane: pane.paneID(), TabName: pane.TabName})
 		}
 	}
 	if len(matches) == 0 && unsure {

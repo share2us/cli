@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -220,12 +218,11 @@ func (f *fakeZellij) NewTab(_ context.Context, _, name string) error {
 // NewCommandPane / ClosePane: a recorded fake. Tests set newPaneErr or read newPanes/closed.
 type fakeNewPane struct {
 	session, cwd, name string
-	tabID              int
 	argv               []string
 	id                 string
 }
 
-func (f *fakeZellij) NewCommandPane(_ context.Context, session string, tabID int, cwd, name string, argv []string) (string, error) {
+func (f *fakeZellij) NewCommandPane(_ context.Context, session, cwd, name string, argv []string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.newPaneErr != nil {
@@ -235,7 +232,7 @@ func (f *fakeZellij) NewCommandPane(_ context.Context, session string, tabID int
 	if f.newPaneForce != "" {
 		id = f.newPaneForce // a misbehaving zellij answering with some other pane's id
 	}
-	f.newPanes = append(f.newPanes, fakeNewPane{session: session, tabID: tabID, cwd: cwd, name: name, argv: append([]string(nil), argv...), id: id})
+	f.newPanes = append(f.newPanes, fakeNewPane{session: session, cwd: cwd, name: name, argv: append([]string(nil), argv...), id: id})
 	if f.panes != nil {
 		// the pane list is what the daemon re-reads to verify identity
 		f.panes[session] = append(f.panes[session], zellijPaneInfo{ID: 20 + len(f.newPanes) - 1, CWD: cwd, Title: name,
@@ -442,46 +439,4 @@ func TestLiveZellijOneWordPaste(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatal("Enter did not submit the verified one-word prompt")
-}
-
-// systemZellij.NewCommandPane against a scripted zellij: --tab-id/--no-focus only when zellij is 0.45 or
-// newer (0.44.0 has neither flag, 0.44.1 only --tab-id), and the command is started exactly once.
-func TestNewCommandPanePlacesByTabOnlyOnZellijThatSupportsIt(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell script stands in for zellij")
-	}
-	for version, placed := range map[string]bool{
-		"zellij 0.46.1": true, "zellij 0.45.0": true, "zellij 1.0.0": true,
-		"zellij 0.44.1": false, "zellij 0.44.0": false, "": false, "zellij unknown": false,
-	} {
-		t.Run(version, func(t *testing.T) {
-			dir := t.TempDir()
-			log := filepath.Join(dir, "calls")
-			exe := filepath.Join(dir, "zellij")
-			body := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '" + version + "'; exit 0; fi\necho \"$*\" >> " + log + "\necho terminal_7\n"
-			if err := os.WriteFile(exe, []byte(body), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			z := &systemZellij{executable: exe}
-			id, err := z.NewCommandPane(context.Background(), "s", 2, "", "s2u run", []string{"true"})
-			if err != nil || id != "7" {
-				t.Fatalf("id %q err %v", id, err)
-			}
-			raw, _ := os.ReadFile(log)
-			calls := strings.Split(strings.TrimSpace(string(raw)), "\n")
-			if len(calls) != 1 {
-				t.Fatalf("run started %d times: %q", len(calls), calls)
-			}
-			if strings.Contains(calls[0], "--tab-id 2 --no-focus") != placed {
-				t.Fatalf("call %q, placed want %v", calls[0], placed)
-			}
-			if _, err := z.NewCommandPane(context.Background(), "s", -1, "", "s2u run", []string{"true"}); err != nil {
-				t.Fatal(err)
-			}
-			raw, _ = os.ReadFile(log)
-			if last := strings.TrimSpace(string(raw)); strings.Contains(last[strings.LastIndex(last, "\n")+1:], "--tab-id") {
-				t.Fatalf("no tab known, yet placed: %q", last)
-			}
-		})
-	}
 }

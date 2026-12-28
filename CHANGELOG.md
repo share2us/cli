@@ -12,10 +12,6 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
-### Fixed
-
-- An owner-approved command run in a terminal (zellij) now opens its pane in the agent's own tab, without moving your focus. Before, it opened in whichever tab you were looking at and took focus.
-
 ## [20261228105915] - 2026-12-28
 
 ### Fixed

@@ -482,34 +482,3 @@ func TestTerminalModeExitedOrHeldPaneIsClosedNotTyped(t *testing.T) {
 		})
 	}
 }
-
-// The run's pane opens in the Claude pane's own tab (zellij's stable tab id) without taking focus, not in
-// whatever tab the owner happens to be looking at. Older zellij (no tab_id) keeps the plain placement.
-func TestTerminalModeRunPaneOpensInClaudesTab(t *testing.T) {
-	for name, tc := range map[string]struct {
-		tab  *int
-		want int
-	}{"claude's tab": {tab: func() *int { v := 3; return &v }(), want: 3}, "older zellij": {want: -1}} {
-		t.Run(name, func(t *testing.T) {
-			e, z := terminalModeEnv(t)
-			z.fakeZellij.mu.Lock()
-			for i := range z.fakeZellij.panes["renamed"] {
-				z.fakeZellij.panes["renamed"][i].TabID = tc.tab
-			}
-			z.fakeZellij.mu.Unlock()
-			e.start(t)
-			e.open(t)
-			eventually(t, "new pane", func() bool {
-				z.fakeZellij.mu.Lock()
-				defer z.fakeZellij.mu.Unlock()
-				return len(z.fakeZellij.newPanes) == 1
-			})
-			z.fakeZellij.mu.Lock()
-			got := z.fakeZellij.newPanes[0].tabID
-			z.fakeZellij.mu.Unlock()
-			if got != tc.want {
-				t.Fatalf("run pane tab = %d, want %d", got, tc.want)
-			}
-		})
-	}
-}
