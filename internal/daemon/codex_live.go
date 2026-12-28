@@ -287,7 +287,7 @@ func (rt *Runtime) startCodexLive(ctx context.Context, client AgentClient, runne
 				hop.Status = "done"
 				_ = AppendHop(hop)
 				if len(reply) > maxReportedResult {
-					reply = reply[:maxReportedResult]
+					reply = capReply(reply)
 				}
 				_ = client.AgentReportResult(ctx, req.ID, "done", replyForSender(reply))
 				return

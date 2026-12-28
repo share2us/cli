@@ -402,7 +402,7 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 		}
 		out = approvals.annotate(out)
 		if len(out) > maxReportedResult {
-			out = out[:maxReportedResult]
+			out = capReply(out)
 		}
 		_ = client.AgentReportResult(ctx, req.ID, "done", out)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
@@ -568,7 +568,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				}
 				out = approvals.annotate(out)
 				if len(out) > maxReportedResult {
-					out = out[:maxReportedResult]
+					out = capReply(out)
 				}
 				_ = client.AgentReportResult(ctx, req.ID, "done", out)
 				_ = EndTypedGuard(req.TargetSessionID, req.ID)

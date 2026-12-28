@@ -220,7 +220,7 @@ func (d *hostedDelivery) report(ctx context.Context, hop HopRecord, r hosted.Res
 		}
 	}
 	if len(out) > maxReportedResult {
-		out = out[:maxReportedResult]
+		out = capReply(out)
 	}
 	hop.Status = status
 	_ = AppendHop(hop)

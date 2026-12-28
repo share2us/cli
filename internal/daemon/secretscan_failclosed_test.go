@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // A secret in a run request is refused even when the reason makes the scanner skip the text (a NUL byte, invalid
@@ -31,5 +32,20 @@ func TestReplyForSenderWithholdsTextTheScannerCouldNotRead(t *testing.T) {
 				t.Fatalf("reply passed through (%d bytes)", len(got))
 			}
 		})
+	}
+}
+
+// A long reply cut to the result limit is cut on a character boundary, so a multi-byte character across the limit
+// does not leave invalid UTF-8 that would make a harmless reply look unreadable and be withheld.
+func TestCappedReplyWithAMultiByteCharacterAtTheCutIsDelivered(t *testing.T) {
+	for shift := 0; shift < 4; shift++ {
+		reply := strings.Repeat("a", maxReportedResult-shift) + strings.Repeat("→ next ", 50)
+		capped := capReply(reply)
+		if len(capped) > maxReportedResult || !utf8.ValidString(capped) {
+			t.Fatalf("shift %d: %d bytes, valid=%v", shift, len(capped), utf8.ValidString(capped))
+		}
+		if got := replyForSender(capped); got != capped {
+			t.Fatalf("shift %d: harmless reply withheld", shift)
+		}
 	}
 }
