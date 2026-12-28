@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -218,11 +220,12 @@ func (f *fakeZellij) NewTab(_ context.Context, _, name string) error {
 // NewCommandPane / ClosePane: a recorded fake. Tests set newPaneErr or read newPanes/closed.
 type fakeNewPane struct {
 	session, cwd, name string
+	tabID              int
 	argv               []string
 	id                 string
 }
 
-func (f *fakeZellij) NewCommandPane(_ context.Context, session, cwd, name string, argv []string) (string, error) {
+func (f *fakeZellij) NewCommandPane(_ context.Context, session string, tabID int, cwd, name string, argv []string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.newPaneErr != nil {
@@ -232,7 +235,7 @@ func (f *fakeZellij) NewCommandPane(_ context.Context, session, cwd, name string
 	if f.newPaneForce != "" {
 		id = f.newPaneForce // a misbehaving zellij answering with some other pane's id
 	}
-	f.newPanes = append(f.newPanes, fakeNewPane{session: session, cwd: cwd, name: name, argv: append([]string(nil), argv...), id: id})
+	f.newPanes = append(f.newPanes, fakeNewPane{session: session, tabID: tabID, cwd: cwd, name: name, argv: append([]string(nil), argv...), id: id})
 	if f.panes != nil {
 		// the pane list is what the daemon re-reads to verify identity
 		f.panes[session] = append(f.panes[session], zellijPaneInfo{ID: 20 + len(f.newPanes) - 1, CWD: cwd, Title: name,
@@ -439,4 +442,48 @@ func TestLiveZellijOneWordPaste(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatal("Enter did not submit the verified one-word prompt")
+}
+
+// systemZellij.NewCommandPane against a scripted zellij: an old zellij that refuses --tab-id is asked
+// again without it (clap refused it before anything ran), but no other failure is ever retried, because
+// a zellij action that times out can still have opened the pane.
+func TestNewCommandPaneFallsBackOnlyWhenTheFlagIsUnknown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stands in for zellij")
+	}
+	for name, tc := range map[string]struct {
+		script string
+		calls  int
+		wantOK bool
+		placed bool
+	}{
+		"current zellij": {script: `echo terminal_7`, calls: 1, wantOK: true, placed: true},
+		"0.44.0 refuses --tab-id": {script: `case "$*" in *--tab-id*) echo "error: unexpected argument '--tab-id' found" >&2; exit 2;; esac; echo terminal_7`,
+			calls: 2, wantOK: true},
+		"timed out, may have landed": {script: `echo "Action timed out" >&2; exit 1`, calls: 1},
+		"other argument error":       {script: `echo "error: the argument '--tab-id <TAB_ID>' cannot be used with '--x'" >&2; exit 2`, calls: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			log := filepath.Join(dir, "calls")
+			exe := filepath.Join(dir, "zellij")
+			body := "#!/bin/sh\necho \"$*\" >> " + log + "\n" + tc.script + "\n"
+			if err := os.WriteFile(exe, []byte(body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			z := &systemZellij{executable: exe}
+			id, err := z.NewCommandPane(context.Background(), "s", 2, "", "s2u run", []string{"true"})
+			raw, _ := os.ReadFile(log)
+			calls := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if len(calls) != tc.calls {
+				t.Fatalf("zellij ran %d times, want %d: %q", len(calls), tc.calls, calls)
+			}
+			if (err == nil) != tc.wantOK || (tc.wantOK && id != "7") {
+				t.Fatalf("id %q err %v", id, err)
+			}
+			if tc.wantOK && strings.Contains(calls[len(calls)-1], "--tab-id 2 --no-focus") != tc.placed {
+				t.Fatalf("last call %q, placed want %v", calls[len(calls)-1], tc.placed)
+			}
+		})
+	}
 }

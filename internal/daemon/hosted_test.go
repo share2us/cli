@@ -376,9 +376,7 @@ func TestAHostedSessionThatKeepsExitingIsGivenUp(t *testing.T) {
 // A cancelled request that has not started is taken out of the queue and never runs.
 func TestACancelledQueuedHostedRequestNeverRuns(t *testing.T) {
 	useFakeHosted(t)
-	old := cancelPoll
-	cancelPoll = 50 * time.Millisecond
-	defer func() { cancelPoll = old }()
+	setCancelPoll(t, 50*time.Millisecond)
 	prompts := filepath.Join(t.TempDir(), "prompts")
 	t.Setenv("S2U_FAKE_PROMPTS_FILE", prompts)
 	rt, h := newHostedRuntime(t)

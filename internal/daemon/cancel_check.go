@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	clicore "github.com/share2us/cli-core"
@@ -38,14 +39,15 @@ func forceRequested(ctx context.Context, client AgentClient, id string) bool {
 }
 
 // cancelPoll is how often a running task checks whether someone cancelled it (from the
-// portal's task card, or `s2u agent cancel`).
-var cancelPoll = 5 * time.Second
+// portal's task card, or `s2u agent cancel`). Atomic: a delivery a test leaves running may
+// read it while the next test changes it.
+var cancelPoll = func() *atomic.Int64 { v := new(atomic.Int64); v.Store(int64(5 * time.Second)); return v }()
 
 // watchCancel closes the returned channel when the request is cancelled while ctx lives.
 func watchCancel(ctx context.Context, client AgentClient, id string) <-chan struct{} {
 	out := make(chan struct{})
 	go func() {
-		t := time.NewTicker(cancelPoll)
+		t := time.NewTicker(time.Duration(cancelPoll.Load()))
 		defer t.Stop()
 		for {
 			select {

@@ -26,9 +26,10 @@ func (c *flipClient) AgentInjectStatus(context.Context, string) (clicore.AgentIn
 }
 
 func fastPolls(t *testing.T) {
-	oldA, oldC, oldS := approvalPoll, cancelPoll, startPoll
-	approvalPoll, cancelPoll, startPoll = 5*time.Millisecond, 5*time.Millisecond, 5*time.Millisecond
-	t.Cleanup(func() { approvalPoll, cancelPoll, startPoll = oldA, oldC, oldS })
+	oldA, oldS := approvalPoll, startPoll
+	approvalPoll, startPoll = 5*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() { approvalPoll, startPoll = oldA, oldS })
+	setCancelPoll(t, 5*time.Millisecond)
 }
 
 func noFinalReport(t *testing.T, c *fakeAgentClient) {
@@ -133,4 +134,10 @@ func TestCancelStopsAHeadlessRun(t *testing.T) {
 		t.Fatalf("the run was not stopped (stopped=%v after %s)", runner.stopped.Load(), time.Since(start))
 	}
 	noFinalReport(t, &c.fakeAgentClient)
+}
+
+// setCancelPoll changes how often running tasks check for a cancel, for this test only.
+func setCancelPoll(t *testing.T, d time.Duration) {
+	old := cancelPoll.Swap(int64(d))
+	t.Cleanup(func() { cancelPoll.Store(old) })
 }

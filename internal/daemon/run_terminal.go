@@ -177,7 +177,7 @@ func (rt *Runtime) runTerminalOnce(ctx context.Context, client AgentClient, id s
 		cwd = binding.Project
 	}
 	argv := []string{"/bin/sh", "-c", termWrapperScript, marker, termShell(), p.command}
-	newID, err := z.NewCommandPane(ctx, claude.Session, cwd, "s2u run", argv)
+	newID, err := z.NewCommandPane(ctx, claude.Session, claude.TabID, cwd, "s2u run", argv)
 	if err != nil || newID == "" {
 		log.Printf("agent run %s: new pane failed", id)
 		return runFailed, "opening a terminal pane failed."

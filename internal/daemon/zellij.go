@@ -33,9 +33,11 @@ type zellijDriver interface {
 	// NewTab opens a new, named tab in a session. Used only to surface a loud
 	// foreground warning when a bound pane cannot be located for a waiting prompt.
 	NewTab(ctx context.Context, session, name string) error
-	// NewCommandPane opens a NEW pane in a session that runs argv in a real PTY (cwd, name) without
-	// taking focus, and returns the new pane's id. Used only by the owner-terminal run (ADR-059).
-	NewCommandPane(ctx context.Context, session, cwd, name string, argv []string) (string, error)
+	// NewCommandPane opens a NEW pane in a session that runs argv in a real PTY (cwd, name) and returns the
+	// new pane's id. With tabID >= 0 it opens in that tab (zellij's stable tab id) without taking anyone's
+	// focus; otherwise zellij puts it in the owner's current tab and focuses it. Used only by the owner-terminal
+	// run (ADR-059).
+	NewCommandPane(ctx context.Context, session string, tabID int, cwd, name string, argv []string) (string, error)
 	// ClosePane closes one pane by id (best effort for callers).
 	ClosePane(ctx context.Context, session, pane string) error
 }
@@ -56,6 +58,8 @@ type zellijPaneInfo struct {
 	// there re-runs the command, Esc drops to a shell, Ctrl-c closes it.
 	Held              bool  `json:"is_held"`
 	CursorCoordinates []int `json:"cursor_coordinates_in_pane"`
+	// TabID is zellij's stable tab id (list-panes tab_id; absent in older zellij).
+	TabID *int `json:"tab_id"`
 }
 
 func (p zellijPaneInfo) paneID() string { return strconv.Itoa(p.ID) }
@@ -64,6 +68,7 @@ type resolvedZellijPane struct {
 	Session string
 	Pane    string
 	TabName string
+	TabID   int // zellij's stable tab id, -1 when zellij did not report one
 }
 
 // ZellijLocation is safe display metadata for a pane whose process identity
@@ -179,17 +184,29 @@ var newPaneID = regexp.MustCompile(`^terminal_(\d+)$`)
 // NewCommandPane runs `zellij run` (verified against zellij 0.46: it prints the created pane id as
 // terminal_<n>). --no-focus is NOT used: it places the pane relative to the pane the command was issued
 // from, and the daemon is not in one ("Target pane not found", verified zellij 0.46.0 2026-12-11).
-func (z *systemZellij) NewCommandPane(ctx context.Context, session, cwd, name string, argv []string) (string, error) {
+func (z *systemZellij) NewCommandPane(ctx context.Context, session string, tabID int, cwd, name string, argv []string) (string, error) {
 	if len(argv) == 0 {
 		return "", errors.New("no command")
 	}
-	args := []string{"--session", session, "run", "--name", name}
-	if cwd != "" {
-		args = append(args, "--cwd", cwd)
+	build := func(placed bool) []string {
+		args := []string{"--session", session, "run", "--name", name}
+		if placed {
+			// Beside the Claude pane it serves, without moving the owner's focus (zellij v0.46.1 route.rs
+			// new_pane_routing: --tab-id with --no-focus is TabIndexNoFocus, which needs no client). Verified
+			// live 2026-12-28: without it the pane opened in the owner's current tab and took focus.
+			args = append(args, "--tab-id", strconv.Itoa(tabID), "--no-focus")
+		}
+		if cwd != "" {
+			args = append(args, "--cwd", cwd)
+		}
+		return append(append(args, "--"), argv...)
 	}
-	args = append(args, "--")
-	args = append(args, argv...)
-	raw, err := z.run(ctx, args...)
+	raw, err := z.run(ctx, build(tabID >= 0)...)
+	if err != nil && tabID >= 0 && placementFlagRejected(err) {
+		// zellij 0.44.0 lists tab_id but its run has no --tab-id (added in 0.44.1). clap refuses the
+		// arguments before anything reaches the session, so running again cannot start the command twice.
+		raw, err = z.run(ctx, build(false)...)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -198,6 +215,17 @@ func (z *systemZellij) NewCommandPane(ctx context.Context, session, cwd, name st
 		return "", errors.New("zellij did not report the new pane id")
 	}
 	return m[1], nil
+}
+
+// placementFlagRejected: zellij's argument parser (clap) refused --tab-id or --no-focus as unknown, which
+// happens before the command is sent to the session.
+func placementFlagRejected(err error) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	msg := string(exit.Stderr)
+	return strings.Contains(msg, "unexpected argument '--tab-id") || strings.Contains(msg, "unexpected argument '--no-focus")
 }
 
 func (z *systemZellij) ClosePane(ctx context.Context, session, pane string) error {
@@ -310,7 +338,11 @@ func resolveZellijPaneWith(ctx context.Context, z zellijDriver, binding Binding,
 			if pane.Plugin || pane.Exited || pane.Held || pane.paneID() != binding.Zellij.Pane || !SameProject(pane.CWD, binding.Project) || !isClaudePaneCommand(pane.Command) {
 				continue
 			}
-			matches = append(matches, resolvedZellijPane{Session: zsession, Pane: pane.paneID(), TabName: pane.TabName})
+			tabID := -1
+			if pane.TabID != nil {
+				tabID = *pane.TabID
+			}
+			matches = append(matches, resolvedZellijPane{Session: zsession, Pane: pane.paneID(), TabName: pane.TabName, TabID: tabID})
 		}
 	}
 	if len(matches) == 0 && unsure {
