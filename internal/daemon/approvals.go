@@ -43,6 +43,9 @@ type approvalCanceller interface {
 	CancelApproval(ctx context.Context, id string) error
 }
 
+// The real client must withdraw: without this, a cli-core without CancelApproval would build and never withdraw.
+var _ approvalCanceller = (*clicore.Client)(nil)
+
 // leaveApproval: a hosted prompt stops waiting on approval id. The last hosted prompt to leave one a hosted prompt
 // filed withdraws it when withdraw is set (it stopped without an answer): nothing would use a late answer, and the
 // same action asked by a later turn would otherwise join it and be refused as taken by another turn. A request the

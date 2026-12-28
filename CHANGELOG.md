@@ -16,6 +16,10 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 - A hosted Claude session withdraws an approval request it no longer needs (Claude withdrew the prompt, the turn ended, or nobody answered in 30 minutes), once no other prompt is waiting on it. An approval that arrives just as the 30 minutes run out is used, not refused, and a prompt whose request was withdrawn under it asks you again instead of refusing. Before, the request stayed pending for up to 24 hours, and the same action asked by a later turn was refused as "already waiting for the owner's answer for another turn" until you answered the stale one.
 
+### Changed
+
+- cli-core v0.99.0 (adds `CancelApproval`).
+
 ## [20261228164752] - 2026-12-28
 
 ### Security
