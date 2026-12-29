@@ -379,6 +379,10 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 					break wait
 				}
 				rt.hub().withdraw(req.TargetSessionID, req.ID)
+				if answer, ok := pendingResult(result); ok {
+					out = answer // the turn ended between the checks above; after withdraw nothing more can arrive
+					break wait
+				}
 				hop.Status = "failed"
 				_ = AppendHop(hop)
 				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+".")
@@ -406,8 +410,12 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 						out = reported
 						break wait
 					}
-					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, reason)
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
+					if answer, ok := pendingResult(result); ok {
+						out = answer // as at the deadline: the turn ended in between
+						break wait
+					}
+					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, reason)
 					_ = EndTypedGuard(req.TargetSessionID, req.ID)
 					hop.Status = "failed"
 					_ = AppendHop(hop)
@@ -572,6 +580,10 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				return
 			}
 			rt.hub().withdraw(req.TargetSessionID, req.ID)
+			if out, ok := pendingResult(result); ok {
+				finishDone(out, false) // the turn ended in between: typing it again would run it twice
+				return
+			}
 			_ = EndTypedGuard(req.TargetSessionID, req.ID)
 			if putBack && draft.text != "" && u.allowEnter {
 				// Our text never arrived (or was cleared): the input is the owner's again.
@@ -692,6 +704,10 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 						return
 					}
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
+					if out, ok := pendingResult(result); ok {
+						finishDone(out, false)
+						return
+					}
 					_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 						Target: req.TargetSessionID, Mode: "expired", Status: "failed", Prompt: shown})
 					_ = client.AgentReportResult(ctx, req.ID, "failed", "The Claude input was not submitted or cleared within "+injectHoldMax.String()+".")
