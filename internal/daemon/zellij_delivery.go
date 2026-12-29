@@ -534,8 +534,32 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		approvals := approvalWatch{}
 		draft := u.draft
 		started, emptyReads, goneReads := time.Now(), 0, 0
-		// backToWait releases this attempt and returns the prompt to the ordinary wait/retry path.
+		// finishDone sends the hop's answer: its turn ended (submitted by Share2Us below, or by the owner), or the
+		// agent had already reported it when the attempt was about to be given up.
+		finishDone := func(out string) {
+			hop := HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
+				Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "typed", Status: "done", Prompt: shown}
+			if waited > 0 {
+				hop.Waited = waited.Round(time.Second).String()
+			}
+			_ = AppendHop(hop)
+			if strings.TrimSpace(out) == "" {
+				out = noReportResult
+			}
+			out = approvals.annotate(out)
+			if len(out) > maxReportedResult {
+				out = capReply(out)
+			}
+			_ = client.AgentReportResult(ctx, req.ID, "done", out)
+			_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		}
+		// backToWait releases this attempt and returns the prompt to the ordinary wait/retry path. A hop the agent
+		// already reported ran: it ends with that report instead (typing it again would run the task twice).
 		backToWait := func(putBack bool) {
+			if out, ok := rt.hub().takeTypedReport(req.ID); ok {
+				finishDone(out)
+				return
+			}
 			rt.hub().withdraw(req.TargetSessionID, req.ID)
 			_ = EndTypedGuard(req.TargetSessionID, req.ID)
 			if putBack && draft.text != "" && u.allowEnter {
@@ -577,21 +601,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				return
 			case out := <-result:
 				// The turn ended (submitted by Share2Us below, or by the owner).
-				hop := HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
-					Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "typed", Status: "done", Prompt: shown}
-				if waited > 0 {
-					hop.Waited = waited.Round(time.Second).String()
-				}
-				_ = AppendHop(hop)
-				if strings.TrimSpace(out) == "" {
-					out = noReportResult
-				}
-				out = approvals.annotate(out)
-				if len(out) > maxReportedResult {
-					out = capReply(out)
-				}
-				_ = client.AgentReportResult(ctx, req.ID, "done", out)
-				_ = EndTypedGuard(req.TargetSessionID, req.ID)
+				finishDone(out)
 				return
 			case <-timer.C:
 				if len(result) > 0 {
@@ -666,6 +676,10 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 					}
 				}
 				if time.Now().After(deadline) {
+					if out, ok := rt.hub().takeTypedReport(req.ID); ok {
+						finishDone(out)
+						return
+					}
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
 					_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 						Target: req.TargetSessionID, Mode: "expired", Status: "failed", Prompt: shown})
