@@ -229,6 +229,20 @@ func (h *channelHub) abandonTypedFromCaller(session, requestID string, claudePID
 	return h.abandonTyped(session, requestID)
 }
 
+// takeTypedReport ends a typed request the agent already reported and returns its report (scanned for the sender),
+// for a hop given up without its turn end reaching the daemon: the work was done, so the sender gets it.
+func (h *channelHub) takeTypedReport(requestID string) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out, reported := h.reported[requestID]
+	if !reported || h.channel[requestID] {
+		return "", false
+	}
+	out = annotateDenied(typedReportForSender(out), h.denied[requestID], h.awaiting[requestID])
+	h.forget(requestID)
+	return out, true
+}
+
 // typedReportForSender: a typed window is asked to answer with the report tool, so the answer is scanned like a
 // transcript reply before it leaves the device (a hit withholds it whole).
 func typedReportForSender(out string) string {

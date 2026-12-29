@@ -260,25 +260,30 @@ func TestTurnInterruptedOp(t *testing.T) {
 	}
 }
 
-// A Shared hop counts the window idle only with an empty input: an Esc may have put its text back there, and it must
-// not be dropped while it can still be submitted.
-func TestSharedHopIdleNeedsAnEmptyInput(t *testing.T) {
+// A Shared hop keeps the window from counting as idle only while the input may hold its text (put back by an Esc);
+// the owner's own draft does not hold it.
+func TestSharedHopIdleWhileTheInputMayHoldIt(t *testing.T) {
 	now := time.Now()
 	w := &typedStuckWatch{}
-	in := typedStuckInput{ScreenOK: true, Shared: true, InputEmpty: false}
+	in := typedStuckInput{ScreenOK: true, Shared: true, InputMayBeHop: true}
 	typedStuckReason(w, in, now)
 	if got := typedStuckReason(w, in, now.Add(time.Hour)); got != "" {
-		t.Fatalf("shared hop with text in the input given up: %q", got)
+		t.Fatalf("shared hop whose text may be in the input given up: %q", got)
 	}
-	in.InputEmpty = true
+	in.InputMayBeHop = false
 	typedStuckReason(w, in, now.Add(time.Hour))
 	if got := typedStuckReason(w, in, now.Add(2*time.Hour)); got != typedIdleNeverStarted {
-		t.Fatalf("shared hop with an empty idle input: %q", got)
+		t.Fatalf("shared hop, input without it: %q", got)
 	}
-	plain := &typedStuckWatch{}
-	typedStuckReason(plain, typedStuckInput{ScreenOK: true}, now)
-	if got := typedStuckReason(plain, typedStuckInput{ScreenOK: true}, now.Add(time.Hour)); got != typedIdleNeverStarted {
-		t.Fatalf("plain hop: %q", got)
+	for input, want := range map[string]bool{
+		"[Share2Us] from device d, request req-1:": true,
+		"something about req-1":                    true,
+		"[Pasted text #2 +14 lines]":               true,
+		"my own draft":                             false,
+	} {
+		if got := inputMayHoldHop(input, "req-1"); got != want {
+			t.Errorf("inputMayHoldHop(%q) = %v", input, got)
+		}
 	}
 }
 
@@ -294,5 +299,27 @@ func TestTypedStuckOutcome(t *testing.T) {
 	closed := "The Claude window for this session closed before the turn finished."
 	if text := typedStuckOutcome(closed, true); text != closed {
 		t.Fatal("a closed window keeps its own reason")
+	}
+}
+
+// A hop given up by the idle rule after the agent reported it ends with that report (scanned), not a failure.
+func TestTakeTypedReport(t *testing.T) {
+	h := newChannelHub()
+	h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
+	if _, ok := h.takeTypedReport("req-1"); ok {
+		t.Fatal("an unreported hop has no report to take")
+	}
+	h.reportFromCaller("req-1", "the answer", 123)
+	out, ok := h.takeTypedReport("req-1")
+	if !ok || out != "the answer" {
+		t.Fatalf("out = %q ok = %v", out, ok)
+	}
+	if active, _ := h.guarded("s1"); active {
+		t.Fatal("still guarded after its report was taken")
+	}
+	h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-2"}, 123)
+	h.reportFromCaller("req-2", "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", 123)
+	if out, _ := h.takeTypedReport("req-2"); strings.Contains(out, "AKIA") {
+		t.Fatalf("unscanned report: %q", out)
 	}
 }

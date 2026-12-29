@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -40,10 +41,11 @@ type typedStuckInput struct {
 	ScreenOK    bool // the window's screen could be read
 	Busy        bool
 	Dialog      bool
-	// Shared: the hop's prompt joined a running turn, so an Esc may have put it back into the input; the window counts
-	// as idle only with an empty input then (its text could still be submitted).
-	Shared     bool
-	InputEmpty bool
+	// Shared: the hop's prompt joined a running turn, so an Esc may have put it back into the input. While the input
+	// may hold its text (InputMayBeHop) the window is not idle: that text could still be submitted. Anything else in
+	// the input (the owner's own draft) doesn't hold it.
+	Shared        bool
+	InputMayBeHop bool
 }
 
 // typedStuckReason returns why a typed hop should be given up ("" while it is fine). Pure, so it is testable.
@@ -63,7 +65,7 @@ func typedStuckReason(w *typedStuckWatch, in typedStuckInput, now time.Time) str
 		return ""
 	}
 	w.dumpFails = 0
-	if in.Busy || in.Dialog || (in.Shared && !in.InputEmpty) {
+	if in.Busy || in.Dialog || (in.Shared && in.InputMayBeHop) {
 		w.idleSince = time.Time{}
 		return ""
 	}
@@ -86,13 +88,20 @@ func typedStuckOutcome(reason string, shared bool) string {
 	return reason
 }
 
+// inputMayHoldHop: the input could be the hop's text put back by an Esc: its header or request id is in it, or it is
+// a folded paste (Claude shows a long paste as "[Pasted text #N +L lines]", which hides what it is).
+func inputMayHoldHop(input, requestID string) bool {
+	return strings.Contains(input, "[Share2Us]") || strings.Contains(input, requestID) || strings.Contains(input, "[Pasted text")
+}
+
 // typedStuck applies typedStuckReason to the window screen this tick already read (see approvalWatch).
 func (rt *Runtime) typedStuck(w *typedStuckWatch, requestID, session, screen string, screenOK bool) string {
 	in := typedStuckInput{OwnerPID: rt.hub().ownerPID(requestID), Alive: processAlive, PromptBound: TypedGuardPromptID(session) != "",
 		ScreenOK: screenOK, Shared: TypedGuardShared(session)}
 	if screenOK {
 		st := parseClaudeScreen(screen)
-		in.Busy, in.Dialog, in.InputEmpty = st.Busy, st.Dialog, st.InputEmpty
+		in.Busy, in.Dialog = st.Busy, st.Dialog
+		in.InputMayBeHop = !st.InputEmpty && inputMayHoldHop(st.Input, requestID)
 	}
 	return typedStuckReason(w, in, time.Now())
 }

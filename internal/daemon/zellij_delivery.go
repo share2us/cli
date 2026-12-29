@@ -383,6 +383,13 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				}
 				approvals.check(ctx, rt, client, req, pane)
 				if reason := rt.typedStuck(&stuck, req.ID, req.TargetSessionID, approvals.screen, approvals.screenOK); reason != "" {
+					if reported, ok := rt.hub().takeTypedReport(req.ID); ok {
+						// The agent answered it; its turn end just never reached the daemon (a failed hook call, or an
+						// Esc on a Claude without the Interrupt hook). Send the answer, not a failure.
+						deps.logf("agent-bridge: typed inject %s ended with its report (%s)", req.ID, reason)
+						out = reported
+						break wait
+					}
 					text := typedStuckOutcome(reason, TypedGuardShared(req.TargetSessionID))
 					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, text)
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
