@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,7 +144,7 @@ func EndTerminalSession(session string, pid int) {
 			continue
 		}
 		if path, err := terminalGuardPath(session, kind); err == nil {
-			_ = os.Remove(path)
+			_ = removeRetry(path)
 		}
 	}
 }
@@ -222,11 +221,7 @@ func EndTypedGuard(session, request string) error {
 	if err != nil {
 		return err
 	}
-	err = os.Remove(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
+	return removeRetry(path)
 }
 
 // TranscriptRequestState distinguishes the delivered turn from a later owner

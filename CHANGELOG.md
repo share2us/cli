@@ -14,6 +14,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ### Fixed
 
+- Windows: the marker that keeps a window read-only during a typed task could survive the task's end when something was reading it at that moment, and tool calls in that window stayed blocked for a few minutes. Removing it is now retried.
 - A typed task the agent answered with the share2us `report` tool now sends that answer, with a note that the turn ended early, when the task ends any other way than its own turn finishing: its turn was taken for a later one, you released it, Force send replaced it, its session ended, or it ran out of time. Before, the sender got a failure and the answer was dropped.
 
 ### Changed

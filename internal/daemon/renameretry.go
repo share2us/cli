@@ -42,3 +42,25 @@ func readFileRetry(path string) ([]byte, error) {
 	}
 	return data, err
 }
+
+// removeRetry is os.Remove for a file other goroutines or processes read (the typed-guard markers). On Windows a
+// remove while another handle has it open fails with a sharing violation (Go opens files without delete sharing),
+// which left a marker behind and kept blocking tool calls until the orphan sweep; it is retried briefly. A file that
+// is already gone is not an error here either way.
+func removeRetry(path string) error {
+	err := os.Remove(path)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if runtime.GOOS != "windows" {
+		return err
+	}
+	for i := 0; i < 20 && err != nil; i++ {
+		time.Sleep(time.Duration(5+i*5) * time.Millisecond)
+		err = os.Remove(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	return err
+}
