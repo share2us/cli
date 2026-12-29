@@ -145,56 +145,29 @@ func sharedHopSetup(t *testing.T) {
 
 const hopText = "[Share2Us] from device test, request request-1:\n\nwork"
 
-func noCall(t *testing.T) daemon.ChannelCaller {
-	return func(req daemonctl.Request) (daemonctl.Response, bool) {
-		t.Fatalf("unexpected call %+v", req)
-		return daemonctl.Response{}, false
-	}
-}
-
-// The turn a Shared hop joined never names it; a turn whose last human prompt is the hop's is its own (bound, named).
-func TestSharedHopIsNamedInItsOwnTurn(t *testing.T) {
+// No turn ever names a Shared hop: not the joined turn, not a turn whose transcript prompt holds its header (Claude
+// may have merged it with the owner's prompt), not a later turn. So no Stop sends a turn's text for it.
+func TestSharedHopIsNeverNamed(t *testing.T) {
 	sharedHopSetup(t)
-	if got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "P1", TranscriptPath: writeTranscript(t, "my own work")}, "request-1", true, noCall(t)); got != "" {
-		t.Fatalf("the joined turn named the hop: %q", got)
-	}
-	if got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "Q", TranscriptPath: writeTranscript(t, hopText)}, "request-1", true, noCall(t)); got != "request-1" {
-		t.Fatalf("its own turn did not name it: %q", got)
-	}
-	if daemon.TypedGuardPromptID("session-1") != "Q" {
-		t.Fatal("own turn not bound")
-	}
-}
-
-// A later turn whose last human prompt is not the hop's: mid-turn nothing ends it (a stray id must not end a hop
-// still queued); at that turn's end the hop never ran as its own turn and ends with the "ask the owner" note.
-func TestSharedHopNotRunEndsOnlyAtATurnEnd(t *testing.T) {
-	sharedHopSetup(t)
-	other := hookInput{SessionID: "session-1", PromptID: "P2", TranscriptPath: writeTranscript(t, "the owner's next prompt")}
-	if got := sharedHopTurn(other, "request-1", false, noCall(t)); got != "" || daemon.TypedGuardRequest("session-1") != "request-1" {
-		t.Fatalf("mid-turn: got %q, marker %q", got, daemon.TypedGuardRequest("session-1"))
-	}
-	var sent daemonctl.Request
-	got := sharedHopTurn(other, "request-1", true, func(req daemonctl.Request) (daemonctl.Response, bool) {
-		sent = req
-		return daemonctl.Response{OK: true}, true
-	})
-	if got != "" || sent.Op != "channel-end-typed" || sent.Args["request_id"] != "request-1" || sent.Args["reason"] != daemon.SharedHopNotRunReply {
-		t.Fatalf("got %q sent %+v", got, sent)
-	}
-	if daemon.TypedGuardRequest("session-1") != "" {
-		t.Fatal("marker kept after the hop ended")
-	}
-}
-
-// An unreadable transcript proves nothing: the hop stays guarded and unnamed.
-func TestSharedHopUnknownTranscriptKeepsTheGuard(t *testing.T) {
-	sharedHopSetup(t)
-	if got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "P2", TranscriptPath: "/nonexistent"}, "request-1", true, noCall(t)); got != "" {
-		t.Fatalf("got %q", got)
+	for _, in := range []hookInput{
+		{SessionID: "session-1", PromptID: "P1", TranscriptPath: writeTranscript(t, "my own work")},
+		{SessionID: "session-1", PromptID: "Q", TranscriptPath: writeTranscript(t, hopText+"\n\nnow refactor X")},
+		{SessionID: "session-1", PromptID: "P2", TranscriptPath: writeTranscript(t, "the owner's next prompt")},
+	} {
+		if got := sharedHopTurn(in, "request-1"); got != "" {
+			t.Fatalf("turn %s named the shared hop", in.PromptID)
+		}
 	}
 	if daemon.TypedGuardRequest("session-1") != "request-1" {
-		t.Fatal("marker dropped without proof")
+		t.Fatal("marker dropped")
+	}
+	var named string
+	typedTurnInterrupted(hookInput{SessionID: "session-1", PromptID: "Q"}, func(req daemonctl.Request) (daemonctl.Response, bool) {
+		named = req.Args["request_id"]
+		return daemonctl.Response{OK: true}, true
+	})
+	if named != "" {
+		t.Fatalf("an Esc named the shared hop")
 	}
 }
 

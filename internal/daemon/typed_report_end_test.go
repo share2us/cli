@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	clicore "github.com/share2us/cli-core"
 	"github.com/share2us/cli-core/daemonctl"
@@ -259,25 +260,25 @@ func TestTurnInterruptedOp(t *testing.T) {
 	}
 }
 
-// BindSharedHop binds an unplaced Shared hop to its own turn once, never to the turn it joined.
-func TestBindSharedHop(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	RecordPromptSubmit("s1", "P1")
-	if err := BeginTypedGuard("s1", "req-1", 123); err != nil {
-		t.Fatal(err)
+// A Shared hop counts the window idle only with an empty input: an Esc may have put its text back there, and it must
+// not be dropped while it can still be submitted.
+func TestSharedHopIdleNeedsAnEmptyInput(t *testing.T) {
+	now := time.Now()
+	w := &typedStuckWatch{}
+	in := typedStuckInput{ScreenOK: true, Shared: true, InputEmpty: false}
+	typedStuckReason(w, in, now)
+	if got := typedStuckReason(w, in, now.Add(time.Hour)); got != "" {
+		t.Fatalf("shared hop with text in the input given up: %q", got)
 	}
-	BindTypedPromptIDAfter("s1", "[Share2Us] from device d, request req-1:\n\nwork", "P1", RecordPromptSubmit("s1", "P1"))
-	if SharedHopJoinedTurn("s1") != "P1" {
-		t.Fatal("joined turn not recorded")
+	in.InputEmpty = true
+	typedStuckReason(w, in, now.Add(time.Hour))
+	if got := typedStuckReason(w, in, now.Add(2*time.Hour)); got != typedIdleNeverStarted {
+		t.Fatalf("shared hop with an empty idle input: %q", got)
 	}
-	if BindSharedHop("s1", "P1") || BindSharedHop("s1", "") {
-		t.Fatal("bound to the joined turn or to no id")
-	}
-	if !BindSharedHop("s1", "Q") || TypedGuardPromptID("s1") != "Q" || SharedHopJoinedTurn("s1") != "" || TypedGuardShared("s1") {
-		t.Fatal("own turn not bound")
-	}
-	if BindSharedHop("s1", "R") {
-		t.Fatal("rebound")
+	plain := &typedStuckWatch{}
+	typedStuckReason(plain, typedStuckInput{ScreenOK: true}, now)
+	if got := typedStuckReason(plain, typedStuckInput{ScreenOK: true}, now.Add(time.Hour)); got != typedIdleNeverStarted {
+		t.Fatalf("plain hop: %q", got)
 	}
 }
 
@@ -293,39 +294,5 @@ func TestTypedStuckOutcome(t *testing.T) {
 	closed := "The Claude window for this session closed before the turn finished."
 	if text := typedStuckOutcome(closed, true); text != closed {
 		t.Fatal("a closed window keeps its own reason")
-	}
-}
-
-// channel-end-typed ends only the named typed hop (its report if it sent one): nothing else in the session is
-// completed or counted as a turn end.
-func TestEndTypedEndsOnlyTheNamedHop(t *testing.T) {
-	h := newChannelHub()
-	_, aborted, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
-	if h.endTypedFromCaller("s1", "req-1", "why", 456) {
-		t.Fatal("another process ended the hop")
-	}
-	resp, _ := h.channelControl(daemonctl.Request{Op: "channel-end-typed", Args: map[string]string{"session": "s1", "request_id": "req-1", "reason": "why"}},
-		func(int, string) int { return 123 })
-	if !resp.OK {
-		t.Fatalf("resp = %+v", resp)
-	}
-	select {
-	case <-aborted:
-	default:
-		t.Fatal("hop not ended")
-	}
-	if got := h.takeEndReason("req-1"); got != "why" {
-		t.Fatalf("reason = %q", got)
-	}
-	result2, _, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-2"}, 123)
-	h.reportFromCaller("req-2", "the answer", 123)
-	h.endTypedFromCaller("s1", "req-2", "why", 123)
-	select {
-	case got := <-result2:
-		if got != "the answer" {
-			t.Fatalf("reported hop result = %q", got)
-		}
-	default:
-		t.Fatal("a reported hop got no result (its report must be sent)")
 	}
 }

@@ -30,8 +30,8 @@ type terminalGuardRecord struct {
 	Queued bool `json:"queued,omitempty"`
 	// Shared: the hop's prompt hook carried the prompt id of a turn already running (the owner submitted a prompt
 	// just before the hop's Enter), so Claude queued the hop or took it into that turn: no turn id is the hop's
-	// (checked live on Claude Code 2.1.358, 2026-12-29). No Stop or Interrupt is matched to it; it ends on its
-	// report and the turn end after it, or when the window sits idle without it (typedStuck).
+	// (checked live on Claude Code 2.1.358, 2026-12-29). No turn is ever matched to it; it ends on its report and
+	// the turn end after it, the owner's release, its window closing, or the window idle with an empty input.
 	Shared bool `json:"shared,omitempty"`
 	// SharedWith: the prompt id of the turn a Shared hop joined.
 	SharedWith string `json:"shared_with,omitempty"`
@@ -234,30 +234,19 @@ func RecordPromptSubmit(session, promptID string) (previous string) {
 	return previous
 }
 
-// TypedGuardShared: the active hop joined a turn already running (see terminalGuardRecord.Shared) and its own turn
-// is not known yet.
+// TypedGuardShared: the active hop joined a turn already running (see terminalGuardRecord.Shared).
 func TypedGuardShared(session string) bool {
 	record, ok := readTerminalGuard(session, "active")
-	return ok && record.Shared && record.PromptID == ""
+	return ok && record.Shared
 }
 
-// SharedHopJoinedTurn is the prompt id of the turn an unbound Shared hop joined ("" when there is none).
+// SharedHopJoinedTurn is the prompt id of the turn a Shared hop joined ("" when there is none).
 func SharedHopJoinedTurn(session string) string {
 	record, ok := readTerminalGuard(session, "active")
-	if !ok || !record.Shared || record.PromptID != "" {
+	if !ok || !record.Shared {
 		return ""
 	}
 	return record.SharedWith
-}
-
-// BindSharedHop binds an unbound Shared hop to promptID, its own turn.
-func BindSharedHop(session, promptID string) bool {
-	record, ok := readTerminalGuard(session, "active")
-	if !ok || !record.Shared || record.PromptID != "" || promptID == "" || promptID == record.SharedWith {
-		return false
-	}
-	record.PromptID = promptID
-	return writeTerminalGuard(session, "active", record) == nil
 }
 
 func TypedGuardPromptID(session string) string {

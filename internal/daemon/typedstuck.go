@@ -20,10 +20,10 @@ var typedIdleGrace = 45 * time.Second
 // typedIdleNeverStarted is typedStuckReason's answer for a window that sat idle without the hop's prompt starting.
 const typedIdleNeverStarted = "The window for this session is idle and the prompt never started a turn (it was cleared or not submitted)."
 
-// SharedHopNotRunReply ends a hop whose prompt joined the owner's running turn and never ran as its own turn: Claude
-// took it into that turn, or it was cleared from the queue. Either way that turn's text is the owner's, so it is never
-// sent on (owner decision 2026-12-29), and the sender is not told it succeeded.
-const SharedHopNotRunReply = "Your task was typed while the owner's own turn was running in that window. Claude either handled it inside that turn or it was cleared, so no reply is sent back. Ask the owner for the result."
+// SharedHopNotRunReply ends an unreported hop whose prompt joined the owner's running turn, once the window sits idle
+// without it: Claude ran it inside that turn, after it, merged with the owner's next prompt, or it was cleared, and no
+// turn's text can be told apart from the owner's, so none is sent on (owner decision 2026-12-29). Not a success.
+const SharedHopNotRunReply = "Your task was typed while the owner's own turn was running in that window, so its reply can't be told apart from the owner's work and is not sent back (the agent did not report it). Ask the owner for the result."
 
 // typedDumpFailures: consecutive unreadable screens before the window is treated as gone.
 var typedDumpFailures = 3
@@ -40,6 +40,10 @@ type typedStuckInput struct {
 	ScreenOK    bool // the window's screen could be read
 	Busy        bool
 	Dialog      bool
+	// Shared: the hop's prompt joined a running turn, so an Esc may have put it back into the input; the window counts
+	// as idle only with an empty input then (its text could still be submitted).
+	Shared     bool
+	InputEmpty bool
 }
 
 // typedStuckReason returns why a typed hop should be given up ("" while it is fine). Pure, so it is testable.
@@ -59,7 +63,7 @@ func typedStuckReason(w *typedStuckWatch, in typedStuckInput, now time.Time) str
 		return ""
 	}
 	w.dumpFails = 0
-	if in.Busy || in.Dialog {
+	if in.Busy || in.Dialog || (in.Shared && !in.InputEmpty) {
 		w.idleSince = time.Time{}
 		return ""
 	}
@@ -73,8 +77,8 @@ func typedStuckReason(w *typedStuckWatch, in typedStuckInput, now time.Time) str
 	return ""
 }
 
-// typedStuckOutcome is the text a given-up hop reports: a Shared hop the window sat idle without (it never ran as its
-// own turn) gets SharedHopNotRunReply.
+// typedStuckOutcome is the text a given-up hop reports: an unreported Shared hop the window sat idle without gets
+// SharedHopNotRunReply.
 func typedStuckOutcome(reason string, shared bool) string {
 	if reason == typedIdleNeverStarted && shared {
 		return SharedHopNotRunReply
@@ -84,10 +88,11 @@ func typedStuckOutcome(reason string, shared bool) string {
 
 // typedStuck applies typedStuckReason to the window screen this tick already read (see approvalWatch).
 func (rt *Runtime) typedStuck(w *typedStuckWatch, requestID, session, screen string, screenOK bool) string {
-	in := typedStuckInput{OwnerPID: rt.hub().ownerPID(requestID), Alive: processAlive, PromptBound: TypedGuardPromptID(session) != "", ScreenOK: screenOK}
+	in := typedStuckInput{OwnerPID: rt.hub().ownerPID(requestID), Alive: processAlive, PromptBound: TypedGuardPromptID(session) != "",
+		ScreenOK: screenOK, Shared: TypedGuardShared(session)}
 	if screenOK {
 		st := parseClaudeScreen(screen)
-		in.Busy, in.Dialog = st.Busy, st.Dialog
+		in.Busy, in.Dialog, in.InputEmpty = st.Busy, st.Dialog, st.InputEmpty
 	}
 	return typedStuckReason(w, in, time.Now())
 }

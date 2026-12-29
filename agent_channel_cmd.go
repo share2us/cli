@@ -171,7 +171,7 @@ func (a app) agentHook(args []string) int {
 		// guardedRequest is what holds the guard (fail closed when the daemon can't confirm the policy); activeRequest
 		// is the hop this turn is proven to be, the only one a later-turn check may abandon.
 		guardedRequest := daemon.TypedGuardRequest(in.SessionID)
-		activeRequest := sharedHopTurn(in, guardedRequest, false, daemonctl.Call)
+		activeRequest := sharedHopTurn(in, guardedRequest)
 		if activeRequest != "" {
 			bound := daemon.TypedGuardPromptID(in.SessionID)
 			if bound != "" && in.PromptID == "" {
@@ -188,7 +188,7 @@ func (a app) agentHook(args []string) int {
 		if !ok || !resp.OK {
 			failClosed := activeRequest
 			if failClosed == "" && guardedRequest != "" && daemon.SharedHopJoinedTurn(in.SessionID) != "" {
-				failClosed = guardedRequest // a Shared hop not yet placed: this turn may be running it
+				failClosed = guardedRequest // a Shared hop guards every turn until it ends
 			}
 			if failClosed != "" {
 				// The daemon answered "nothing guards this session" (or is down). A marker that outlives that
@@ -222,7 +222,7 @@ func (a app) agentHook(args []string) int {
 		})
 	case "stop":
 		a.proveTerminalHook(in.SessionID)
-		request := sharedHopTurn(in, daemon.TypedGuardRequest(in.SessionID), true, daemonctl.Call)
+		request := sharedHopTurn(in, daemon.TypedGuardRequest(in.SessionID))
 		if request != "" {
 			if bound := daemon.TypedGuardPromptID(in.SessionID); bound != "" {
 				if in.PromptID != bound {
@@ -253,42 +253,24 @@ func (a app) agentHook(args []string) int {
 	return 0
 }
 
-// sharedHopTurn applies a turn to a hop whose prompt joined a turn already running (Shared: no prompt id is its own,
-// checked live on Claude Code 2.1.358) and returns the typed request to name for this turn ("" for none). Claude runs
-// such a prompt inside the joined turn, or after it as its own turn whose prompt id no hook announced. So:
-//   - the joined turn keeps it guarded but never names it;
-//   - a turn whose last human prompt in the transcript is the hop's is its own turn: it is bound to it and named;
-//   - at the end of any other turn after the joined one (turnEnd), the hop never ran as its own turn: Claude took it
-//     into the joined turn or it was cleared, so it ends with SharedHopNotRunReply (its report, if it sent one).
-//
-// Mid-turn nothing ends it, so a stray hook id can never end a hop still queued; anything unproven keeps the guard.
-func sharedHopTurn(in hookInput, request string, turnEnd bool, call daemon.ChannelCaller) string {
-	joined := daemon.SharedHopJoinedTurn(in.SessionID)
-	if request == "" || joined == "" {
-		return request
-	}
-	if in.PromptID == "" || in.PromptID == joined {
+// sharedHopTurn returns the typed request this turn may name ("" for none). A hop whose prompt joined a turn already
+// running (Shared: no prompt id is its own, checked live on Claude Code 2.1.358) is never named by any turn: Claude
+// may run it inside that turn, after it as its own turn, merged with the owner's next queued prompt, or put it back
+// into the input on an Esc, and hooks can't tell these apart. It stays guarding every turn until it ends on its
+// report and the turn end after it, the owner's release, its window closing, or the window sitting idle with an empty
+// input (typedStuck). Its turn's text is never sent on.
+func sharedHopTurn(in hookInput, request string) string {
+	if request == "" || daemon.SharedHopJoinedTurn(in.SessionID) != "" {
 		return ""
 	}
-	matches, known := daemon.TranscriptRequestState(in.TranscriptPath, request)
-	if matches && daemon.BindSharedHop(in.SessionID, in.PromptID) {
-		return request
-	}
-	if known && !matches && turnEnd {
-		resp, ok := call(daemonctl.Request{Op: "channel-end-typed", Args: map[string]string{
-			"session": in.SessionID, "request_id": request, "reason": daemon.SharedHopNotRunReply}})
-		if ok && resp.OK {
-			_ = daemon.EndTypedGuard(in.SessionID, request)
-		}
-	}
-	return ""
+	return request
 }
 
 // typedTurnInterrupted is a turn end without a Stop. A typed hop the agent already reported ends with its report,
 // as at a Stop. An unreported hop ends (its sender told the turn was stopped) only when the interrupted turn is the
 // one its prompt started: its bound prompt id is this turn's. Anything else keeps the guard.
 func typedTurnInterrupted(in hookInput, call daemon.ChannelCaller) bool {
-	request := sharedHopTurn(in, daemon.TypedGuardRequest(in.SessionID), true, call)
+	request := sharedHopTurn(in, daemon.TypedGuardRequest(in.SessionID))
 	if bound := daemon.TypedGuardPromptID(in.SessionID); request != "" && (bound == "" || in.PromptID != bound) {
 		request = ""
 	}
