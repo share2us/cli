@@ -197,3 +197,14 @@ func TestReportAtItsOwnStopHasNoNote(t *testing.T) {
 		t.Fatalf("result = %q", got)
 	}
 }
+
+func TestPendingResult(t *testing.T) {
+	r := make(chan string, 1)
+	if _, ok := pendingResult(r); ok {
+		t.Fatal("empty channel read as an answer")
+	}
+	r <- "the answer"
+	if got, ok := pendingResult(r); !ok || got != "the answer" {
+		t.Fatalf("got %q %v", got, ok)
+	}
+}

@@ -367,6 +367,10 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
 				return
 			case <-deadline.C:
+				if answer, ok := pendingResult(result); ok {
+					out = answer
+					break wait
+				}
 				if reported, ok := rt.hub().takeTypedReport(req.ID); ok {
 					out = reported
 					break wait
@@ -377,6 +381,11 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+".")
 				return
 			case <-ticker.C:
+				if answer, ok := pendingResult(result); ok {
+					// The hub handed over an answer in the same round the timer fired: it wins over anything below.
+					out = answer
+					break wait
+				}
 				if cancelledBySender(ctx, client, req.ID) {
 					deps.logf("agent-bridge: typed inject %s cancelled while running", req.ID)
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
@@ -585,6 +594,9 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				_ = EndTypedGuard(req.TargetSessionID, req.ID)
 				return
 			case <-timer.C:
+				if len(result) > 0 {
+					continue // an answer is waiting (handed over in the same round): the next pass takes it
+				}
 				checks++
 				if entered {
 					approvals.check(ctx, rt, client, req, pane)
@@ -787,6 +799,17 @@ func ourInputExactly(screen, visible string, early bool) bool {
 func isCancelledErr(err error) bool {
 	var apiErr *clicore.APIError
 	return errors.As(err, &apiErr) && apiErr.Status == 409 && apiErr.Code == "cancelled"
+}
+
+// pendingResult reads an answer already waiting on a hop's result channel, without blocking. A select that took a
+// timer may have skipped it in the same round; the hub has already forgotten the request by then.
+func pendingResult(result <-chan string) (string, bool) {
+	select {
+	case out := <-result:
+		return out, true
+	default:
+		return "", false
+	}
 }
 
 // reportNote asks a Claude window (it has the share2us channel's report tool) to answer the request by id. The
