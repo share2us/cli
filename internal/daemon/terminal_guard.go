@@ -141,13 +141,30 @@ func EndTerminalSession(session string, pid int) {
 		return
 	}
 	for _, kind := range []string{"proof", "active"} {
-		record, ok := readTerminalGuard(session, kind)
-		if !ok || record.PID != pid {
-			continue
+		_ = removeGuardIf(session, kind, func(r terminalGuardRecord) bool { return r.PID == pid })
+	}
+}
+
+// removeGuardIf removes a guard record only while owns(record) holds. On Windows a remove can fail while another
+// handle reads the record (a sharing violation); it is retried, re-reading the record each time, so a record a new
+// owner wrote meanwhile (a resumed process, the next request) is never removed.
+func removeGuardIf(session, kind string, owns func(terminalGuardRecord) bool) error {
+	path, err := terminalGuardPath(session, kind)
+	if err != nil {
+		return err
+	}
+	for i := 0; ; i++ {
+		if record, ok := readTerminalGuard(session, kind); !ok || !owns(record) {
+			return nil
 		}
-		if path, err := terminalGuardPath(session, kind); err == nil {
-			_ = removeRetry(path)
+		err = os.Remove(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
+		if runtime.GOOS != "windows" || i >= 20 {
+			return err
+		}
+		time.Sleep(time.Duration(5+i*5) * time.Millisecond)
 	}
 }
 
@@ -213,30 +230,12 @@ func TypedGuardPromptID(session string) string {
 	return record.PromptID
 }
 
-// EndTypedGuard only removes the marker for the request that owned it. On Windows a remove can fail while another
-// handle reads the marker (a sharing violation); it is retried, re-checking the owner each time, so a marker a new
-// request wrote meanwhile is never removed.
+// EndTypedGuard only removes the marker for the request that owned it (re-checked on every Windows retry).
 func EndTypedGuard(session, request string) error {
 	if request == "" {
 		return nil
 	}
-	path, err := terminalGuardPath(session, "active")
-	if err != nil {
-		return err
-	}
-	for i := 0; ; i++ {
-		if record, ok := readTerminalGuard(session, "active"); !ok || record.Request != request {
-			return nil
-		}
-		err = os.Remove(path)
-		if err == nil || errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if runtime.GOOS != "windows" || i >= 20 {
-			return err
-		}
-		time.Sleep(time.Duration(5+i*5) * time.Millisecond)
-	}
+	return removeGuardIf(session, "active", func(r terminalGuardRecord) bool { return r.Request == request })
 }
 
 // TranscriptRequestState distinguishes the delivered turn from a later owner

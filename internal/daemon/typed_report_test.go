@@ -208,3 +208,22 @@ func TestPendingResult(t *testing.T) {
 		t.Fatalf("got %q %v", got, ok)
 	}
 }
+
+// A guard record is removed only while it still belongs to the caller: the next request's marker survives.
+func TestRemoveGuardIfKeepsAnotherOwnersMarker(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := BeginTypedGuard("s1", "req-new", 123); err != nil {
+		t.Fatal(err)
+	}
+	if err := EndTypedGuard("s1", "req-old"); err != nil {
+		t.Fatal(err)
+	}
+	EndTerminalSession("s1", 456)
+	if got := TypedGuardRequest("s1"); got != "req-new" {
+		t.Fatalf("marker = %q, want req-new kept", got)
+	}
+	EndTerminalSession("s1", 123)
+	if got := TypedGuardRequest("s1"); got != "" {
+		t.Fatalf("marker = %q, want removed by its own process", got)
+	}
+}
