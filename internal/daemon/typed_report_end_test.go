@@ -232,7 +232,12 @@ func TestTypedReportIsScannedForSecrets(t *testing.T) {
 	result, _, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
 	h.reportFromCaller("req-1", "here: export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", 123)
 	h.turnEndedBy("s1", "", true, 123, "", false)
-	got := <-result
+	var got string
+	select {
+	case got = <-result:
+	default:
+		t.Fatal("reported hop not completed")
+	}
 	if strings.Contains(got, "AKIA") || !strings.Contains(got, "withheld") {
 		t.Fatalf("result = %q", got)
 	}
@@ -254,56 +259,73 @@ func TestTurnInterruptedOp(t *testing.T) {
 	}
 }
 
-// A Shared hop's turns, told apart with hook inputs only: the turn it joined keeps it unnamed; a turn no prompt hook
-// announced is its own queued turn (bound to it); a later turn the owner started means it ran inside the joined turn.
-func TestClassifySharedHopTurn(t *testing.T) {
-	setup := func(t *testing.T) {
-		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-		RecordPromptSubmit("s1", "P1")
-		if err := BeginTypedGuard("s1", "req-1", 123); err != nil {
-			t.Fatal(err)
-		}
-		BindTypedPromptIDAfter("s1", "[Share2Us] from device d, request req-1:\n\nwork", "P1", RecordPromptSubmit("s1", "P1"))
+// BindSharedHop binds an unplaced Shared hop to its own turn once, never to the turn it joined.
+func TestBindSharedHop(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	RecordPromptSubmit("s1", "P1")
+	if err := BeginTypedGuard("s1", "req-1", 123); err != nil {
+		t.Fatal(err)
 	}
-	t.Run("joined turn", func(t *testing.T) {
-		setup(t)
-		if got := ClassifySharedHopTurn("s1", "P1"); got != SharedJoinedTurn || !TypedGuardShared("s1") {
-			t.Fatalf("got %v", got)
-		}
-	})
-	t.Run("its own queued turn", func(t *testing.T) {
-		setup(t)
-		if got := ClassifySharedHopTurn("s1", "Q-unannounced"); got != SharedOwnTurn {
-			t.Fatalf("got %v", got)
-		}
-		if TypedGuardPromptID("s1") != "Q-unannounced" || TypedGuardShared("s1") {
-			t.Fatal("own turn not bound")
-		}
-	})
-	t.Run("absorbed: a later owner turn", func(t *testing.T) {
-		setup(t)
-		RecordPromptSubmit("s1", "P2")
-		if got := ClassifySharedHopTurn("s1", "P2"); got != SharedAbsorbed || TypedGuardPromptID("s1") != "" {
-			t.Fatalf("got %v", got)
-		}
-	})
-	t.Run("not shared", func(t *testing.T) {
-		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-		BeginTypedGuard("s1", "req-1", 123)
-		if got := ClassifySharedHopTurn("s1", "X"); got != SharedNotApplicable {
-			t.Fatalf("got %v", got)
-		}
-	})
+	BindTypedPromptIDAfter("s1", "[Share2Us] from device d, request req-1:\n\nwork", "P1", RecordPromptSubmit("s1", "P1"))
+	if SharedHopJoinedTurn("s1") != "P1" {
+		t.Fatal("joined turn not recorded")
+	}
+	if BindSharedHop("s1", "P1") || BindSharedHop("s1", "") {
+		t.Fatal("bound to the joined turn or to no id")
+	}
+	if !BindSharedHop("s1", "Q") || TypedGuardPromptID("s1") != "Q" || SharedHopJoinedTurn("s1") != "" || TypedGuardShared("s1") {
+		t.Fatal("own turn not bound")
+	}
+	if BindSharedHop("s1", "R") {
+		t.Fatal("rebound")
+	}
 }
 
+// A Shared hop the window sat idle without never ran as its own turn: it fails with the "ask the owner" note, never
+// as a success (it may have been cleared, not run).
 func TestTypedStuckOutcome(t *testing.T) {
-	if st, text := typedStuckOutcome(typedIdleNeverStarted, true); st != "done" || text != AbsorbedHopReply {
-		t.Fatalf("shared idle hop: %s %q", st, text)
+	if text := typedStuckOutcome(typedIdleNeverStarted, true); text != SharedHopNotRunReply {
+		t.Fatalf("shared idle hop: %q", text)
 	}
-	if st, text := typedStuckOutcome(typedIdleNeverStarted, false); st != "failed" || text != typedIdleNeverStarted {
-		t.Fatalf("plain idle hop: %s %q", st, text)
+	if text := typedStuckOutcome(typedIdleNeverStarted, false); text != typedIdleNeverStarted {
+		t.Fatalf("plain idle hop: %q", text)
 	}
-	if st, _ := typedStuckOutcome("The Claude window for this session closed before the turn finished.", true); st != "failed" {
-		t.Fatal("a closed window is a failure even for a shared hop")
+	closed := "The Claude window for this session closed before the turn finished."
+	if text := typedStuckOutcome(closed, true); text != closed {
+		t.Fatal("a closed window keeps its own reason")
+	}
+}
+
+// channel-end-typed ends only the named typed hop (its report if it sent one): nothing else in the session is
+// completed or counted as a turn end.
+func TestEndTypedEndsOnlyTheNamedHop(t *testing.T) {
+	h := newChannelHub()
+	_, aborted, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
+	if h.endTypedFromCaller("s1", "req-1", "why", 456) {
+		t.Fatal("another process ended the hop")
+	}
+	resp, _ := h.channelControl(daemonctl.Request{Op: "channel-end-typed", Args: map[string]string{"session": "s1", "request_id": "req-1", "reason": "why"}},
+		func(int, string) int { return 123 })
+	if !resp.OK {
+		t.Fatalf("resp = %+v", resp)
+	}
+	select {
+	case <-aborted:
+	default:
+		t.Fatal("hop not ended")
+	}
+	if got := h.takeEndReason("req-1"); got != "why" {
+		t.Fatalf("reason = %q", got)
+	}
+	result2, _, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-2"}, 123)
+	h.reportFromCaller("req-2", "the answer", 123)
+	h.endTypedFromCaller("s1", "req-2", "why", 123)
+	select {
+	case got := <-result2:
+		if got != "the answer" {
+			t.Fatalf("reported hop result = %q", got)
+		}
+	default:
+		t.Fatal("a reported hop got no result (its report must be sent)")
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/share2us/cli-core/daemonctl"
@@ -121,45 +123,101 @@ func TestPromptHookMarksAHopJoiningARunningTurn(t *testing.T) {
 	}
 }
 
-// A Shared hop in a later turn the owner started ran inside the turn it joined: it ends with the absorbed note
-// (never the owner's turn text), so the owner's own turn is not guarded for it.
-func TestSharedHopEndsAbsorbedInALaterOwnerTurn(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	daemon.RecordPromptSubmit("session-1", "P1")
-	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
+func writeTranscript(t *testing.T, lastHuman string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	b, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": lastHuman}})
+	if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	daemon.BindTypedPromptIDAfter("session-1", "[Share2Us] from device test, request request-1:\n\nwork", "P1", daemon.RecordPromptSubmit("session-1", "P1"))
-	daemon.RecordPromptSubmit("session-1", "P2")
-	var sent daemonctl.Request
-	got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "P2"}, "request-1", func(req daemonctl.Request) (daemonctl.Response, bool) {
-		sent = req
-		return daemonctl.Response{OK: true}, true
-	})
-	if got != "" || sent.Op != "channel-turn-ended" || sent.Args["request_id"] != "request-1" || sent.Args["reply"] != daemon.AbsorbedHopReply {
-		t.Fatalf("got %q sent %+v", got, sent)
-	}
-	if daemon.TypedGuardRequest("session-1") != "" {
-		t.Fatal("marker kept after the absorbed hop ended")
-	}
+	return path
 }
 
-// In its own queued turn (an id no prompt hook announced) a Shared hop is named, so its Stop sends its reply.
-func TestSharedHopIsNamedInItsOwnTurn(t *testing.T) {
+func sharedHopSetup(t *testing.T) {
+	t.Helper()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	daemon.RecordPromptSubmit("session-1", "P1")
 	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
 		t.Fatal(err)
 	}
-	daemon.BindTypedPromptIDAfter("session-1", "[Share2Us] from device test, request request-1:\n\nwork", "P1", daemon.RecordPromptSubmit("session-1", "P1"))
-	never := func(req daemonctl.Request) (daemonctl.Response, bool) {
+	daemon.BindTypedPromptIDAfter("session-1", hopText, "P1", daemon.RecordPromptSubmit("session-1", "P1"))
+}
+
+const hopText = "[Share2Us] from device test, request request-1:\n\nwork"
+
+func noCall(t *testing.T) daemon.ChannelCaller {
+	return func(req daemonctl.Request) (daemonctl.Response, bool) {
 		t.Fatalf("unexpected call %+v", req)
 		return daemonctl.Response{}, false
 	}
-	if got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "P1"}, "request-1", never); got != "" {
+}
+
+// The turn a Shared hop joined never names it; a turn whose last human prompt is the hop's is its own (bound, named).
+func TestSharedHopIsNamedInItsOwnTurn(t *testing.T) {
+	sharedHopSetup(t)
+	if got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "P1", TranscriptPath: writeTranscript(t, "my own work")}, "request-1", true, noCall(t)); got != "" {
 		t.Fatalf("the joined turn named the hop: %q", got)
 	}
-	if got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "Q"}, "request-1", never); got != "request-1" {
+	if got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "Q", TranscriptPath: writeTranscript(t, hopText)}, "request-1", true, noCall(t)); got != "request-1" {
 		t.Fatalf("its own turn did not name it: %q", got)
+	}
+	if daemon.TypedGuardPromptID("session-1") != "Q" {
+		t.Fatal("own turn not bound")
+	}
+}
+
+// A later turn whose last human prompt is not the hop's: mid-turn nothing ends it (a stray id must not end a hop
+// still queued); at that turn's end the hop never ran as its own turn and ends with the "ask the owner" note.
+func TestSharedHopNotRunEndsOnlyAtATurnEnd(t *testing.T) {
+	sharedHopSetup(t)
+	other := hookInput{SessionID: "session-1", PromptID: "P2", TranscriptPath: writeTranscript(t, "the owner's next prompt")}
+	if got := sharedHopTurn(other, "request-1", false, noCall(t)); got != "" || daemon.TypedGuardRequest("session-1") != "request-1" {
+		t.Fatalf("mid-turn: got %q, marker %q", got, daemon.TypedGuardRequest("session-1"))
+	}
+	var sent daemonctl.Request
+	got := sharedHopTurn(other, "request-1", true, func(req daemonctl.Request) (daemonctl.Response, bool) {
+		sent = req
+		return daemonctl.Response{OK: true}, true
+	})
+	if got != "" || sent.Op != "channel-end-typed" || sent.Args["request_id"] != "request-1" || sent.Args["reason"] != daemon.SharedHopNotRunReply {
+		t.Fatalf("got %q sent %+v", got, sent)
+	}
+	if daemon.TypedGuardRequest("session-1") != "" {
+		t.Fatal("marker kept after the hop ended")
+	}
+}
+
+// An unreadable transcript proves nothing: the hop stays guarded and unnamed.
+func TestSharedHopUnknownTranscriptKeepsTheGuard(t *testing.T) {
+	sharedHopSetup(t)
+	if got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "P2", TranscriptPath: "/nonexistent"}, "request-1", true, noCall(t)); got != "" {
+		t.Fatalf("got %q", got)
+	}
+	if daemon.TypedGuardRequest("session-1") != "request-1" {
+		t.Fatal("marker dropped without proof")
+	}
+}
+
+// In the turn a Shared hop joined the hop is unnamed but still guarding: without the daemon a tool call is refused.
+func TestSharedHopFailsClosedWithoutDaemon(t *testing.T) {
+	sharedHopSetup(t)
+	previous := os.Stdin
+	defer func() { os.Stdin = previous }()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	os.Stdin = reader
+	if _, err := writer.WriteString(`{"session_id":"session-1","prompt_id":"P1","cwd":"/tmp","tool_name":"Bash","tool_input":{"command":"echo unsafe"}}`); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	var out bytes.Buffer
+	if code := (app{stdout: &out}).agentHook([]string{"pre-tool-use"}); code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	if !strings.Contains(out.String(), "cannot verify its policy") {
+		t.Fatalf("tool call allowed with a Shared hop guarding and no daemon: %q", out.String())
 	}
 }

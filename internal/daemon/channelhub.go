@@ -229,6 +229,26 @@ func (h *channelHub) abandonTypedFromCaller(session, requestID string, claudePID
 	return h.abandonTyped(session, requestID)
 }
 
+// endTypedFromCaller ends one typed request its own Claude process says is over (reason for its sender), without a
+// turn end: nothing else in the session is completed or counted. A request the agent reported ends with its report.
+func (h *channelHub) endTypedFromCaller(session, requestID, reason string, claudePID int) bool {
+	if session == "" || requestID == "" || reason == "" ||
+		h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, claudePID) {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.channel[requestID] {
+		return false
+	}
+	if out, reported := h.reported[requestID]; reported {
+		h.finishLocked(requestID, typedReportForSender(out))
+		return true
+	}
+	h.endLocked(requestID, reason)
+	return true
+}
+
 // typedReportForSender: a typed window is asked to answer with the report tool, so the answer is scanned like a
 // transcript reply before it leaves the device (a hit withholds it whole).
 func typedReportForSender(out string) string {
@@ -636,6 +656,12 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 		ended := h.turnEndedBy(session, req.Args["request_id"], true, pid, req.Args["reply"], req.Op == "channel-turn-interrupted")
 		b, _ := json.Marshal(ended)
 		return daemonctl.Response{OK: true, Data: b}, true
+	case "channel-end-typed":
+		pid := callerPID(req.Args["session"])
+		if pid <= 1 {
+			return daemonctl.Response{Err: "caller is not in the claimed Claude session"}, true
+		}
+		return daemonctl.Response{OK: h.endTypedFromCaller(req.Args["session"], req.Args["request_id"], req.Args["reason"], pid)}, true
 	case "channel-abandon-typed":
 		pid := callerPID(req.Args["session"])
 		if pid <= 1 {

@@ -20,9 +20,10 @@ var typedIdleGrace = 45 * time.Second
 // typedIdleNeverStarted is typedStuckReason's answer for a window that sat idle without the hop's prompt starting.
 const typedIdleNeverStarted = "The window for this session is idle and the prompt never started a turn (it was cleared or not submitted)."
 
-// AbsorbedHopReply is the result of a hop Claude ran inside the owner's own turn: that turn's text answers the owner's
-// work too, so it is never sent on (owner decision 2026-12-29).
-const AbsorbedHopReply = "Your task was handled inside the owner's own turn in that window, so its reply is not sent back. Ask the owner for the result."
+// SharedHopNotRunReply ends a hop whose prompt joined the owner's running turn and never ran as its own turn: Claude
+// took it into that turn, or it was cleared from the queue. Either way that turn's text is the owner's, so it is never
+// sent on (owner decision 2026-12-29), and the sender is not told it succeeded.
+const SharedHopNotRunReply = "Your task was typed while the owner's own turn was running in that window. Claude either handled it inside that turn or it was cleared, so no reply is sent back. Ask the owner for the result."
 
 // typedDumpFailures: consecutive unreadable screens before the window is treated as gone.
 var typedDumpFailures = 3
@@ -72,14 +73,13 @@ func typedStuckReason(w *typedStuckWatch, in typedStuckInput, now time.Time) str
 	return ""
 }
 
-// typedStuckOutcome is the status and text a given-up hop reports. A Shared hop (its prompt joined the owner's
-// running turn) that the window sat idle without never ran as its own turn, and a queued prompt starts as soon as
-// that turn ends: Claude took it into that turn, so it is done, with AbsorbedHopReply.
-func typedStuckOutcome(reason string, shared bool) (status, text string) {
+// typedStuckOutcome is the text a given-up hop reports: a Shared hop the window sat idle without (it never ran as its
+// own turn) gets SharedHopNotRunReply.
+func typedStuckOutcome(reason string, shared bool) string {
 	if reason == typedIdleNeverStarted && shared {
-		return "done", AbsorbedHopReply
+		return SharedHopNotRunReply
 	}
-	return "failed", reason
+	return reason
 }
 
 // typedStuck applies typedStuckReason to the window screen this tick already read (see approvalWatch).
