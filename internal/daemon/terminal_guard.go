@@ -35,6 +35,8 @@ type terminalGuardRecord struct {
 	Shared bool `json:"shared,omitempty"`
 	// SharedWith: the prompt id of the turn a Shared hop joined.
 	SharedWith string `json:"shared_with,omitempty"`
+	// Interrupted: an Esc stopped the hop's own turn before it reported (MarkTypedInterrupted).
+	Interrupted bool `json:"interrupted,omitempty"`
 }
 
 func terminalGuardPath(session, kind string) (string, error) {
@@ -219,8 +221,74 @@ func BindTypedPromptIDAfter(session, prompt, promptID, previous string) bool {
 		_ = writeTerminalGuard(session, "active", record)
 		return false
 	}
-	record.PromptID = promptID
+	record.PromptID, record.Interrupted = promptID, false
 	return writeTerminalGuard(session, "active", record) == nil
+}
+
+// SubmitTypedPrompt is the prompt hook's step: it records promptID as the session's latest and binds the active hop
+// when this is its prompt (BindTypedPromptIDAfter), as one step under a per-session lock, so two prompt hooks
+// running at once (the owner's and a hop's, submitted within milliseconds) can't both read the older id.
+//
+// The two hooks may run in either order. When the hop's runs first it binds to the running turn's id; the other
+// prompt's hook then carries the same id, which shows the hop shared that turn: it is unbound and marked Shared.
+func SubmitTypedPrompt(session, prompt, promptID string) bool {
+	unlock := lockSessionPrompt(session)
+	defer unlock()
+	previous := RecordPromptSubmit(session, promptID)
+	if record, ok := readTerminalGuard(session, "active"); ok && promptID != "" && record.PromptID == promptID &&
+		!strings.Contains(prompt, ", request "+record.Request+":") {
+		record.PromptID, record.Shared, record.SharedWith, record.Interrupted = "", true, promptID, false
+		_ = writeTerminalGuard(session, "active", record)
+		return false
+	}
+	return BindTypedPromptIDAfter(session, prompt, promptID, previous)
+}
+
+// promptLockStale: a lock file older than this was left by a hook that died; it is taken over.
+const promptLockStale = 5 * time.Second
+
+// lockSessionPrompt takes the session's prompt lock (an exclusively created file, portable across systems), waiting
+// up to a few seconds. It never blocks a prompt for good: past the wait it goes on unlocked.
+func lockSessionPrompt(session string) func() {
+	path, err := terminalGuardPath(session, "promptlock")
+	if err != nil {
+		return func() {}
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			f.Close()
+			return func() { _ = os.Remove(path) }
+		}
+		if info, statErr := os.Stat(path); statErr == nil && time.Since(info.ModTime()) > promptLockStale {
+			_ = os.Remove(path)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return func() {}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// MarkTypedInterrupted: an Esc stopped the hop's own turn before it reported. Claude may put its prompt back into
+// the input, so the hop is not ended: it is unbound and marked Interrupted. If its text is submitted again it binds
+// to the new turn and is guarded as before; otherwise it ends once the window is idle and the input can't hold it.
+func MarkTypedInterrupted(session, request string) bool {
+	record, ok := readTerminalGuard(session, "active")
+	if !ok || record.Request != request || request == "" {
+		return false
+	}
+	record.PromptID, record.Interrupted = "", true
+	return writeTerminalGuard(session, "active", record) == nil
+}
+
+// TypedGuardInterrupted: see MarkTypedInterrupted.
+func TypedGuardInterrupted(session string) bool {
+	record, ok := readTerminalGuard(session, "active")
+	return ok && record.Interrupted && record.PromptID == ""
 }
 
 // RecordPromptSubmit keeps the prompt id of the session's latest prompt hook and returns the one before it.

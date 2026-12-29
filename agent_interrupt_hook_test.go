@@ -15,38 +15,45 @@ import (
 	"github.com/share2us/cli/internal/daemon"
 )
 
-// The Interrupt hook names the typed hop only when the interrupted turn is the one its prompt started.
-func TestInterruptHookNamesOnlyTheHopsOwnTurn(t *testing.T) {
+// An Esc on the hop's own turn doesn't end it (its prompt may be back in the input): it is marked interrupted and
+// unbound, and resubmitting its text binds it to the new turn. An Esc on another turn leaves it as it was.
+func TestInterruptHookMarksOnlyTheHopsOwnTurn(t *testing.T) {
 	for _, tc := range []struct {
-		name, promptID, want string
+		name, promptID string
+		marked         bool
 	}{
-		{"its own turn", "prompt-hop", "request-1"},
-		{"another turn", "prompt-owner", ""},
-		{"no prompt id", "", ""},
+		{"its own turn", "prompt-hop", true},
+		{"another turn", "prompt-owner", false},
+		{"no prompt id", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 			if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
 				t.Fatal(err)
 			}
-			if !daemon.BindTypedPromptID("session-1", "[Share2Us] from device test, request request-1:\n\nwork", "prompt-hop") {
+			if !daemon.SubmitTypedPrompt("session-1", hopText, "prompt-hop") {
 				t.Fatal("bind")
 			}
-			var named string
 			typedTurnInterrupted(hookInput{SessionID: "session-1", PromptID: tc.promptID, Source: "user", Reason: "stop"},
 				func(req daemonctl.Request) (daemonctl.Response, bool) {
-					if req.Op != "channel-turn-interrupted" {
+					if req.Op != "channel-turn-interrupted" || req.Args["request_id"] != "" {
 						t.Fatalf("wrong call %+v", req)
 					}
-					named = req.Args["request_id"]
 					return daemonctl.Response{OK: true, Data: []byte("null")}, true
 				})
-			if named != tc.want {
-				t.Fatalf("named %q, want %q", named, tc.want)
-			}
-			// Nothing the daemon listed as ended: the marker stays (an interrupt alone is no proof).
 			if daemon.TypedGuardRequest("session-1") != "request-1" {
-				t.Fatal("the interrupt hook dropped the marker without the daemon ending the hop")
+				t.Fatal("an interrupt dropped the marker")
+			}
+			if got := daemon.TypedGuardInterrupted("session-1"); got != tc.marked {
+				t.Fatalf("interrupted = %v, want %v", got, tc.marked)
+			}
+			if tc.marked {
+				if daemon.TypedGuardPromptID("session-1") != "" {
+					t.Fatal("still bound to the stopped turn")
+				}
+				if !daemon.SubmitTypedPrompt("session-1", hopText, "prompt-again") || daemon.TypedGuardPromptID("session-1") != "prompt-again" || daemon.TypedGuardInterrupted("session-1") {
+					t.Fatal("resubmitted hop not bound to its new turn")
+				}
 			}
 		})
 	}
@@ -166,8 +173,8 @@ func TestSharedHopIsNeverNamed(t *testing.T) {
 		named = req.Args["request_id"]
 		return daemonctl.Response{OK: true}, true
 	})
-	if named != "" {
-		t.Fatalf("an Esc named the shared hop")
+	if named != "" || daemon.TypedGuardInterrupted("session-1") {
+		t.Fatalf("an Esc named or marked the shared hop")
 	}
 }
 

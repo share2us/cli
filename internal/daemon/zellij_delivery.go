@@ -390,7 +390,7 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 						out = reported
 						break wait
 					}
-					text := typedStuckOutcome(reason, TypedGuardShared(req.TargetSessionID))
+					text := typedStuckOutcome(reason, TypedGuardShared(req.TargetSessionID), TypedGuardInterrupted(req.TargetSessionID))
 					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, text)
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
 					_ = EndTypedGuard(req.TargetSessionID, req.ID)

@@ -29,7 +29,7 @@ func TestReportedTypedHopEndsAtTheNextTurnEnd(t *testing.T) {
 	if active, _ := h.guarded("s1"); !active {
 		t.Fatal("a report lifted the guard before its turn ended")
 	}
-	ended := h.turnEndedBy("s1", "", true, 123, "the owner's turn text", false)
+	ended := h.turnEndedBy("s1", "", true, 123, "the owner's turn text")
 	if len(ended) != 1 || ended[0] != "req-1" {
 		t.Fatalf("ended = %v, want [req-1]", ended)
 	}
@@ -51,7 +51,7 @@ func TestReportedTypedHopIgnoresAnotherProcessTurnEnd(t *testing.T) {
 	h := newChannelHub()
 	result, _, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
 	h.reportFromCaller("req-1", "the answer", 123)
-	if ended := h.turnEndedBy("s1", "", true, 456, "", false); len(ended) != 0 {
+	if ended := h.turnEndedBy("s1", "", true, 456, ""); len(ended) != 0 {
 		t.Fatalf("ended = %v", ended)
 	}
 	select {
@@ -61,42 +61,12 @@ func TestReportedTypedHopIgnoresAnotherProcessTurnEnd(t *testing.T) {
 	}
 }
 
-// An Interrupt for the hop's own turn ends it unreported, and its sender hears the turn was stopped. An Interrupt
-// that does not name it (another turn, or a hop not proven to be that turn) keeps the guard.
-func TestInterruptEndsOnlyTheNamedUnreportedHop(t *testing.T) {
-	h := newChannelHub()
-	result, aborted, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
-	if ended := h.turnEndedBy("s1", "", true, 123, "", true); len(ended) != 0 {
-		t.Fatalf("an unnamed interrupt ended %v", ended)
-	}
-	if active, _ := h.guarded("s1"); !active {
-		t.Fatal("an unnamed interrupt lifted the guard")
-	}
-	ended := h.turnEndedBy("s1", "req-1", true, 123, "", true)
-	if len(ended) != 1 || ended[0] != "req-1" {
-		t.Fatalf("ended = %v", ended)
-	}
-	select {
-	case <-aborted:
-	default:
-		t.Fatal("the hop's goroutine was not told to stop waiting")
-	}
-	if got := h.takeEndReason("req-1"); got != typedInterruptedReason {
-		t.Fatalf("end reason = %q", got)
-	}
-	select {
-	case <-result:
-		t.Fatal("an interrupted hop was reported done")
-	default:
-	}
-}
-
 // A reported hop interrupted afterwards still sends its report (the work was done).
 func TestInterruptAfterReportSendsTheReport(t *testing.T) {
 	h := newChannelHub()
 	result, _, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
 	h.reportFromCaller("req-1", "the answer", 123)
-	h.turnEndedBy("s1", "", true, 123, "", true)
+	h.turnEndedBy("s1", "", true, 123, "")
 	select {
 	case got := <-result:
 		if got != "the answer" {
@@ -232,7 +202,7 @@ func TestTypedReportIsScannedForSecrets(t *testing.T) {
 	h := newChannelHub()
 	result, _, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
 	h.reportFromCaller("req-1", "here: export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", 123)
-	h.turnEndedBy("s1", "", true, 123, "", false)
+	h.turnEndedBy("s1", "", true, 123, "")
 	var got string
 	select {
 	case got = <-result:
@@ -244,10 +214,11 @@ func TestTypedReportIsScannedForSecrets(t *testing.T) {
 	}
 }
 
-// An older daemon doesn't know channel-turn-interrupted: it refuses it instead of reading an Esc as a Stop.
-func TestTurnInterruptedOp(t *testing.T) {
+// channel-turn-interrupted never ends an unreported typed hop, even one named: an Esc may have put its prompt back into
+// the input. (An older daemon doesn't know the op and refuses it.)
+func TestTurnInterruptedOpNeverEndsAnUnreportedHop(t *testing.T) {
 	h := newChannelHub()
-	_, aborted, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
+	result, aborted, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
 	resp, handled := h.channelControl(daemonctl.Request{Op: "channel-turn-interrupted", Args: map[string]string{"session": "s1", "request_id": "req-1"}},
 		func(int, string) int { return 123 })
 	if !handled || !resp.OK {
@@ -255,8 +226,13 @@ func TestTurnInterruptedOp(t *testing.T) {
 	}
 	select {
 	case <-aborted:
+		t.Fatal("an interrupt ended an unreported hop")
+	case <-result:
+		t.Fatal("an interrupt completed an unreported hop")
 	default:
-		t.Fatal("interrupt did not end the named hop")
+	}
+	if active, _ := h.guarded("s1"); !active {
+		t.Fatal("guard lifted by an interrupt")
 	}
 }
 
@@ -265,7 +241,7 @@ func TestTurnInterruptedOp(t *testing.T) {
 func TestSharedHopIdleWhileTheInputMayHoldIt(t *testing.T) {
 	now := time.Now()
 	w := &typedStuckWatch{}
-	in := typedStuckInput{ScreenOK: true, Shared: true, InputMayBeHop: true}
+	in := typedStuckInput{ScreenOK: true, MayReturn: true, InputMayBeHop: true}
 	typedStuckReason(w, in, now)
 	if got := typedStuckReason(w, in, now.Add(time.Hour)); got != "" {
 		t.Fatalf("shared hop whose text may be in the input given up: %q", got)
@@ -290,14 +266,17 @@ func TestSharedHopIdleWhileTheInputMayHoldIt(t *testing.T) {
 // A Shared hop the window sat idle without never ran as its own turn: it fails with the "ask the owner" note, never
 // as a success (it may have been cleared, not run).
 func TestTypedStuckOutcome(t *testing.T) {
-	if text := typedStuckOutcome(typedIdleNeverStarted, true); text != SharedHopNotRunReply {
+	if text := typedStuckOutcome(typedIdleNeverStarted, true, false); text != SharedHopNotRunReply {
 		t.Fatalf("shared idle hop: %q", text)
 	}
-	if text := typedStuckOutcome(typedIdleNeverStarted, false); text != typedIdleNeverStarted {
+	if text := typedStuckOutcome(typedIdleNeverStarted, false, true); text != typedInterruptedReason {
+		t.Fatalf("interrupted idle hop: %q", text)
+	}
+	if text := typedStuckOutcome(typedIdleNeverStarted, false, false); text != typedIdleNeverStarted {
 		t.Fatalf("plain idle hop: %q", text)
 	}
 	closed := "The Claude window for this session closed before the turn finished."
-	if text := typedStuckOutcome(closed, true); text != closed {
+	if text := typedStuckOutcome(closed, true, true); text != closed {
 		t.Fatal("a closed window keeps its own reason")
 	}
 }
@@ -321,5 +300,74 @@ func TestTakeTypedReport(t *testing.T) {
 	h.reportFromCaller("req-2", "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", 123)
 	if out, _ := h.takeTypedReport("req-2"); strings.Contains(out, "AKIA") {
 		t.Fatalf("unscanned report: %q", out)
+	}
+}
+
+// The prompt lock serializes two prompt hooks of one session, and a lock left by a dead hook is taken over.
+func TestSessionPromptLock(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	unlock := lockSessionPrompt("s1")
+	got := make(chan time.Time, 1)
+	go func() {
+		u := lockSessionPrompt("s1")
+		got <- time.Now()
+		u()
+	}()
+	time.Sleep(150 * time.Millisecond)
+	released := time.Now()
+	unlock()
+	select {
+	case at := <-got:
+		if at.Before(released) {
+			t.Fatal("second hook did not wait for the lock")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("second hook never got the lock")
+	}
+	path, _ := terminalGuardPath("s1", "promptlock")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Minute)
+	_ = os.Chtimes(path, old, old)
+	start := time.Now()
+	lockSessionPrompt("s1")()
+	if time.Since(start) > time.Second {
+		t.Fatal("a stale lock was not taken over")
+	}
+}
+
+// Concurrent prompt hooks: the owner's and the hop's (same running turn id) always end with the hop Shared.
+func TestConcurrentPromptHooksStillMarkShared(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		SubmitTypedPrompt("s1", "earlier", "P0")
+		if err := BeginTypedGuard("s1", "req-1", 123); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { SubmitTypedPrompt("s1", "my own work", "P1"); close(done) }()
+		SubmitTypedPrompt("s1", "[Share2Us] from device d, request req-1:\n\nwork", "P1")
+		<-done
+		if TypedGuardPromptID("s1") == "P1" {
+			t.Fatal("hop bound to the owner's running turn")
+		}
+	}
+}
+
+// The hop's prompt hook ran first and bound it to the running turn's id; the owner's prompt hook then carries the
+// same id, so the hop is unbound and marked Shared.
+func TestOwnerPromptAfterTheHopsSharesIt(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	SubmitTypedPrompt("s1", "earlier", "P0")
+	if err := BeginTypedGuard("s1", "req-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	if !SubmitTypedPrompt("s1", "[Share2Us] from device d, request req-1:\n\nwork", "P1") {
+		t.Fatal("hop not bound")
+	}
+	SubmitTypedPrompt("s1", "my own work", "P1")
+	if TypedGuardPromptID("s1") != "" || !TypedGuardShared("s1") || SharedHopJoinedTurn("s1") != "P1" {
+		t.Fatal("hop kept bound to a turn another prompt shares")
 	}
 }

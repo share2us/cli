@@ -467,16 +467,16 @@ func (h *channelHub) turnEnded(session string) {
 // request before that request can complete. Channel requests still require an
 // explicit report, independently of Stop.
 func (h *channelHub) turnEndedForHook(session, requestID string, verifyTyped bool) {
-	h.turnEndedBy(session, requestID, verifyTyped, 0, "", false)
+	h.turnEndedBy(session, requestID, verifyTyped, 0, "")
 }
 
 // reply is the agent's last transcript message for requestID, used as that typed
 // request's result when the agent sent no channel report.
 func (h *channelHub) turnEndedForCaller(session, requestID string, verifyTyped bool, claudePID int, reply string) []string {
-	return h.turnEndedBy(session, requestID, verifyTyped, claudePID, reply, false)
+	return h.turnEndedBy(session, requestID, verifyTyped, claudePID, reply)
 }
 
-// turnEndedBy ends what a turn end (a Stop, or an Interrupt when interrupted) completes, and returns the typed
+// turnEndedBy ends what a turn end (a Stop, or an Interrupt) completes, and returns the typed
 // requests it ended, so the hook drops their on-disk markers.
 //
 // A typed request the agent reported ends at the first turn end after its report, whatever turn the hook took it
@@ -484,9 +484,8 @@ func (h *channelHub) turnEndedForCaller(session, requestID string, verifyTyped b
 // own, queued behind another turn, or inside it). Turn ids can't tell these apart: a prompt typed while a turn runs
 // gets that turn's prompt_id (checked live on Claude Code 2.1.358, 2026-12-29).
 //
-// An unreported typed request ends only when the hook names it (requestID); after an interrupt its sender is told
-// the turn was stopped.
-func (h *channelHub) turnEndedBy(session, requestID string, verifyTyped bool, claudePID int, reply string, interrupted bool) []string {
+// An unreported typed request ends only when the hook names it (requestID), which an Interrupt never does.
+func (h *channelHub) turnEndedBy(session, requestID string, verifyTyped bool, claudePID int, reply string) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var ended []string
@@ -500,10 +499,6 @@ func (h *channelHub) turnEndedBy(session, requestID string, verifyTyped bool, cl
 		}
 		if !h.channel[id] {
 			ended = append(ended, id)
-			if interrupted && !reported {
-				h.endLocked(id, typedInterruptedReason)
-				continue
-			}
 		}
 		if h.channel[id] && !reported && h.orphaned[id] {
 			h.forget(id) // its task is gone from the server; the turn that ran it is over now
@@ -647,7 +642,13 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 			(h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, pid)) {
 			return daemonctl.Response{Err: "caller does not own this request"}, true
 		}
-		ended := h.turnEndedBy(session, req.Args["request_id"], true, pid, req.Args["reply"], req.Op == "channel-turn-interrupted")
+		requestID, reply := req.Args["request_id"], req.Args["reply"]
+		if req.Op == "channel-turn-interrupted" {
+			// An Esc never ends an unreported typed hop: its prompt may be back in the input (the hook marks it
+			// interrupted instead). Only what the agent already reported ends here.
+			requestID, reply = "", ""
+		}
+		ended := h.turnEndedBy(session, requestID, true, pid, reply)
 		b, _ := json.Marshal(ended)
 		return daemonctl.Response{OK: true, Data: b}, true
 	case "channel-abandon-typed":

@@ -41,10 +41,10 @@ type typedStuckInput struct {
 	ScreenOK    bool // the window's screen could be read
 	Busy        bool
 	Dialog      bool
-	// Shared: the hop's prompt joined a running turn, so an Esc may have put it back into the input. While the input
-	// may hold its text (InputMayBeHop) the window is not idle: that text could still be submitted. Anything else in
-	// the input (the owner's own draft) doesn't hold it.
-	Shared        bool
+	// MayReturn: the hop's text may be back in the input (its prompt joined a running turn, or an Esc stopped its own
+	// turn). While the input may hold it (InputMayBeHop) the window is not idle: that text could still be submitted.
+	// Anything else in the input (the owner's own draft) doesn't hold it.
+	MayReturn     bool
 	InputMayBeHop bool
 }
 
@@ -65,7 +65,7 @@ func typedStuckReason(w *typedStuckWatch, in typedStuckInput, now time.Time) str
 		return ""
 	}
 	w.dumpFails = 0
-	if in.Busy || in.Dialog || (in.Shared && in.InputMayBeHop) {
+	if in.Busy || in.Dialog || (in.MayReturn && in.InputMayBeHop) {
 		w.idleSince = time.Time{}
 		return ""
 	}
@@ -80,10 +80,15 @@ func typedStuckReason(w *typedStuckWatch, in typedStuckInput, now time.Time) str
 }
 
 // typedStuckOutcome is the text a given-up hop reports: an unreported Shared hop the window sat idle without gets
-// SharedHopNotRunReply.
-func typedStuckOutcome(reason string, shared bool) string {
-	if reason == typedIdleNeverStarted && shared {
+// SharedHopNotRunReply; one whose own turn an Esc stopped gets typedInterruptedReason.
+func typedStuckOutcome(reason string, shared, interrupted bool) string {
+	switch {
+	case reason != typedIdleNeverStarted:
+		return reason
+	case shared:
 		return SharedHopNotRunReply
+	case interrupted:
+		return typedInterruptedReason
 	}
 	return reason
 }
@@ -97,7 +102,7 @@ func inputMayHoldHop(input, requestID string) bool {
 // typedStuck applies typedStuckReason to the window screen this tick already read (see approvalWatch).
 func (rt *Runtime) typedStuck(w *typedStuckWatch, requestID, session, screen string, screenOK bool) string {
 	in := typedStuckInput{OwnerPID: rt.hub().ownerPID(requestID), Alive: processAlive, PromptBound: TypedGuardPromptID(session) != "",
-		ScreenOK: screenOK, Shared: TypedGuardShared(session)}
+		ScreenOK: screenOK, MayReturn: TypedGuardShared(session) || TypedGuardInterrupted(session)}
 	if screenOK {
 		st := parseClaudeScreen(screen)
 		in.Busy, in.Dialog = st.Busy, st.Dialog

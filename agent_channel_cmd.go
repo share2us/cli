@@ -163,7 +163,7 @@ func (a app) agentHook(args []string) int {
 		if in.PromptID != "" {
 			a.proveTerminalPromptHook(in.SessionID)
 		}
-		_ = daemon.BindTypedPromptIDAfter(in.SessionID, in.Prompt, in.PromptID, daemon.RecordPromptSubmit(in.SessionID, in.PromptID))
+		_ = daemon.SubmitTypedPrompt(in.SessionID, in.Prompt, in.PromptID)
 	case "pre-tool-use", daemon.PreToolUseHookV2:
 		if daemon.TypedHopNotStarted(in.SessionID, in.TranscriptPath) {
 			return 0 // the owner's own turn; the queued hop hasn't been submitted yet
@@ -266,15 +266,16 @@ func sharedHopTurn(in hookInput, request string) string {
 	return request
 }
 
-// typedTurnInterrupted is a turn end without a Stop. A typed hop the agent already reported ends with its report,
-// as at a Stop. An unreported hop ends (its sender told the turn was stopped) only when the interrupted turn is the
-// one its prompt started: its bound prompt id is this turn's. Anything else keeps the guard.
+// typedTurnInterrupted is a turn end without a Stop. A typed hop the agent already reported ends with its report, as
+// at a Stop. An unreported hop whose own turn this was is not ended: an Esc can put its prompt back into the input,
+// and ending it would let that text run unguarded. It is marked interrupted and unbound instead (resubmitted, it binds
+// to the new turn; otherwise the idle rule ends it, telling the sender the turn was stopped). Anything else keeps it.
 func typedTurnInterrupted(in hookInput, call daemon.ChannelCaller) bool {
 	request := sharedHopTurn(in, daemon.TypedGuardRequest(in.SessionID))
-	if bound := daemon.TypedGuardPromptID(in.SessionID); request != "" && (bound == "" || in.PromptID != bound) {
-		request = ""
+	if bound := daemon.TypedGuardPromptID(in.SessionID); request != "" && bound != "" && in.PromptID == bound {
+		_ = daemon.MarkTypedInterrupted(in.SessionID, request)
 	}
-	return endHookTurn(in.SessionID, "channel-turn-interrupted", map[string]string{"session": in.SessionID, "request_id": request}, call)
+	return endHookTurn(in.SessionID, "channel-turn-interrupted", map[string]string{"session": in.SessionID, "request_id": ""}, call)
 }
 
 // guardedToolUse applies the read-only policy to a tool call in a guarded turn. Anything but self-protection can be

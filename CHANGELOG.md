@@ -14,7 +14,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ### Fixed
 
-- A task typed into a Claude window now ends when you press Esc on its turn: Claude Code 2.1.335 and later run an Interrupt hook for that, not Stop, so the window used to stay read-only and the sender kept waiting. The sender is told the turn was stopped. `s2u claude` adds the hook only when the installed Claude has it.
+- Pressing Esc on a typed task's turn no longer leaves the window read-only for up to 24 hours. Claude Code 2.1.335 and later run an Interrupt hook for that, not Stop, and Share2Us now listens for it: the task ends once the window is idle and its prompt is not back in the input, and the sender is told the turn was stopped. If Claude put the prompt back and you send it again, it runs guarded as the same task. `s2u claude` adds the hook only when the installed Claude has it.
 - If you submit a prompt at the moment a task is typed, so Claude queues the task or runs it inside your turn, your turn's Stop or Esc no longer ends the task early (it could then run unguarded). The window stays guarded until the agent reports, the window sits idle with an empty input, or you release it.
 - A typed task the agent answered with the share2us `report` tool ends with that answer at the end of the turn that handled it, even when Claude ran it inside another turn. Before, that report could be dropped as "a later owner turn" and the sender got a failure instead.
 
