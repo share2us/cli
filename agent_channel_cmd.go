@@ -53,9 +53,6 @@ type hookInput struct {
 	ToolUseID      string         `json:"tool_use_id"`
 	ToolInput      map[string]any `json:"tool_input"`
 	TurnID         string         `json:"turn_id"` // Codex
-	// Source and Reason: Claude's Interrupt hook (source user/session/system; reason stop/permission_denied/...).
-	Source string `json:"source"`
-	Reason string `json:"reason"`
 	// LastAssistantMessage: newer Claude Code passes the turn's final text to Stop hooks.
 	LastAssistantMessage string `json:"last_assistant_message"`
 }
