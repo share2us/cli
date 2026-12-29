@@ -4,6 +4,9 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"os"
 	"testing"
 
 	"github.com/share2us/cli-core/daemonctl"
@@ -30,7 +33,7 @@ func TestInterruptHookNamesOnlyTheHopsOwnTurn(t *testing.T) {
 			var named string
 			typedTurnInterrupted(hookInput{SessionID: "session-1", PromptID: tc.promptID, Source: "user", Reason: "stop"},
 				func(req daemonctl.Request) (daemonctl.Response, bool) {
-					if req.Op != "channel-turn-ended" || req.Args["interrupted"] != "1" {
+					if req.Op != "channel-turn-interrupted" {
 						t.Fatalf("wrong call %+v", req)
 					}
 					named = req.Args["request_id"]
@@ -74,5 +77,46 @@ func TestTurnEndDropsTheMarkersTheDaemonEnded(t *testing.T) {
 	}
 	if got := daemon.TypedGuardRequest("session-1"); got != "" {
 		t.Fatalf("marker kept for a hop the daemon ended: %q", got)
+	}
+}
+
+// The prompt hook marks a hop whose prompt carries the running turn's id (the owner submitted just before the hop's
+// Enter) as shared, so that turn's Stop or Esc can't end it.
+func TestPromptHookMarksAHopJoiningARunningTurn(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	previous := os.Stdin
+	defer func() { os.Stdin = previous }()
+	runHook := func(event string, in hookInput) {
+		t.Helper()
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.NewEncoder(writer).Encode(in); err != nil {
+			t.Fatal(err)
+		}
+		writer.Close()
+		os.Stdin = reader
+		if code := (app{stdout: &bytes.Buffer{}}).agentHook([]string{event}); code != 0 {
+			t.Fatalf("%s exit = %d", event, code)
+		}
+		reader.Close()
+	}
+	runHook("user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner", Prompt: "my own work"})
+	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	runHook("user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-owner",
+		Prompt: "[Share2Us] from device test, request request-1:\n\nwork"})
+	if daemon.TypedGuardPromptID("session-1") != "" || !daemon.TypedGuardShared("session-1") {
+		t.Fatal("a hop joining the owner's running turn was bound to it")
+	}
+	var named string
+	typedTurnInterrupted(hookInput{SessionID: "session-1", PromptID: "prompt-owner"}, func(req daemonctl.Request) (daemonctl.Response, bool) {
+		named = req.Args["request_id"]
+		return daemonctl.Response{OK: true}, true
+	})
+	if named != "" {
+		t.Fatalf("the owner's Esc named the shared hop %q", named)
 	}
 }

@@ -216,19 +216,23 @@ func (h *channelHub) abandonTypedFromCaller(session, requestID string, claudePID
 	if h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, claudePID) {
 		return false
 	}
-	if h.isReported(requestID) {
-		// The agent answered it, so it ran (alone, queued, or inside another turn): a hook's guess that the turn
-		// ending is someone else's is wrong. It ends at this turn's end with its report (turnEndedForCaller).
-		return false
+	h.mu.Lock()
+	out, reported := h.reported[requestID]
+	if reported && !h.channel[requestID] {
+		// The agent answered it, so it ran (alone, queued, or inside another turn), and a hook only abandons at a
+		// turn end or once a later turn runs: it is over. Its sender gets the report, not a failure.
+		h.finishLocked(requestID, typedReportForSender(out))
+		h.mu.Unlock()
+		return true
 	}
+	h.mu.Unlock()
 	return h.abandonTyped(session, requestID)
 }
 
-func (h *channelHub) isReported(requestID string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	_, ok := h.reported[requestID]
-	return ok
+// typedReportForSender: a typed window is asked to answer with the report tool, so the answer is scanned like a
+// transcript reply before it leaves the device (a hit withholds it whole).
+func typedReportForSender(out string) string {
+	return replyForSender(out)
 }
 
 // typedInterruptedReason is what the sender of a typed hop hears when its turn was stopped in its window.
@@ -497,6 +501,8 @@ func (h *channelHub) turnEndedBy(session, requestID string, verifyTyped bool, cl
 		}
 		if !reported && id == requestID && reply != "" {
 			out = replyForSender(reply)
+		} else if reported && !h.channel[id] {
+			out = typedReportForSender(out)
 		}
 		if r, ok := h.result[id]; ok {
 			r <- annotateDenied(out, h.denied[id], h.awaiting[id])
@@ -615,7 +621,9 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 			return daemonctl.Response{Err: "caller does not own this request"}, true
 		}
 		return daemonctl.Response{OK: h.reportFromCaller(req.Args["request_id"], req.Args["result"], pid)}, true
-	case "channel-turn-ended":
+	case "channel-turn-ended", "channel-turn-interrupted":
+		// channel-turn-interrupted: an Interrupt hook (Esc), a turn end with no Stop. Its own op, so a daemon
+		// older than the hook refuses it instead of reading it as a Stop with an empty reply.
 		session := req.Args["session"]
 		pid := callerPID(session)
 		if pid <= 1 {
@@ -625,7 +633,7 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 			(h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, pid)) {
 			return daemonctl.Response{Err: "caller does not own this request"}, true
 		}
-		ended := h.turnEndedBy(session, req.Args["request_id"], true, pid, req.Args["reply"], req.Args["interrupted"] == "1")
+		ended := h.turnEndedBy(session, req.Args["request_id"], true, pid, req.Args["reply"], req.Op == "channel-turn-interrupted")
 		b, _ := json.Marshal(ended)
 		return daemonctl.Response{OK: true, Data: b}, true
 	case "channel-abandon-typed":

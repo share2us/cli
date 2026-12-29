@@ -28,9 +28,6 @@ func TestReportedTypedHopEndsAtTheNextTurnEnd(t *testing.T) {
 	if active, _ := h.guarded("s1"); !active {
 		t.Fatal("a report lifted the guard before its turn ended")
 	}
-	if h.abandonTypedFromCaller("s1", "req-1", 123) {
-		t.Fatal("a reported hop was abandoned as someone else's turn")
-	}
 	ended := h.turnEndedBy("s1", "", true, 123, "the owner's turn text", false)
 	if len(ended) != 1 || ended[0] != "req-1" {
 		t.Fatalf("ended = %v, want [req-1]", ended)
@@ -167,5 +164,87 @@ func TestTypedPromptAsksForAReportByRequestID(t *testing.T) {
 	got := typedPromptText(req, "", "check nginx\n\nWhen you're done ... returns your final message to them automatically ...")
 	if !strings.Contains(got, "`report` tool with request_id req-9") || !strings.HasSuffix(got, consentNote) {
 		t.Fatalf("typed prompt = %q", got)
+	}
+}
+
+// A hop whose prompt hook carries the id of the turn already running (the owner submitted just before the hop's
+// Enter) is never bound to that turn: the owner's Stop or Esc must not end it.
+func TestHopPromptSharingARunningTurnIsNeverBound(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if prev := RecordPromptSubmit("s1", "prompt-owner"); prev != "" {
+		t.Fatalf("previous = %q", prev)
+	}
+	if err := BeginTypedGuard("s1", "req-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	prev := RecordPromptSubmit("s1", "prompt-owner")
+	if BindTypedPromptIDAfter("s1", "[Share2Us] from device d, request req-1:\n\nwork", "prompt-owner", prev) {
+		t.Fatal("hop bound to the owner's running turn")
+	}
+	if TypedGuardPromptID("s1") != "" || !TypedGuardShared("s1") {
+		t.Fatalf("bound %q shared %v", TypedGuardPromptID("s1"), TypedGuardShared("s1"))
+	}
+	// A hop typed into an idle window gets a new id and binds.
+	if err := BeginTypedGuard("s1", "req-2", 123); err != nil {
+		t.Fatal(err)
+	}
+	prev = RecordPromptSubmit("s1", "prompt-hop")
+	if !BindTypedPromptIDAfter("s1", "[Share2Us] from device d, request req-2:\n\nwork", "prompt-hop", prev) || TypedGuardShared("s1") {
+		t.Fatal("hop with its own turn not bound")
+	}
+}
+
+// Abandoning a hop the agent already reported (its Stop never reached the daemon, then a later turn ran) sends
+// the report instead of a failure, scanned like a transcript reply.
+func TestAbandoningAReportedHopSendsItsReport(t *testing.T) {
+	h := newChannelHub()
+	result, aborted, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
+	h.reportFromCaller("req-1", "the answer", 123)
+	if !h.abandonTypedFromCaller("s1", "req-1", 123) {
+		t.Fatal("abandon refused")
+	}
+	select {
+	case got := <-result:
+		if got != "the answer" {
+			t.Fatalf("result = %q", got)
+		}
+	default:
+		t.Fatal("no result")
+	}
+	select {
+	case <-aborted:
+		t.Fatal("a reported hop was failed as abandoned")
+	default:
+	}
+	if active, _ := h.guarded("s1"); active {
+		t.Fatal("still guarded")
+	}
+}
+
+// A typed hop's report leaves the device only after the secret scan, like a transcript reply.
+func TestTypedReportIsScannedForSecrets(t *testing.T) {
+	h := newChannelHub()
+	result, _, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
+	h.reportFromCaller("req-1", "here: export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", 123)
+	h.turnEndedBy("s1", "", true, 123, "", false)
+	got := <-result
+	if strings.Contains(got, "AKIA") || !strings.Contains(got, "withheld") {
+		t.Fatalf("result = %q", got)
+	}
+}
+
+// An older daemon doesn't know channel-turn-interrupted: it refuses it instead of reading an Esc as a Stop.
+func TestTurnInterruptedOp(t *testing.T) {
+	h := newChannelHub()
+	_, aborted, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
+	resp, handled := h.channelControl(daemonctl.Request{Op: "channel-turn-interrupted", Args: map[string]string{"session": "s1", "request_id": "req-1"}},
+		func(int, string) int { return 123 })
+	if !handled || !resp.OK {
+		t.Fatalf("resp = %+v", resp)
+	}
+	select {
+	case <-aborted:
+	default:
+		t.Fatal("interrupt did not end the named hop")
 	}
 }

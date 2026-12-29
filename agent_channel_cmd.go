@@ -163,7 +163,7 @@ func (a app) agentHook(args []string) int {
 		if in.PromptID != "" {
 			a.proveTerminalPromptHook(in.SessionID)
 		}
-		_ = daemon.BindTypedPromptID(in.SessionID, in.Prompt, in.PromptID)
+		_ = daemon.BindTypedPromptIDAfter(in.SessionID, in.Prompt, in.PromptID, daemon.RecordPromptSubmit(in.SessionID, in.PromptID))
 	case "pre-tool-use", daemon.PreToolUseHookV2:
 		if daemon.TypedHopNotStarted(in.SessionID, in.TranscriptPath) {
 			return 0 // the owner's own turn; the queued hop hasn't been submitted yet
@@ -216,7 +216,11 @@ func (a app) agentHook(args []string) int {
 	case "stop":
 		a.proveTerminalHook(in.SessionID)
 		request := daemon.TypedGuardRequest(in.SessionID)
-		if request != "" {
+		if request != "" && daemon.TypedGuardShared(in.SessionID) {
+			// No turn id is the hop's: this Stop may be the turn it waits behind. It ends on its report (the daemon
+			// ends it at the turn end after one) or when the window sits idle without it.
+			request = ""
+		} else if request != "" {
 			if bound := daemon.TypedGuardPromptID(in.SessionID); bound != "" {
 				if in.PromptID != bound {
 					if in.PromptID != "" {
@@ -254,7 +258,7 @@ func typedTurnInterrupted(in hookInput, call daemon.ChannelCaller) bool {
 	if bound := daemon.TypedGuardPromptID(in.SessionID); request != "" && (bound == "" || in.PromptID != bound) {
 		request = ""
 	}
-	return endHookTurn(in.SessionID, map[string]string{"session": in.SessionID, "request_id": request, "interrupted": "1"}, call)
+	return endHookTurn(in.SessionID, "channel-turn-interrupted", map[string]string{"session": in.SessionID, "request_id": request}, call)
 }
 
 // guardedToolUse applies the read-only policy to a tool call in a guarded turn. Anything but self-protection can be
@@ -392,19 +396,19 @@ func completeHookTurn(session, request, reply string, call daemon.ChannelCaller)
 	if request != "" && reply != "" {
 		args["reply"] = reply
 	}
-	return endHookTurn(session, args, call)
+	return endHookTurn(session, "channel-turn-ended", args, call)
 }
 
 // endHookTurn tells the daemon a turn ended and drops the markers of the typed requests it ended: the one the hook
 // named, and any the agent reported during this turn (the daemon lists them).
-func endHookTurn(session string, args map[string]string, call daemon.ChannelCaller) bool {
-	resp, ok := call(daemonctl.Request{Op: "channel-turn-ended", Args: args})
+func endHookTurn(session, op string, args map[string]string, call daemon.ChannelCaller) bool {
+	resp, ok := call(daemonctl.Request{Op: op, Args: args})
 	if !ok || !resp.OK {
 		return false
 	}
 	var ended []string
 	_ = json.Unmarshal(resp.Data, &ended)
-	if args["request_id"] != "" && args["interrupted"] == "" {
+	if args["request_id"] != "" && op == "channel-turn-ended" {
 		ended = append(ended, args["request_id"])
 	}
 	for _, request := range ended {
