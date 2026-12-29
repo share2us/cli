@@ -313,8 +313,9 @@ func (s *ChannelServer) pump(ctx context.Context) {
 // WriteChannelLaunchConfig writes the two files `s2u claude` passes to Claude:
 // an MCP config that starts this binary as the share2us channel, and settings
 // that add the guardrail hooks. They live beside the bindings and are rewritten
-// on every launch, so a moved or updated binary is picked up.
-func WriteChannelLaunchConfig(exe string) (mcpPath, settingsPath string, err error) {
+// on every launch, so a moved or updated binary is picked up. interrupt adds the Interrupt hook (an Esc ends a turn
+// with it, never with Stop); only a Claude Code known to have that event gets it (ClaudeHasInterruptHook).
+func WriteChannelLaunchConfig(exe string, interrupt bool) (mcpPath, settingsPath string, err error) {
 	base, err := userConfigDir()
 	if err != nil {
 		return "", "", err
@@ -343,7 +344,17 @@ func WriteChannelLaunchConfig(exe string) (mcpPath, settingsPath string, err err
 		"SessionEnd": []any{map[string]any{"hooks": []any{
 			map[string]any{"type": "command", "command": claudeHookCommand(exe, "session-end")}}}},
 	}}
-	mcpPath, settingsPath = filepath.Join(dir, "mcp.json"), filepath.Join(dir, "settings.json")
+	if interrupt {
+		settings["hooks"].(map[string]any)["Interrupt"] = []any{map[string]any{"hooks": []any{
+			map[string]any{"type": "command", "command": claudeHookCommand(exe, InterruptHook)}}}}
+	}
+	// One file per variant: running windows read the file they were started with, so a later launch whose version
+	// probe failed (slow, or Claude mid-update) never takes the Interrupt hook away from them.
+	settingsName := "settings.json"
+	if interrupt {
+		settingsName = "settings-interrupt.json"
+	}
+	mcpPath, settingsPath = filepath.Join(dir, "mcp.json"), filepath.Join(dir, settingsName)
 	for path, v := range map[string]any{mcpPath: mcp, settingsPath: settings} {
 		b, _ := json.MarshalIndent(v, "", "  ")
 		if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {

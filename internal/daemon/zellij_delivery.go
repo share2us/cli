@@ -147,7 +147,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		}
 		return false
 	}
-	visible := deliveredPromptText(req, senderName, prompt)
+	visible := typedPromptText(req, senderName, prompt)
 	if visible, safe = safeTerminalText(visible); !safe {
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
@@ -351,6 +351,7 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 		approvals := approvalWatch{}
 		stuck := typedStuckWatch{}
 		var out string
+		keepGuard := false
 	wait:
 		for {
 			select {
@@ -367,12 +368,31 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
 				return
 			case <-deadline.C:
+				if answer, ok := pendingResult(result); ok {
+					out = answer
+					break wait
+				}
+				if reported, ok := rt.hub().takeTypedReport(req.ID); ok {
+					// The turn may still be running: the answer goes out, but the typed-guard marker stays (as it
+					// did for a timed-out hop) until the turn's end or the orphan sweep removes it.
+					out, keepGuard = reported, true
+					break wait
+				}
 				rt.hub().withdraw(req.TargetSessionID, req.ID)
+				if answer, ok := pendingResult(result); ok {
+					out = answer // the turn ended between the checks above; after withdraw nothing more can arrive
+					break wait
+				}
 				hop.Status = "failed"
 				_ = AppendHop(hop)
 				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+".")
 				return
 			case <-ticker.C:
+				if answer, ok := pendingResult(result); ok {
+					// The hub handed over an answer in the same round the timer fired: it wins over anything below.
+					out = answer
+					break wait
+				}
 				if cancelledBySender(ctx, client, req.ID) {
 					deps.logf("agent-bridge: typed inject %s cancelled while running", req.ID)
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
@@ -383,8 +403,20 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				}
 				approvals.check(ctx, rt, client, req, pane)
 				if reason := rt.typedStuck(&stuck, req.ID, req.TargetSessionID, approvals.screen, approvals.screenOK); reason != "" {
-					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, reason)
+					if reported, ok := rt.hub().takeTypedReport(req.ID); ok {
+						// The agent answered it, but its turn end never reached the daemon (a failed hook call, or a
+						// window that is gone or unreadable). Send the answer, not a failure. An Esc on a bound turn is
+						// not detected here yet: that is the guard-lease manager's job (guard-lease.md, slice 2).
+						deps.logf("agent-bridge: typed inject %s ended with its report (%s)", req.ID, reason)
+						out = reported
+						break wait
+					}
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
+					if answer, ok := pendingResult(result); ok {
+						out = answer // as at the deadline: the turn ended in between
+						break wait
+					}
+					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, reason)
 					_ = EndTypedGuard(req.TargetSessionID, req.ID)
 					hop.Status = "failed"
 					_ = AppendHop(hop)
@@ -405,7 +437,9 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 			out = capReply(out)
 		}
 		_ = client.AgentReportResult(ctx, req.ID, "done", out)
-		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		if !keepGuard {
+			_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		}
 	}()
 }
 
@@ -514,9 +548,43 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		approvals := approvalWatch{}
 		draft := u.draft
 		started, emptyReads, goneReads := time.Now(), 0, 0
-		// backToWait releases this attempt and returns the prompt to the ordinary wait/retry path.
+		// finishDone sends the hop's answer: its turn ended (submitted by Share2Us below, or by the owner), or the
+		// agent had already reported it when the attempt was about to be given up.
+		finishDone := func(out string, keepGuard bool) {
+			hop := HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
+				Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "typed", Status: "done", Prompt: shown}
+			if waited > 0 {
+				hop.Waited = waited.Round(time.Second).String()
+			}
+			_ = AppendHop(hop)
+			if strings.TrimSpace(out) == "" {
+				out = noReportResult
+			}
+			out = approvals.annotate(out)
+			if len(out) > maxReportedResult {
+				out = capReply(out)
+			}
+			_ = client.AgentReportResult(ctx, req.ID, "done", out)
+			if !keepGuard {
+				_ = EndTypedGuard(req.TargetSessionID, req.ID)
+			}
+		}
+		// backToWait releases this attempt and returns the prompt to the ordinary wait/retry path. A hop the agent
+		// already reported ran: it ends with that report instead (typing it again would run the task twice).
 		backToWait := func(putBack bool) {
+			if out, ok := rt.hub().takeTypedReport(req.ID); ok {
+				if putBack && draft.text != "" && u.allowEnter {
+					rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft) // the input is the owner's again
+					draft = setAside{}
+				}
+				finishDone(out, false)
+				return
+			}
 			rt.hub().withdraw(req.TargetSessionID, req.ID)
+			if out, ok := pendingResult(result); ok {
+				finishDone(out, false) // the turn ended in between: typing it again would run it twice
+				return
+			}
 			_ = EndTypedGuard(req.TargetSessionID, req.ID)
 			if putBack && draft.text != "" && u.allowEnter {
 				// Our text never arrived (or was cleared): the input is the owner's again.
@@ -557,23 +625,12 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				return
 			case out := <-result:
 				// The turn ended (submitted by Share2Us below, or by the owner).
-				hop := HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
-					Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "typed", Status: "done", Prompt: shown}
-				if waited > 0 {
-					hop.Waited = waited.Round(time.Second).String()
-				}
-				_ = AppendHop(hop)
-				if strings.TrimSpace(out) == "" {
-					out = noReportResult
-				}
-				out = approvals.annotate(out)
-				if len(out) > maxReportedResult {
-					out = capReply(out)
-				}
-				_ = client.AgentReportResult(ctx, req.ID, "done", out)
-				_ = EndTypedGuard(req.TargetSessionID, req.ID)
+				finishDone(out, false)
 				return
 			case <-timer.C:
+				if len(result) > 0 {
+					continue // an answer is waiting (handed over in the same round): the next pass takes it
+				}
 				checks++
 				if entered {
 					approvals.check(ctx, rt, client, req, pane)
@@ -643,7 +700,15 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 					}
 				}
 				if time.Now().After(deadline) {
+					if out, ok := rt.hub().takeTypedReport(req.ID); ok {
+						finishDone(out, true) // the turn may still run: the marker stays, as for a timed-out hop
+						return
+					}
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
+					if out, ok := pendingResult(result); ok {
+						finishDone(out, false)
+						return
+					}
 					_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 						Target: req.TargetSessionID, Mode: "expired", Status: "failed", Prompt: shown})
 					_ = client.AgentReportResult(ctx, req.ID, "failed", "The Claude input was not submitted or cleared within "+injectHoldMax.String()+".")
@@ -778,9 +843,40 @@ func isCancelledErr(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Status == 409 && apiErr.Code == "cancelled"
 }
 
+// pendingResult reads an answer already waiting on a hop's result channel, without blocking. A select that took a
+// timer may have skipped it in the same round; the hub has already forgotten the request by then.
+func pendingResult(result <-chan string) (string, bool) {
+	select {
+	case out := <-result:
+		return out, true
+	default:
+		return "", false
+	}
+}
+
+// reportNote asks a Claude window (it has the share2us channel's report tool) to answer the request by id. The
+// turn's last message stays the fallback.
+func reportNote(requestID string) string {
+	return "(Share2Us: when this task is done, call the share2us `report` tool with request_id " + requestID +
+		" and your answer for the sender. If that tool isn't available, your final reply is sent back instead. Don't ask your user to relay it.)"
+}
+
+// typedPromptText is a hop typed into a Claude window: the delivered text, with the report instruction.
+func typedPromptText(req clicore.AgentRequest, senderName, prompt string) string {
+	return deliveredText(req, senderName, prompt, reportNote(req.ID))
+}
+
 // deliveredPromptText is a hop as the receiving session sees it: the header the guard hooks
 // recognise (request id), then the prompt and the reply instruction.
 func deliveredPromptText(req clicore.AgentRequest, senderName, prompt string) string {
+	note := ""
+	if !strings.Contains(prompt, "returns your final message to them automatically") {
+		note = typedReplyNote // an older sender didn't add its own reply instruction
+	}
+	return deliveredText(req, senderName, prompt, note)
+}
+
+func deliveredText(req clicore.AgentRequest, senderName, prompt, note string) string {
 	sender := req.SenderDeviceID
 	if name := strings.TrimSpace(senderName); name != "" {
 		sender = fmt.Sprintf("%q (%s)", name, req.SenderDeviceID)
@@ -789,8 +885,8 @@ func deliveredPromptText(req clicore.AgentRequest, senderName, prompt string) st
 		}
 	}
 	visible := fmt.Sprintf("[Share2Us] from device %s, request %s:\n\n%s", sender, req.ID, prompt)
-	if !strings.Contains(prompt, "returns your final message to them automatically") {
-		visible += "\n\n" + typedReplyNote // an older sender didn't add its own reply instruction
+	if note != "" {
+		visible += "\n\n" + note
 	}
 	return visible + "\n\n" + consentNote
 }

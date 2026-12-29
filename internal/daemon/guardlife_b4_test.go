@@ -82,3 +82,35 @@ func TestEndedUnverifiedPasteDropsTheTypedGuard(t *testing.T) {
 	}
 	waitFor(t, func() bool { return TypedGuardRequest("win-1") == "" })
 }
+
+// An unconfirmed paste the agent already answered, whose input then reads empty (the owner submitted it and the turn
+// end never reached the daemon), ends with the report: sending it back to the wait would drop the answer and type
+// the task again.
+func TestReportedUnverifiedPasteEndsWithItsReport(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	old := unverifiedRecheck
+	unverifiedRecheck = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { unverifiedRecheck = old })
+	holdPoll := injectHoldPoll
+	injectHoldPoll = 300 * time.Millisecond
+	t.Cleanup(func() { injectHoldPoll = holdPoll })
+	screens := []string{"│ ❯  │", "│ ❯ owner text [Pasted text +3 lines] │"}
+	for i := 0; i < stuckAfterChecks+1; i++ {
+		screens = append(screens, "│ ❯ owner text [Pasted text +3 lines] │")
+	}
+	for i := 0; i < 20; i++ {
+		screens = append(screens, "│ ❯  │")
+	}
+	runtime, _, dir := typedRuntime(t, screens...)
+	c := &fakeAgentClient{reportNotify: make(chan struct{}, 16)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
+		signedReq(t, clicore.AgentRequest{ID: "req-rep", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "remote text"}))
+	waitForReport(t, c, "waiting", "Stuck: input not clean")
+	if !runtime.hub().report("req-rep", "the answer") {
+		t.Fatal("report refused")
+	}
+	waitForReport(t, c, "done", "the answer")
+	waitFor(t, func() bool { return TypedGuardRequest("win-1") == "" })
+}

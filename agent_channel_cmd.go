@@ -96,7 +96,7 @@ var (
 // A daemon failure during a typed hop fails closed using its on-disk marker.
 func (a app) agentHook(args []string) int {
 	if len(args) != 1 {
-		fmt.Fprintf(a.stderr, "usage: %s agent hook <session-start|user-prompt-submit|pre-tool-use|stop|session-end>\n", commandName)
+		fmt.Fprintf(a.stderr, "usage: %s agent hook <session-start|user-prompt-submit|pre-tool-use|stop|interrupt|session-end>\n", commandName)
 		return 2
 	}
 	var in hookInput
@@ -234,6 +234,10 @@ func (a app) agentHook(args []string) int {
 			}
 		}
 		completeHookTurn(in.SessionID, request, stopHookReply(in, request), daemonctl.Call)
+	case daemon.InterruptHook:
+		// An Esc ended a turn (Claude runs no Stop for it). Installed now so windows started from this release already
+		// carry the hook; what an interrupt ends is decided by the guard-lease manager (design: guard-lease.md), not
+		// here: an Esc can put the prompt back into the input, so ending a typed hop on it alone is not safe.
 	case "session-end":
 		a.endTerminalSession(in.SessionID)
 	}
@@ -598,7 +602,7 @@ func (a app) claude(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail("find this program", err)
 	}
-	mcp, settings, err := daemon.WriteChannelLaunchConfig(exe)
+	mcp, settings, err := daemon.WriteChannelLaunchConfig(exe, daemon.ClaudeHasInterruptHook(ctx))
 	if err != nil {
 		return a.fail("write the channel config", err)
 	}
@@ -657,7 +661,7 @@ func (a app) channelHint(sess daemon.DiscoveredSession) {
 	fmt.Fprintln(a.stdout, "To get them in this window instead, start Claude with Share2Us next time:")
 	fmt.Fprintf(a.stdout, "  s2u claude --resume %s\n", sess.SessionID)
 	if exe, err := os.Executable(); err == nil {
-		if mcp, settings, err := daemon.WriteChannelLaunchConfig(exe); err == nil {
+		if mcp, settings, err := daemon.WriteChannelLaunchConfig(exe, daemon.ClaudeHasInterruptHook(context.Background())); err == nil {
 			fmt.Fprintln(a.stdout, "or, the same with claude itself:")
 			fmt.Fprintf(a.stdout, "  claude %s --resume %s\n", shellJoin(daemon.ClaudeChannelArgs(mcp, settings)), sess.SessionID)
 		}

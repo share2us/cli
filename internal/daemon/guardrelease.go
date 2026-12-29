@@ -116,8 +116,9 @@ func (h *channelHub) Guards() []GuardInfo {
 	return out
 }
 
-// Release ends a request that is holding a guard because its owner says it is finished. The sender is told
-// the owner released it; nothing is reported as the agent's result. Returns false when no such request is active.
+// Release ends a request that is holding a guard because its owner says it is finished. The sender is told the owner
+// released it, unless the agent already reported: then the sender gets that report (a typed hop's noted as ended
+// early). Returns false when no such request is active.
 func (h *channelHub) Release(requestID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -153,6 +154,11 @@ func (h *channelHub) endLocked(requestID, reason string) {
 			reason = out
 		}
 		h.finishLocked(requestID, reason)
+		return
+	}
+	if out, ok := h.reported[requestID]; ok {
+		// A typed hop the agent already answered: the sender gets that answer (noted as ended early), not a failure.
+		h.finishLocked(requestID, typedReportForSender(out, typedEndedEarlyNote))
 		return
 	}
 	if abort, ok := h.aborted[requestID]; ok {
