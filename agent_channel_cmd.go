@@ -163,15 +163,12 @@ func (a app) agentHook(args []string) int {
 		if in.PromptID != "" {
 			a.proveTerminalPromptHook(in.SessionID)
 		}
-		_ = daemon.SubmitTypedPrompt(in.SessionID, in.Prompt, in.PromptID)
+		_ = daemon.BindTypedPromptID(in.SessionID, in.Prompt, in.PromptID)
 	case "pre-tool-use", daemon.PreToolUseHookV2:
 		if daemon.TypedHopNotStarted(in.SessionID, in.TranscriptPath) {
 			return 0 // the owner's own turn; the queued hop hasn't been submitted yet
 		}
-		// guardedRequest is what holds the guard (fail closed when the daemon can't confirm the policy); activeRequest
-		// is the hop this turn is proven to be, the only one a later-turn check may abandon.
-		guardedRequest := daemon.TypedGuardRequest(in.SessionID)
-		activeRequest := sharedHopTurn(in, guardedRequest)
+		activeRequest := daemon.TypedGuardRequest(in.SessionID)
 		if activeRequest != "" {
 			bound := daemon.TypedGuardPromptID(in.SessionID)
 			if bound != "" && in.PromptID == "" {
@@ -186,21 +183,17 @@ func (a app) agentHook(args []string) int {
 		}
 		resp, ok := daemonctl.Call(daemonctl.Request{Op: "channel-guarded", Args: map[string]string{"session": in.SessionID}})
 		if !ok || !resp.OK {
-			failClosed := activeRequest
-			if failClosed == "" && guardedRequest != "" && daemon.SharedHopJoinedTurn(in.SessionID) != "" {
-				failClosed = guardedRequest // a Shared hop guards every turn until it ends
-			}
-			if failClosed != "" {
+			if activeRequest != "" {
 				// The daemon answered "nothing guards this session" (or is down). A marker that outlives that
 				// is an orphan: clear it instead of blocking every tool call for hours.
 				age := daemon.OrphanGuardAgeDaemonDown
 				if ok {
 					age = daemon.OrphanGuardAgeDaemonUp
 				}
-				if daemon.ClearOrphanTypedGuard(in.SessionID, failClosed, age) {
+				if daemon.ClearOrphanTypedGuard(in.SessionID, activeRequest, age) {
 					return 0
 				}
-				fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guarded delivered turn cannot verify its policy; tool use is blocked until the turn ends (a stale guard clears by itself after a few minutes; the owner can also run `"+commandName+" agent release "+failClosed+"`)."))
+				fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guarded delivered turn cannot verify its policy; tool use is blocked until the turn ends (a stale guard clears by itself after a few minutes; the owner can also run `"+commandName+" agent release "+activeRequest+"`)."))
 			}
 			return 0
 		}
@@ -222,7 +215,7 @@ func (a app) agentHook(args []string) int {
 		})
 	case "stop":
 		a.proveTerminalHook(in.SessionID)
-		request := sharedHopTurn(in, daemon.TypedGuardRequest(in.SessionID))
+		request := daemon.TypedGuardRequest(in.SessionID)
 		if request != "" {
 			if bound := daemon.TypedGuardPromptID(in.SessionID); bound != "" {
 				if in.PromptID != bound {
@@ -245,37 +238,13 @@ func (a app) agentHook(args []string) int {
 		}
 		completeHookTurn(in.SessionID, request, stopHookReply(in, request), daemonctl.Call)
 	case daemon.InterruptHook:
-		// An Esc (or a permission dialog answered with Esc) ended a turn: Claude runs no Stop for it.
-		typedTurnInterrupted(in, daemonctl.Call)
+		// An Esc ended a turn (Claude runs no Stop for it). Installed now so windows started from this release already
+		// carry the hook; what an interrupt ends is decided by the guard-lease manager (design: guard-lease.md), not
+		// here: an Esc can put the prompt back into the input, so ending a typed hop on it alone is not safe.
 	case "session-end":
 		a.endTerminalSession(in.SessionID)
 	}
 	return 0
-}
-
-// sharedHopTurn returns the typed request this turn may name ("" for none). A hop whose prompt joined a turn already
-// running (Shared: no prompt id is its own, checked live on Claude Code 2.1.358) is never named by any turn: Claude
-// may run it inside that turn, after it as its own turn, merged with the owner's next queued prompt, or put it back
-// into the input on an Esc, and hooks can't tell these apart. It stays guarding every turn until it ends on its
-// report and the turn end after it, the owner's release, its window closing, or the window sitting idle with an empty
-// input (typedStuck). Its turn's text is never sent on.
-func sharedHopTurn(in hookInput, request string) string {
-	if request == "" || daemon.SharedHopJoinedTurn(in.SessionID) != "" {
-		return ""
-	}
-	return request
-}
-
-// typedTurnInterrupted is a turn end without a Stop. A typed hop the agent already reported ends with its report, as
-// at a Stop. An unreported hop whose own turn this was is not ended: an Esc can put its prompt back into the input,
-// and ending it would let that text run unguarded. It is marked interrupted and unbound instead (resubmitted, it binds
-// to the new turn; otherwise the idle rule ends it, telling the sender the turn was stopped). Anything else keeps it.
-func typedTurnInterrupted(in hookInput, call daemon.ChannelCaller) bool {
-	request := sharedHopTurn(in, daemon.TypedGuardRequest(in.SessionID))
-	if bound := daemon.TypedGuardPromptID(in.SessionID); request != "" && bound != "" && in.PromptID == bound {
-		_ = daemon.MarkTypedInterrupted(in.SessionID, request)
-	}
-	return endHookTurn(in.SessionID, "channel-turn-interrupted", map[string]string{"session": in.SessionID, "request_id": ""}, call)
 }
 
 // guardedToolUse applies the read-only policy to a tool call in a guarded turn. Anything but self-protection can be
@@ -413,22 +382,11 @@ func completeHookTurn(session, request, reply string, call daemon.ChannelCaller)
 	if request != "" && reply != "" {
 		args["reply"] = reply
 	}
-	return endHookTurn(session, "channel-turn-ended", args, call)
-}
-
-// endHookTurn tells the daemon a turn ended and drops the markers of the typed requests it ended: the one the hook
-// named, and any the agent reported during this turn (the daemon lists them).
-func endHookTurn(session, op string, args map[string]string, call daemon.ChannelCaller) bool {
-	resp, ok := call(daemonctl.Request{Op: op, Args: args})
+	resp, ok := call(daemonctl.Request{Op: "channel-turn-ended", Args: args})
 	if !ok || !resp.OK {
 		return false
 	}
-	var ended []string
-	_ = json.Unmarshal(resp.Data, &ended)
-	if args["request_id"] != "" && op == "channel-turn-ended" {
-		ended = append(ended, args["request_id"])
-	}
-	for _, request := range ended {
+	if request != "" {
 		_ = daemon.EndTypedGuard(session, request)
 	}
 	return true

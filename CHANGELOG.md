@@ -14,13 +14,12 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ### Fixed
 
-- Pressing Esc on a typed task's turn no longer leaves the window read-only for up to 24 hours. Claude Code 2.1.335 and later run an Interrupt hook for that, not Stop, and Share2Us now listens for it: the task ends once the window is idle and its prompt is not back in the input, and the sender is told the turn was stopped. If Claude put the prompt back and you send it again, it runs guarded as the same task. `s2u claude` adds the hook only when the installed Claude has it.
-- If you submit a prompt at the moment a task is typed, so Claude queues the task or runs it inside your turn, your turn's Stop or Esc no longer ends the task early (it could then run unguarded). The window stays guarded until the agent reports, the window sits idle with an empty input, or you release it.
-- A typed task the agent answered with the share2us `report` tool ends with that answer at the end of the turn that handled it, even when Claude ran it inside another turn. Before, that report could be dropped as "a later owner turn" and the sender got a failure instead.
+- A typed task the agent answered with the share2us `report` tool now sends that answer even when its turn's end was missed (a failed hook call, or an Esc) or the turn was taken for a later one. Before, the sender got a failure and the answer was dropped.
 
 ### Changed
 
-- A task typed into a Claude window asks the agent to answer with the `report` tool and the task's request id. The turn's last message is still sent when it doesn't, except for a task typed while your own turn was running: then the sender is told to ask you for the result, and no turn's text is sent.
+- A task typed into a Claude window asks the agent to answer with the `report` tool and the task's request id; the turn's last message is still sent when it doesn't. A typed task's `report` answer is checked for secrets before it leaves the device, like a turn's last message.
+- `s2u claude` adds Claude Code's Interrupt hook (Esc) when the installed Claude has it (2.1.335 and later). It records the signal for the coming guard changes and changes nothing yet.
 
 ## [20261228192429] - 2026-12-28
 

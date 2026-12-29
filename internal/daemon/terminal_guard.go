@@ -28,15 +28,6 @@ type terminalGuardRecord struct {
 	// Queued: typed while Claude was busy, so it sits in Claude's queue until the current
 	// (owner's) turn ends. Until it is submitted, that turn is not the hop's.
 	Queued bool `json:"queued,omitempty"`
-	// Shared: the hop's prompt hook carried the prompt id of a turn already running (the owner submitted a prompt
-	// just before the hop's Enter), so Claude queued the hop or took it into that turn: no turn id is the hop's
-	// (checked live on Claude Code 2.1.358, 2026-12-29). No turn is ever matched to it; it ends on its report and
-	// the turn end after it, the owner's release, its window closing, or the window idle with an empty input.
-	Shared bool `json:"shared,omitempty"`
-	// SharedWith: the prompt id of the turn a Shared hop joined.
-	SharedWith string `json:"shared_with,omitempty"`
-	// Interrupted: an Esc stopped the hop's own turn before it reported (MarkTypedInterrupted).
-	Interrupted bool `json:"interrupted,omitempty"`
 }
 
 func terminalGuardPath(session, kind string) (string, error) {
@@ -200,121 +191,17 @@ func TypedGuardRequest(session string) string {
 // Share2Us prompt. Claude carries this prompt_id through its tool hooks even
 // when internal transcript entries are appended during the turn.
 func BindTypedPromptID(session, prompt, promptID string) bool {
-	return BindTypedPromptIDAfter(session, prompt, promptID, "")
-}
-
-// BindTypedPromptIDAfter binds like BindTypedPromptID, where previous is the prompt id the session's last prompt
-// hook carried (RecordPromptSubmit). The same id again means the hop's prompt joined a turn already running: it is
-// marked Shared and never bound.
-func BindTypedPromptIDAfter(session, prompt, promptID, previous string) bool {
 	if promptID == "" {
 		return false
 	}
 	record, ok := readTerminalGuard(session, "active")
-	if !ok || record.Request == "" || record.PromptID != "" || record.Shared ||
+	if !ok || record.Request == "" || record.PromptID != "" ||
 		!strings.Contains(prompt, "[Share2Us] from device ") ||
 		!strings.Contains(prompt, ", request "+record.Request+":") {
 		return false
 	}
-	if promptID == previous {
-		record.Shared, record.SharedWith = true, promptID
-		_ = writeTerminalGuard(session, "active", record)
-		return false
-	}
-	record.PromptID, record.Interrupted = promptID, false
+	record.PromptID = promptID
 	return writeTerminalGuard(session, "active", record) == nil
-}
-
-// SubmitTypedPrompt is the prompt hook's step: it records promptID as the session's latest and binds the active hop
-// when this is its prompt (BindTypedPromptIDAfter), as one step under a per-session lock, so two prompt hooks
-// running at once (the owner's and a hop's, submitted within milliseconds) can't both read the older id.
-//
-// The two hooks may run in either order. When the hop's runs first it binds to the running turn's id; the other
-// prompt's hook then carries the same id, which shows the hop shared that turn: it is unbound and marked Shared.
-func SubmitTypedPrompt(session, prompt, promptID string) bool {
-	unlock := lockSessionPrompt(session)
-	defer unlock()
-	previous := RecordPromptSubmit(session, promptID)
-	if record, ok := readTerminalGuard(session, "active"); ok && promptID != "" && record.PromptID == promptID &&
-		!strings.Contains(prompt, ", request "+record.Request+":") {
-		record.PromptID, record.Shared, record.SharedWith, record.Interrupted = "", true, promptID, false
-		_ = writeTerminalGuard(session, "active", record)
-		return false
-	}
-	return BindTypedPromptIDAfter(session, prompt, promptID, previous)
-}
-
-// promptLockStale: a lock file older than this was left by a hook that died; it is taken over.
-const promptLockStale = 5 * time.Second
-
-// lockSessionPrompt takes the session's prompt lock (an exclusively created file, portable across systems), waiting
-// up to a few seconds. It never blocks a prompt for good: past the wait it goes on unlocked.
-func lockSessionPrompt(session string) func() {
-	path, err := terminalGuardPath(session, "promptlock")
-	if err != nil {
-		return func() {}
-	}
-	_ = os.MkdirAll(filepath.Dir(path), 0o700)
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			f.Close()
-			return func() { _ = os.Remove(path) }
-		}
-		if info, statErr := os.Stat(path); statErr == nil && time.Since(info.ModTime()) > promptLockStale {
-			_ = os.Remove(path)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return func() {}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// MarkTypedInterrupted: an Esc stopped the hop's own turn before it reported. Claude may put its prompt back into
-// the input, so the hop is not ended: it is unbound and marked Interrupted. If its text is submitted again it binds
-// to the new turn and is guarded as before; otherwise it ends once the window is idle and the input can't hold it.
-func MarkTypedInterrupted(session, request string) bool {
-	record, ok := readTerminalGuard(session, "active")
-	if !ok || record.Request != request || request == "" {
-		return false
-	}
-	record.PromptID, record.Interrupted = "", true
-	return writeTerminalGuard(session, "active", record) == nil
-}
-
-// TypedGuardInterrupted: see MarkTypedInterrupted.
-func TypedGuardInterrupted(session string) bool {
-	record, ok := readTerminalGuard(session, "active")
-	return ok && record.Interrupted && record.PromptID == ""
-}
-
-// RecordPromptSubmit keeps the prompt id of the session's latest prompt hook and returns the one before it.
-func RecordPromptSubmit(session, promptID string) (previous string) {
-	if last, ok := readTerminalGuard(session, "lastprompt"); ok {
-		previous = last.PromptID
-	}
-	if promptID != "" {
-		_ = writeTerminalGuard(session, "lastprompt", terminalGuardRecord{Session: session, PromptID: promptID})
-	}
-	return previous
-}
-
-// TypedGuardShared: the active hop joined a turn already running (see terminalGuardRecord.Shared).
-func TypedGuardShared(session string) bool {
-	record, ok := readTerminalGuard(session, "active")
-	return ok && record.Shared
-}
-
-// SharedHopJoinedTurn is the prompt id of the turn a Shared hop joined ("" when there is none).
-func SharedHopJoinedTurn(session string) string {
-	record, ok := readTerminalGuard(session, "active")
-	if !ok || !record.Shared {
-		return ""
-	}
-	return record.SharedWith
 }
 
 func TypedGuardPromptID(session string) string {

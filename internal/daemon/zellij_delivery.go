@@ -385,18 +385,17 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				if reason := rt.typedStuck(&stuck, req.ID, req.TargetSessionID, approvals.screen, approvals.screenOK); reason != "" {
 					if reported, ok := rt.hub().takeTypedReport(req.ID); ok {
 						// The agent answered it; its turn end just never reached the daemon (a failed hook call, or an
-						// Esc on a Claude without the Interrupt hook). Send the answer, not a failure.
+						// Esc). Send the answer, not a failure.
 						deps.logf("agent-bridge: typed inject %s ended with its report (%s)", req.ID, reason)
 						out = reported
 						break wait
 					}
-					text := typedStuckOutcome(reason, TypedGuardShared(req.TargetSessionID), TypedGuardInterrupted(req.TargetSessionID))
-					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, text)
+					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, reason)
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
 					_ = EndTypedGuard(req.TargetSessionID, req.ID)
 					hop.Status = "failed"
 					_ = AppendHop(hop)
-					_ = client.AgentReportResult(ctx, req.ID, "failed", text)
+					_ = client.AgentReportResult(ctx, req.ID, "failed", reason)
 					return
 				}
 			case <-ctx.Done():
@@ -786,13 +785,11 @@ func isCancelledErr(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Status == 409 && apiErr.Code == "cancelled"
 }
 
-// reportNote asks a Claude window (it has the share2us channel's report tool) to answer the request by id. The turn's
-// last message is only a fallback: a task typed while another turn runs can be taken into that turn, and then the
-// turn's last message answers the other work. A report reaches the right sender either way, and the guard ends at
-// the turn end after it (channelHub.turnEndedBy).
+// reportNote asks a Claude window (it has the share2us channel's report tool) to answer the request by id. The
+// turn's last message stays the fallback.
 func reportNote(requestID string) string {
 	return "(Share2Us: when this task is done, call the share2us `report` tool with request_id " + requestID +
-		" and your answer for the sender, even if you are working on something else in this turn. If that tool isn't available, your final reply is sent back instead. Don't ask your user to relay it.)"
+		" and your answer for the sender. If that tool isn't available, your final reply is sent back instead. Don't ask your user to relay it.)"
 }
 
 // typedPromptText is a hop typed into a Claude window: the delivered text, with the report instruction.
