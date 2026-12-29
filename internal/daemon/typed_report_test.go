@@ -23,7 +23,7 @@ func TestAbandoningAReportedHopSendsItsReport(t *testing.T) {
 	}
 	select {
 	case got := <-result:
-		if !strings.HasPrefix(got, "the answer") || !strings.Contains(got, typedEndedEarlyNote) {
+		if !strings.Contains(got, "the answer") || !strings.Contains(got, typedEndedEarlyNote) {
 			t.Fatalf("result = %q", got)
 		}
 	default:
@@ -82,7 +82,7 @@ func TestTakeTypedReport(t *testing.T) {
 	}
 	h.reportFromCaller("req-1", "the answer", 123)
 	out, ok := h.takeTypedReport("req-1")
-	if !ok || !strings.HasPrefix(out, "the answer") || !strings.Contains(out, typedEndedEarlyNote) {
+	if !ok || !strings.Contains(out, "the answer") || !strings.Contains(out, typedEndedEarlyNote) {
 		t.Fatalf("out = %q ok = %v", out, ok)
 	}
 	if active, _ := h.guarded("s1"); active {
@@ -169,7 +169,7 @@ func TestOtherEndsOfAReportedHopSendItsReport(t *testing.T) {
 			end(h)
 			select {
 			case got := <-result:
-				if !strings.HasPrefix(got, "the answer") || !strings.Contains(got, typedEndedEarlyNote) || strings.Contains(got, "before the agent reported") {
+				if !strings.Contains(got, "the answer") || !strings.Contains(got, typedEndedEarlyNote) || strings.Contains(got, "before the agent reported") {
 					t.Fatalf("result = %q", got)
 				}
 			default:
@@ -231,7 +231,9 @@ func TestRemoveGuardIfKeepsAnotherOwnersMarker(t *testing.T) {
 // A long report keeps its ended-early note through the final cap.
 func TestEndedEarlyNoteSurvivesTheCap(t *testing.T) {
 	out := typedReportForSender(strings.Repeat("a ", maxReportedResult), typedEndedEarlyNote)
-	if len(out) > maxReportedResult || !strings.Contains(capReply(out), typedEndedEarlyNote) {
-		t.Fatalf("len %d, note kept %v", len(out), strings.Contains(capReply(out), typedEndedEarlyNote))
+	// As the delivery path builds it: a denied-call prefix in front, then the final cap.
+	out = capReply(annotateDenied(out, []string{"Bash: rm -rf build"}, nil))
+	if !strings.Contains(out, typedEndedEarlyNote) {
+		t.Fatalf("note dropped: %q", out[:120])
 	}
 }
