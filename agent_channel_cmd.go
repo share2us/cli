@@ -53,6 +53,9 @@ type hookInput struct {
 	ToolUseID      string         `json:"tool_use_id"`
 	ToolInput      map[string]any `json:"tool_input"`
 	TurnID         string         `json:"turn_id"` // Codex
+	// Source and Reason: Claude's Interrupt hook (source user/session/system; reason stop/permission_denied/...).
+	Source string `json:"source"`
+	Reason string `json:"reason"`
 	// LastAssistantMessage: newer Claude Code passes the turn's final text to Stop hooks.
 	LastAssistantMessage string `json:"last_assistant_message"`
 }
@@ -96,7 +99,7 @@ var (
 // A daemon failure during a typed hop fails closed using its on-disk marker.
 func (a app) agentHook(args []string) int {
 	if len(args) != 1 {
-		fmt.Fprintf(a.stderr, "usage: %s agent hook <session-start|user-prompt-submit|pre-tool-use|stop|session-end>\n", commandName)
+		fmt.Fprintf(a.stderr, "usage: %s agent hook <session-start|user-prompt-submit|pre-tool-use|stop|interrupt|session-end>\n", commandName)
 		return 2
 	}
 	var in hookInput
@@ -234,10 +237,24 @@ func (a app) agentHook(args []string) int {
 			}
 		}
 		completeHookTurn(in.SessionID, request, stopHookReply(in, request), daemonctl.Call)
+	case daemon.InterruptHook:
+		// An Esc (or a permission dialog answered with Esc) ended a turn: Claude runs no Stop for it.
+		typedTurnInterrupted(in, daemonctl.Call)
 	case "session-end":
 		a.endTerminalSession(in.SessionID)
 	}
 	return 0
+}
+
+// typedTurnInterrupted is a turn end without a Stop. A typed hop the agent already reported ends with its report,
+// as at a Stop. An unreported hop ends (its sender told the turn was stopped) only when the interrupted turn is the
+// one its prompt started: its bound prompt id is this turn's. Anything else keeps the guard.
+func typedTurnInterrupted(in hookInput, call daemon.ChannelCaller) bool {
+	request := daemon.TypedGuardRequest(in.SessionID)
+	if bound := daemon.TypedGuardPromptID(in.SessionID); request != "" && (bound == "" || in.PromptID != bound) {
+		request = ""
+	}
+	return endHookTurn(in.SessionID, map[string]string{"session": in.SessionID, "request_id": request, "interrupted": "1"}, call)
 }
 
 // guardedToolUse applies the read-only policy to a tool call in a guarded turn. Anything but self-protection can be
@@ -375,11 +392,22 @@ func completeHookTurn(session, request, reply string, call daemon.ChannelCaller)
 	if request != "" && reply != "" {
 		args["reply"] = reply
 	}
+	return endHookTurn(session, args, call)
+}
+
+// endHookTurn tells the daemon a turn ended and drops the markers of the typed requests it ended: the one the hook
+// named, and any the agent reported during this turn (the daemon lists them).
+func endHookTurn(session string, args map[string]string, call daemon.ChannelCaller) bool {
 	resp, ok := call(daemonctl.Request{Op: "channel-turn-ended", Args: args})
 	if !ok || !resp.OK {
 		return false
 	}
-	if request != "" {
+	var ended []string
+	_ = json.Unmarshal(resp.Data, &ended)
+	if args["request_id"] != "" && args["interrupted"] == "" {
+		ended = append(ended, args["request_id"])
+	}
+	for _, request := range ended {
 		_ = daemon.EndTypedGuard(session, request)
 	}
 	return true
@@ -598,7 +626,7 @@ func (a app) claude(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail("find this program", err)
 	}
-	mcp, settings, err := daemon.WriteChannelLaunchConfig(exe)
+	mcp, settings, err := daemon.WriteChannelLaunchConfig(exe, daemon.ClaudeHasInterruptHook(ctx))
 	if err != nil {
 		return a.fail("write the channel config", err)
 	}
@@ -657,7 +685,7 @@ func (a app) channelHint(sess daemon.DiscoveredSession) {
 	fmt.Fprintln(a.stdout, "To get them in this window instead, start Claude with Share2Us next time:")
 	fmt.Fprintf(a.stdout, "  s2u claude --resume %s\n", sess.SessionID)
 	if exe, err := os.Executable(); err == nil {
-		if mcp, settings, err := daemon.WriteChannelLaunchConfig(exe); err == nil {
+		if mcp, settings, err := daemon.WriteChannelLaunchConfig(exe, daemon.ClaudeHasInterruptHook(context.Background())); err == nil {
 			fmt.Fprintln(a.stdout, "or, the same with claude itself:")
 			fmt.Fprintf(a.stdout, "  claude %s --resume %s\n", shellJoin(daemon.ClaudeChannelArgs(mcp, settings)), sess.SessionID)
 		}

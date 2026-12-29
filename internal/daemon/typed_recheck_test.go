@@ -55,7 +55,7 @@ func TestUnconfirmedPasteIsSubmittedWhenTheInputIsExactlyOurs(t *testing.T) {
 		t.Fatalf("paste=%d, want no second paste", len(z.pasted))
 	}
 	// The receiving agent must learn that its reply returns by itself (bug 2026-11-26).
-	if !strings.Contains(z.pasted[0], "request req-recheck:") || !strings.Contains(z.pasted[0], typedReplyNote) || !strings.HasSuffix(z.pasted[0], consentNote) {
+	if !strings.Contains(z.pasted[0], "request req-recheck:") || !strings.Contains(z.pasted[0], reportNote("req-recheck")) || !strings.HasSuffix(z.pasted[0], consentNote) {
 		t.Fatalf("typed text = %q", z.pasted[0])
 	}
 }

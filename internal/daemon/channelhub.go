@@ -216,8 +216,23 @@ func (h *channelHub) abandonTypedFromCaller(session, requestID string, claudePID
 	if h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, claudePID) {
 		return false
 	}
+	if h.isReported(requestID) {
+		// The agent answered it, so it ran (alone, queued, or inside another turn): a hook's guess that the turn
+		// ending is someone else's is wrong. It ends at this turn's end with its report (turnEndedForCaller).
+		return false
+	}
 	return h.abandonTyped(session, requestID)
 }
+
+func (h *channelHub) isReported(requestID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.reported[requestID]
+	return ok
+}
+
+// typedInterruptedReason is what the sender of a typed hop hears when its turn was stopped in its window.
+const typedInterruptedReason = "The turn was stopped in its window before the agent reported a result."
 
 // occupied is called with h.mu held.
 func (h *channelHub) occupied(session string) bool {
@@ -434,22 +449,44 @@ func (h *channelHub) turnEnded(session string) {
 // request before that request can complete. Channel requests still require an
 // explicit report, independently of Stop.
 func (h *channelHub) turnEndedForHook(session, requestID string, verifyTyped bool) {
-	h.turnEndedForCaller(session, requestID, verifyTyped, 0, "")
+	h.turnEndedBy(session, requestID, verifyTyped, 0, "", false)
 }
 
 // reply is the agent's last transcript message for requestID, used as that typed
 // request's result when the agent sent no channel report.
-func (h *channelHub) turnEndedForCaller(session, requestID string, verifyTyped bool, claudePID int, reply string) {
+func (h *channelHub) turnEndedForCaller(session, requestID string, verifyTyped bool, claudePID int, reply string) []string {
+	return h.turnEndedBy(session, requestID, verifyTyped, claudePID, reply, false)
+}
+
+// turnEndedBy ends what a turn end (a Stop, or an Interrupt when interrupted) completes, and returns the typed
+// requests it ended, so the hook drops their on-disk markers.
+//
+// A typed request the agent reported ends at the first turn end after its report, whatever turn the hook took it
+// for: only one main turn runs at a time, so that is the end of the turn that handled it (it may have run on its
+// own, queued behind another turn, or inside it). Turn ids can't tell these apart: a prompt typed while a turn runs
+// gets that turn's prompt_id (checked live on Claude Code 2.1.358, 2026-12-29).
+//
+// An unreported typed request ends only when the hook names it (requestID); after an interrupt its sender is told
+// the turn was stopped.
+func (h *channelHub) turnEndedBy(session, requestID string, verifyTyped bool, claudePID int, reply string, interrupted bool) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	var ended []string
 	for id := range h.active[session] {
 		if claudePID > 1 && h.activePID[id] != claudePID {
 			continue
 		}
-		if verifyTyped && !h.channel[id] && id != requestID {
+		out, reported := h.reported[id]
+		if verifyTyped && !h.channel[id] && id != requestID && !reported {
 			continue
 		}
-		out, reported := h.reported[id]
+		if !h.channel[id] {
+			ended = append(ended, id)
+			if interrupted && !reported {
+				h.endLocked(id, typedInterruptedReason)
+				continue
+			}
+		}
 		if h.channel[id] && !reported && h.orphaned[id] {
 			h.forget(id) // its task is gone from the server; the turn that ran it is over now
 			continue
@@ -467,6 +504,7 @@ func (h *channelHub) turnEndedForCaller(session, requestID string, verifyTyped b
 		h.forget(id)
 	}
 	h.saveLocked() // turns counted above
+	return ended
 }
 
 // guarded reports whether a delivered hop is in progress in session, so the
@@ -587,8 +625,9 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 			(h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, pid)) {
 			return daemonctl.Response{Err: "caller does not own this request"}, true
 		}
-		h.turnEndedForCaller(session, req.Args["request_id"], true, pid, req.Args["reply"])
-		return daemonctl.Response{OK: true}, true
+		ended := h.turnEndedBy(session, req.Args["request_id"], true, pid, req.Args["reply"], req.Args["interrupted"] == "1")
+		b, _ := json.Marshal(ended)
+		return daemonctl.Response{OK: true, Data: b}, true
 	case "channel-abandon-typed":
 		pid := callerPID(req.Args["session"])
 		if pid <= 1 {

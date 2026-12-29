@@ -147,7 +147,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		}
 		return false
 	}
-	visible := deliveredPromptText(req, senderName, prompt)
+	visible := typedPromptText(req, senderName, prompt)
 	if visible, safe = safeTerminalText(visible); !safe {
 		rt.hub().withdraw(req.TargetSessionID, req.ID)
 		_ = EndTypedGuard(req.TargetSessionID, req.ID)
@@ -778,9 +778,31 @@ func isCancelledErr(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Status == 409 && apiErr.Code == "cancelled"
 }
 
+// reportNote asks a Claude window (it has the share2us channel's report tool) to answer the request by id. The turn's
+// last message is only a fallback: a task typed while another turn runs can be taken into that turn, and then the
+// turn's last message answers the other work. A report reaches the right sender either way, and the guard ends at
+// the turn end after it (channelHub.turnEndedBy).
+func reportNote(requestID string) string {
+	return "(Share2Us: when this task is done, call the share2us `report` tool with request_id " + requestID +
+		" and your answer for the sender, even if you are working on something else in this turn. If that tool isn't available, your final reply is sent back instead. Don't ask your user to relay it.)"
+}
+
+// typedPromptText is a hop typed into a Claude window: the delivered text, with the report instruction.
+func typedPromptText(req clicore.AgentRequest, senderName, prompt string) string {
+	return deliveredText(req, senderName, prompt, reportNote(req.ID))
+}
+
 // deliveredPromptText is a hop as the receiving session sees it: the header the guard hooks
 // recognise (request id), then the prompt and the reply instruction.
 func deliveredPromptText(req clicore.AgentRequest, senderName, prompt string) string {
+	note := ""
+	if !strings.Contains(prompt, "returns your final message to them automatically") {
+		note = typedReplyNote // an older sender didn't add its own reply instruction
+	}
+	return deliveredText(req, senderName, prompt, note)
+}
+
+func deliveredText(req clicore.AgentRequest, senderName, prompt, note string) string {
 	sender := req.SenderDeviceID
 	if name := strings.TrimSpace(senderName); name != "" {
 		sender = fmt.Sprintf("%q (%s)", name, req.SenderDeviceID)
@@ -789,8 +811,8 @@ func deliveredPromptText(req clicore.AgentRequest, senderName, prompt string) st
 		}
 	}
 	visible := fmt.Sprintf("[Share2Us] from device %s, request %s:\n\n%s", sender, req.ID, prompt)
-	if !strings.Contains(prompt, "returns your final message to them automatically") {
-		visible += "\n\n" + typedReplyNote // an older sender didn't add its own reply instruction
+	if note != "" {
+		visible += "\n\n" + note
 	}
 	return visible + "\n\n" + consentNote
 }
