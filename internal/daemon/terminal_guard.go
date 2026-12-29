@@ -33,6 +33,8 @@ type terminalGuardRecord struct {
 	// (checked live on Claude Code 2.1.358, 2026-12-29). No Stop or Interrupt is matched to it; it ends on its
 	// report and the turn end after it, or when the window sits idle without it (typedStuck).
 	Shared bool `json:"shared,omitempty"`
+	// SharedWith: the prompt id of the turn a Shared hop joined.
+	SharedWith string `json:"shared_with,omitempty"`
 }
 
 func terminalGuardPath(session, kind string) (string, error) {
@@ -144,10 +146,6 @@ func EndTerminalSession(session string, pid int) {
 	if pid <= 1 {
 		return
 	}
-	// The last prompt id only compares prompts within one run; a resumed session starts new turns.
-	if path, err := terminalGuardPath(session, "lastprompt"); err == nil {
-		_ = os.Remove(path)
-	}
 	for _, kind := range []string{"proof", "active"} {
 		record, ok := readTerminalGuard(session, kind)
 		if !ok || record.PID != pid {
@@ -217,7 +215,7 @@ func BindTypedPromptIDAfter(session, prompt, promptID, previous string) bool {
 		return false
 	}
 	if promptID == previous {
-		record.Shared = true
+		record.Shared, record.SharedWith = true, promptID
 		_ = writeTerminalGuard(session, "active", record)
 		return false
 	}
@@ -236,10 +234,43 @@ func RecordPromptSubmit(session, promptID string) (previous string) {
 	return previous
 }
 
-// TypedGuardShared: the active hop joined a turn already running (see terminalGuardRecord.Shared).
+// TypedGuardShared: the active hop joined a turn already running (see terminalGuardRecord.Shared) and its own turn
+// is not known yet.
 func TypedGuardShared(session string) bool {
 	record, ok := readTerminalGuard(session, "active")
-	return ok && record.Shared
+	return ok && record.Shared && record.PromptID == ""
+}
+
+// SharedHopTurn says what a turn with promptID is to a Shared hop.
+type SharedHopTurn int
+
+const (
+	SharedNotApplicable SharedHopTurn = iota // no Shared hop, or no prompt id
+	SharedJoinedTurn                         // the turn the hop joined: it may run inside it or queued after it
+	SharedOwnTurn                            // a turn no prompt hook announced: the queued hop running as its own turn (now bound)
+	SharedAbsorbed                           // a later turn the owner started: the hop was taken into the joined turn
+)
+
+// ClassifySharedHopTurn: Claude runs a prompt queued during a turn either inside that turn or as its own turn with a
+// new prompt id for which no UserPromptSubmit fires (live, Claude Code 2.1.358). So after the joined turn, a turn
+// whose id no prompt hook announced is the hop's own (it is bound to it here), and a turn the owner started with a
+// prompt (the last announced id) means the hop already ran inside the joined turn.
+func ClassifySharedHopTurn(session, promptID string) SharedHopTurn {
+	record, ok := readTerminalGuard(session, "active")
+	if !ok || !record.Shared || record.PromptID != "" || promptID == "" {
+		return SharedNotApplicable
+	}
+	if promptID == record.SharedWith {
+		return SharedJoinedTurn
+	}
+	if last, ok := readTerminalGuard(session, "lastprompt"); ok && last.PromptID == promptID {
+		return SharedAbsorbed
+	}
+	record.PromptID = promptID
+	if writeTerminalGuard(session, "active", record) != nil {
+		return SharedJoinedTurn // can't record it: keep the guard and name nothing
+	}
+	return SharedOwnTurn
 }
 
 func TypedGuardPromptID(session string) string {

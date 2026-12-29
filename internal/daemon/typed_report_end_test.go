@@ -121,6 +121,7 @@ func TestTurnEndedOpListsEndedTypedHops(t *testing.T) {
 
 func TestChannelLaunchConfigInterruptHookOnlyWhenSupported(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	paths := map[string]bool{}
 	for _, interrupt := range []bool{true, false} {
 		_, settings, err := WriteChannelLaunchConfig("/opt/s2u/share2us", interrupt)
 		if err != nil {
@@ -133,10 +134,14 @@ func TestChannelLaunchConfigInterruptHookOnlyWhenSupported(t *testing.T) {
 		if err := json.Unmarshal(b, &s); err != nil {
 			t.Fatal(err)
 		}
+		paths[settings] = true
 		hook, ok := s.Hooks["Interrupt"]
 		if ok != interrupt || (ok && !strings.Contains(string(hook), "agent hook interrupt")) {
 			t.Fatalf("interrupt=%v: settings = %s", interrupt, b)
 		}
+	}
+	if len(paths) != 2 {
+		t.Fatal("both variants share one settings file: a launch without the hook would strip it from running windows")
 	}
 }
 
@@ -246,5 +251,59 @@ func TestTurnInterruptedOp(t *testing.T) {
 	case <-aborted:
 	default:
 		t.Fatal("interrupt did not end the named hop")
+	}
+}
+
+// A Shared hop's turns, told apart with hook inputs only: the turn it joined keeps it unnamed; a turn no prompt hook
+// announced is its own queued turn (bound to it); a later turn the owner started means it ran inside the joined turn.
+func TestClassifySharedHopTurn(t *testing.T) {
+	setup := func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		RecordPromptSubmit("s1", "P1")
+		if err := BeginTypedGuard("s1", "req-1", 123); err != nil {
+			t.Fatal(err)
+		}
+		BindTypedPromptIDAfter("s1", "[Share2Us] from device d, request req-1:\n\nwork", "P1", RecordPromptSubmit("s1", "P1"))
+	}
+	t.Run("joined turn", func(t *testing.T) {
+		setup(t)
+		if got := ClassifySharedHopTurn("s1", "P1"); got != SharedJoinedTurn || !TypedGuardShared("s1") {
+			t.Fatalf("got %v", got)
+		}
+	})
+	t.Run("its own queued turn", func(t *testing.T) {
+		setup(t)
+		if got := ClassifySharedHopTurn("s1", "Q-unannounced"); got != SharedOwnTurn {
+			t.Fatalf("got %v", got)
+		}
+		if TypedGuardPromptID("s1") != "Q-unannounced" || TypedGuardShared("s1") {
+			t.Fatal("own turn not bound")
+		}
+	})
+	t.Run("absorbed: a later owner turn", func(t *testing.T) {
+		setup(t)
+		RecordPromptSubmit("s1", "P2")
+		if got := ClassifySharedHopTurn("s1", "P2"); got != SharedAbsorbed || TypedGuardPromptID("s1") != "" {
+			t.Fatalf("got %v", got)
+		}
+	})
+	t.Run("not shared", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		BeginTypedGuard("s1", "req-1", 123)
+		if got := ClassifySharedHopTurn("s1", "X"); got != SharedNotApplicable {
+			t.Fatalf("got %v", got)
+		}
+	})
+}
+
+func TestTypedStuckOutcome(t *testing.T) {
+	if st, text := typedStuckOutcome(typedIdleNeverStarted, true); st != "done" || text != AbsorbedHopReply {
+		t.Fatalf("shared idle hop: %s %q", st, text)
+	}
+	if st, text := typedStuckOutcome(typedIdleNeverStarted, false); st != "failed" || text != typedIdleNeverStarted {
+		t.Fatalf("plain idle hop: %s %q", st, text)
+	}
+	if st, _ := typedStuckOutcome("The Claude window for this session closed before the turn finished.", true); st != "failed" {
+		t.Fatal("a closed window is a failure even for a shared hop")
 	}
 }

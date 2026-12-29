@@ -120,3 +120,46 @@ func TestPromptHookMarksAHopJoiningARunningTurn(t *testing.T) {
 		t.Fatalf("the owner's Esc named the shared hop %q", named)
 	}
 }
+
+// A Shared hop in a later turn the owner started ran inside the turn it joined: it ends with the absorbed note
+// (never the owner's turn text), so the owner's own turn is not guarded for it.
+func TestSharedHopEndsAbsorbedInALaterOwnerTurn(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	daemon.RecordPromptSubmit("session-1", "P1")
+	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	daemon.BindTypedPromptIDAfter("session-1", "[Share2Us] from device test, request request-1:\n\nwork", "P1", daemon.RecordPromptSubmit("session-1", "P1"))
+	daemon.RecordPromptSubmit("session-1", "P2")
+	var sent daemonctl.Request
+	got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "P2"}, "request-1", func(req daemonctl.Request) (daemonctl.Response, bool) {
+		sent = req
+		return daemonctl.Response{OK: true}, true
+	})
+	if got != "" || sent.Op != "channel-turn-ended" || sent.Args["request_id"] != "request-1" || sent.Args["reply"] != daemon.AbsorbedHopReply {
+		t.Fatalf("got %q sent %+v", got, sent)
+	}
+	if daemon.TypedGuardRequest("session-1") != "" {
+		t.Fatal("marker kept after the absorbed hop ended")
+	}
+}
+
+// In its own queued turn (an id no prompt hook announced) a Shared hop is named, so its Stop sends its reply.
+func TestSharedHopIsNamedInItsOwnTurn(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	daemon.RecordPromptSubmit("session-1", "P1")
+	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	daemon.BindTypedPromptIDAfter("session-1", "[Share2Us] from device test, request request-1:\n\nwork", "P1", daemon.RecordPromptSubmit("session-1", "P1"))
+	never := func(req daemonctl.Request) (daemonctl.Response, bool) {
+		t.Fatalf("unexpected call %+v", req)
+		return daemonctl.Response{}, false
+	}
+	if got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "P1"}, "request-1", never); got != "" {
+		t.Fatalf("the joined turn named the hop: %q", got)
+	}
+	if got := sharedHopTurn(hookInput{SessionID: "session-1", PromptID: "Q"}, "request-1", never); got != "request-1" {
+		t.Fatalf("its own turn did not name it: %q", got)
+	}
+}

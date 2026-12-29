@@ -383,12 +383,13 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				}
 				approvals.check(ctx, rt, client, req, pane)
 				if reason := rt.typedStuck(&stuck, req.ID, req.TargetSessionID, approvals.screen, approvals.screenOK); reason != "" {
-					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, reason)
+					status, text := typedStuckOutcome(reason, TypedGuardShared(req.TargetSessionID))
+					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, text)
 					rt.hub().withdraw(req.TargetSessionID, req.ID)
 					_ = EndTypedGuard(req.TargetSessionID, req.ID)
-					hop.Status = "failed"
+					hop.Status = status
 					_ = AppendHop(hop)
-					_ = client.AgentReportResult(ctx, req.ID, "failed", reason)
+					_ = client.AgentReportResult(ctx, req.ID, status, text)
 					return
 				}
 			case <-ctx.Done():

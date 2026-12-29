@@ -348,7 +348,13 @@ func WriteChannelLaunchConfig(exe string, interrupt bool) (mcpPath, settingsPath
 		settings["hooks"].(map[string]any)["Interrupt"] = []any{map[string]any{"hooks": []any{
 			map[string]any{"type": "command", "command": claudeHookCommand(exe, InterruptHook)}}}}
 	}
-	mcpPath, settingsPath = filepath.Join(dir, "mcp.json"), filepath.Join(dir, "settings.json")
+	// One file per variant: running windows read the file they were started with, so a later launch whose version
+	// probe failed (slow, or Claude mid-update) never takes the Interrupt hook away from them.
+	settingsName := "settings.json"
+	if interrupt {
+		settingsName = "settings-interrupt.json"
+	}
+	mcpPath, settingsPath = filepath.Join(dir, "mcp.json"), filepath.Join(dir, settingsName)
 	for path, v := range map[string]any{mcpPath: mcp, settingsPath: settings} {
 		b, _ := json.MarshalIndent(v, "", "  ")
 		if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
