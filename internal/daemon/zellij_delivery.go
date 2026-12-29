@@ -404,8 +404,9 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				approvals.check(ctx, rt, client, req, pane)
 				if reason := rt.typedStuck(&stuck, req.ID, req.TargetSessionID, approvals.screen, approvals.screenOK); reason != "" {
 					if reported, ok := rt.hub().takeTypedReport(req.ID); ok {
-						// The agent answered it; its turn end just never reached the daemon (a failed hook call, or an
-						// Esc). Send the answer, not a failure.
+						// The agent answered it, but its turn end never reached the daemon (a failed hook call, or a
+						// window that is gone or unreadable). Send the answer, not a failure. An Esc on a bound turn is
+						// not detected here yet: that is the guard-lease manager's job (guard-lease.md, slice 2).
 						deps.logf("agent-bridge: typed inject %s ended with its report (%s)", req.ID, reason)
 						out = reported
 						break wait
