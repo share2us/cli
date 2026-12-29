@@ -351,6 +351,7 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 		approvals := approvalWatch{}
 		stuck := typedStuckWatch{}
 		var out string
+		keepGuard := false
 	wait:
 		for {
 			select {
@@ -372,7 +373,9 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 					break wait
 				}
 				if reported, ok := rt.hub().takeTypedReport(req.ID); ok {
-					out = reported
+					// The turn may still be running: the answer goes out, but the typed-guard marker stays (as it
+					// did for a timed-out hop) until the turn's end or the orphan sweep removes it.
+					out, keepGuard = reported, true
 					break wait
 				}
 				rt.hub().withdraw(req.TargetSessionID, req.ID)
@@ -425,7 +428,9 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 			out = capReply(out)
 		}
 		_ = client.AgentReportResult(ctx, req.ID, "done", out)
-		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		if !keepGuard {
+			_ = EndTypedGuard(req.TargetSessionID, req.ID)
+		}
 	}()
 }
 
@@ -536,7 +541,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		started, emptyReads, goneReads := time.Now(), 0, 0
 		// finishDone sends the hop's answer: its turn ended (submitted by Share2Us below, or by the owner), or the
 		// agent had already reported it when the attempt was about to be given up.
-		finishDone := func(out string) {
+		finishDone := func(out string, keepGuard bool) {
 			hop := HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
 				Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "typed", Status: "done", Prompt: shown}
 			if waited > 0 {
@@ -551,7 +556,9 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				out = capReply(out)
 			}
 			_ = client.AgentReportResult(ctx, req.ID, "done", out)
-			_ = EndTypedGuard(req.TargetSessionID, req.ID)
+			if !keepGuard {
+				_ = EndTypedGuard(req.TargetSessionID, req.ID)
+			}
 		}
 		// backToWait releases this attempt and returns the prompt to the ordinary wait/retry path. A hop the agent
 		// already reported ran: it ends with that report instead (typing it again would run the task twice).
@@ -561,7 +568,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 					rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft) // the input is the owner's again
 					draft = setAside{}
 				}
-				finishDone(out)
+				finishDone(out, false)
 				return
 			}
 			rt.hub().withdraw(req.TargetSessionID, req.ID)
@@ -605,7 +612,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				return
 			case out := <-result:
 				// The turn ended (submitted by Share2Us below, or by the owner).
-				finishDone(out)
+				finishDone(out, false)
 				return
 			case <-timer.C:
 				if len(result) > 0 {
@@ -681,7 +688,7 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 				}
 				if time.Now().After(deadline) {
 					if out, ok := rt.hub().takeTypedReport(req.ID); ok {
-						finishDone(out)
+						finishDone(out, true) // the turn may still run: the marker stays, as for a timed-out hop
 						return
 					}
 					rt.hub().withdraw(req.TargetSessionID, req.ID)

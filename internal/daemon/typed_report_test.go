@@ -227,3 +227,11 @@ func TestRemoveGuardIfKeepsAnotherOwnersMarker(t *testing.T) {
 		t.Fatalf("marker = %q, want removed by its own process", got)
 	}
 }
+
+// A long report keeps its ended-early note through the final cap.
+func TestEndedEarlyNoteSurvivesTheCap(t *testing.T) {
+	out := typedReportForSender(strings.Repeat("a ", maxReportedResult), typedEndedEarlyNote)
+	if len(out) > maxReportedResult || !strings.Contains(capReply(out), typedEndedEarlyNote) {
+		t.Fatalf("len %d, note kept %v", len(out), strings.Contains(capReply(out), typedEndedEarlyNote))
+	}
+}

@@ -249,7 +249,9 @@ func (h *channelHub) takeTypedReport(requestID string) (string, bool) {
 func typedReportForSender(out, ended string) string {
 	out = replyForSender(out)
 	if ended != "" {
-		out += "\n\n(Share2Us: " + ended + " This is the answer the agent reported before that.)"
+		// Cut to leave room for the note, so a later cap of the whole result never drops it.
+		note := "\n\n(Share2Us: " + ended + " This is the answer the agent reported before that.)"
+		out = capTo(out, maxReportedResult-len(note)) + note
 	}
 	return out
 }
