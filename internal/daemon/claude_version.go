@@ -23,7 +23,11 @@ var InterruptHookMinVersion = [3]int{2, 1, 335}
 func ClaudeHasInterruptHook(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "claude", "--version").Output()
+	cmd := exec.CommandContext(ctx, "claude", "--version")
+	// On Windows `claude` is often an npm .cmd shim: the timeout kills cmd.exe, but its node child can keep the
+	// output pipe open. WaitDelay stops waiting for that pipe, so a stalled Claude can't hang `s2u claude`.
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
 	return err == nil && versionAtLeast(string(out), InterruptHookMinVersion)
 }
 

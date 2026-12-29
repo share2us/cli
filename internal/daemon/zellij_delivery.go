@@ -557,6 +557,10 @@ func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient,
 		// already reported ran: it ends with that report instead (typing it again would run the task twice).
 		backToWait := func(putBack bool) {
 			if out, ok := rt.hub().takeTypedReport(req.ID); ok {
+				if putBack && draft.text != "" && u.allowEnter {
+					rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft) // the input is the owner's again
+					draft = setAside{}
+				}
 				finishDone(out)
 				return
 			}

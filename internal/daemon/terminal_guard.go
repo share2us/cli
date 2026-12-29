@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -211,17 +213,30 @@ func TypedGuardPromptID(session string) string {
 	return record.PromptID
 }
 
-// EndTypedGuard only removes the marker for the request that owned it.
+// EndTypedGuard only removes the marker for the request that owned it. On Windows a remove can fail while another
+// handle reads the marker (a sharing violation); it is retried, re-checking the owner each time, so a marker a new
+// request wrote meanwhile is never removed.
 func EndTypedGuard(session, request string) error {
-	record, ok := readTerminalGuard(session, "active")
-	if !ok || record.Request != request || request == "" {
+	if request == "" {
 		return nil
 	}
 	path, err := terminalGuardPath(session, "active")
 	if err != nil {
 		return err
 	}
-	return removeRetry(path)
+	for i := 0; ; i++ {
+		if record, ok := readTerminalGuard(session, "active"); !ok || record.Request != request {
+			return nil
+		}
+		err = os.Remove(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if runtime.GOOS != "windows" || i >= 20 {
+			return err
+		}
+		time.Sleep(time.Duration(5+i*5) * time.Millisecond)
+	}
 }
 
 // TranscriptRequestState distinguishes the delivered turn from a later owner
