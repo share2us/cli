@@ -31,6 +31,9 @@ func typedRuntime(t *testing.T, screens ...string) (*Runtime, *fakeZellij, strin
 	runtime := rt()
 	runtime.zellij = z
 	runtime.processPane = func(int) *ZellijPane { return &ZellijPane{Session: "stale-name", Pane: "4"} }
+	// A delivery's hold goroutine can outlive its test (the test cancels it but does not wait): wait for it, so it
+	// never reads a setting the next test changes (a data race under -race).
+	t.Cleanup(func() { waitIdle(t, runtime) })
 	if err := ProveTerminalHook("win-1", 123, pane); err != nil {
 		t.Fatal(err)
 	}
