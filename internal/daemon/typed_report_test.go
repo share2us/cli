@@ -23,7 +23,7 @@ func TestAbandoningAReportedHopSendsItsReport(t *testing.T) {
 	}
 	select {
 	case got := <-result:
-		if got != "the answer" {
+		if !strings.HasPrefix(got, "the answer") || !strings.Contains(got, typedEndedEarlyNote) {
 			t.Fatalf("result = %q", got)
 		}
 	default:
@@ -82,7 +82,7 @@ func TestTakeTypedReport(t *testing.T) {
 	}
 	h.reportFromCaller("req-1", "the answer", 123)
 	out, ok := h.takeTypedReport("req-1")
-	if !ok || out != "the answer" {
+	if !ok || !strings.HasPrefix(out, "the answer") || !strings.Contains(out, typedEndedEarlyNote) {
 		t.Fatalf("out = %q ok = %v", out, ok)
 	}
 	if active, _ := h.guarded("s1"); active {
@@ -147,5 +147,53 @@ func TestTypedPromptAsksForAReportByRequestID(t *testing.T) {
 	got := typedPromptText(req, "", "check nginx\n\nWhen you're done ... returns your final message to them automatically ...")
 	if !strings.Contains(got, "`report` tool with request_id req-9") || !strings.HasSuffix(got, consentNote) {
 		t.Fatalf("typed prompt = %q", got)
+	}
+}
+
+// Every other way a typed hop ends (owner release, Force send, its session ending or restarting) sends the answer the
+// agent already reported, noted as ended early, not a failure.
+func TestOtherEndsOfAReportedHopSendItsReport(t *testing.T) {
+	for name, end := range map[string]func(h *channelHub){
+		"release":    func(h *channelHub) { h.Release("req-1") },
+		"force send": func(h *channelHub) { h.abandonAllTyped("s1") },
+		"session ended": func(h *channelHub) {
+			h.mu.Lock()
+			h.endLocked("req-1", "The Claude session ended before the agent reported a result for the request.")
+			h.mu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newChannelHub()
+			result, aborted, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
+			h.reportFromCaller("req-1", "the answer", 123)
+			end(h)
+			select {
+			case got := <-result:
+				if !strings.HasPrefix(got, "the answer") || !strings.Contains(got, typedEndedEarlyNote) || strings.Contains(got, "before the agent reported") {
+					t.Fatalf("result = %q", got)
+				}
+			default:
+				t.Fatal("no result")
+			}
+			select {
+			case <-aborted:
+				t.Fatal("failed instead of sending the report")
+			default:
+			}
+			if active, _ := h.guarded("s1"); active {
+				t.Fatal("still guarded")
+			}
+		})
+	}
+}
+
+// Its own turn's Stop sends a report as is, with no note.
+func TestReportAtItsOwnStopHasNoNote(t *testing.T) {
+	h := newChannelHub()
+	result, _, _ := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "req-1"}, 123)
+	h.reportFromCaller("req-1", "the answer", 123)
+	h.turnEndedForCaller("s1", "req-1", true, 123, "last message")
+	if got := <-result; got != "the answer" {
+		t.Fatalf("result = %q", got)
 	}
 }

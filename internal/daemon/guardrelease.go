@@ -155,6 +155,11 @@ func (h *channelHub) endLocked(requestID, reason string) {
 		h.finishLocked(requestID, reason)
 		return
 	}
+	if out, ok := h.reported[requestID]; ok {
+		// A typed hop the agent already answered: the sender gets that answer (noted as ended early), not a failure.
+		h.finishLocked(requestID, typedReportForSender(out, typedEndedEarlyNote))
+		return
+	}
 	if abort, ok := h.aborted[requestID]; ok {
 		h.endReason[requestID] = reason
 		close(abort)

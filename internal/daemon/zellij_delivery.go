@@ -367,6 +367,10 @@ func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, de
 				_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
 				return
 			case <-deadline.C:
+				if reported, ok := rt.hub().takeTypedReport(req.ID); ok {
+					out = reported
+					break wait
+				}
 				rt.hub().withdraw(req.TargetSessionID, req.ID)
 				hop.Status = "failed"
 				_ = AppendHop(hop)

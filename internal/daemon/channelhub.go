@@ -205,6 +205,12 @@ func (h *channelHub) abandonTyped(session, requestID string) bool {
 	if h.owner[requestID] != session || h.channel[requestID] {
 		return true // idempotent after daemon restart or an earlier abandonment
 	}
+	if out, ok := h.reported[requestID]; ok {
+		// The agent answered it before its turn was found to be over: the sender gets that answer, not a failure.
+		// The guard ends exactly as for an abandon.
+		h.finishLocked(requestID, typedReportForSender(out, typedEndedEarlyNote))
+		return true
+	}
 	if abort, ok := h.aborted[requestID]; ok {
 		close(abort)
 	}
@@ -212,20 +218,14 @@ func (h *channelHub) abandonTyped(session, requestID string) bool {
 	return true
 }
 
+// typedEndedEarlyNote goes with a report sent for a typed hop whose turn ended without its own Stop: the report may
+// not be the agent's last word.
+const typedEndedEarlyNote = "The turn in that window ended before Share2Us saw it finish."
+
 func (h *channelHub) abandonTypedFromCaller(session, requestID string, claudePID int) bool {
 	if h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, claudePID) {
 		return false
 	}
-	h.mu.Lock()
-	out, reported := h.reported[requestID]
-	if reported && !h.channel[requestID] {
-		// The agent answered it before its turn was found to be over: the sender gets that answer, not a failure.
-		// The guard ends exactly as for an abandon.
-		h.finishLocked(requestID, typedReportForSender(out))
-		h.mu.Unlock()
-		return true
-	}
-	h.mu.Unlock()
 	return h.abandonTyped(session, requestID)
 }
 
@@ -238,15 +238,20 @@ func (h *channelHub) takeTypedReport(requestID string) (string, bool) {
 	if !reported || h.channel[requestID] {
 		return "", false
 	}
-	out = annotateDenied(typedReportForSender(out), h.denied[requestID], h.awaiting[requestID])
+	out = annotateDenied(typedReportForSender(out, typedEndedEarlyNote), h.denied[requestID], h.awaiting[requestID])
 	h.forget(requestID)
 	return out, true
 }
 
 // typedReportForSender: a typed window is asked to answer with the report tool, so the answer is scanned like a
-// transcript reply before it leaves the device (a hit withholds it whole).
-func typedReportForSender(out string) string {
-	return replyForSender(out)
+// transcript reply before it leaves the device (a hit withholds it whole). ended, when set, says the hop ended some
+// other way than its own turn's Stop, so the report may not be the agent's last word.
+func typedReportForSender(out, ended string) string {
+	out = replyForSender(out)
+	if ended != "" {
+		out += "\n\n(Share2Us: " + ended + " This is the answer the agent reported before that.)"
+	}
+	return out
 }
 
 // occupied is called with h.mu held.
@@ -491,7 +496,7 @@ func (h *channelHub) turnEndedForCaller(session, requestID string, verifyTyped b
 		if !reported && id == requestID && reply != "" {
 			out = replyForSender(reply)
 		} else if reported && !h.channel[id] {
-			out = typedReportForSender(out)
+			out = typedReportForSender(out, "")
 		}
 		if r, ok := h.result[id]; ok {
 			r <- annotateDenied(out, h.denied[id], h.awaiting[id])

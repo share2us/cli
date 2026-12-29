@@ -14,7 +14,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ### Fixed
 
-- A typed task the agent answered with the share2us `report` tool now sends that answer even when its turn's end was missed (a failed hook call, or an Esc) or the turn was taken for a later one. Before, the sender got a failure and the answer was dropped.
+- A typed task the agent answered with the share2us `report` tool now sends that answer, with a note that the turn ended early, when the task ends any other way than its own turn finishing: its turn was taken for a later one, you released it, Force send replaced it, its session ended, or it ran out of time. Before, the sender got a failure and the answer was dropped.
 
 ### Changed
 
