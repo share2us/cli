@@ -960,7 +960,8 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 			}
 			// git short options that run a program: `git grep -O<pager>` (any subcommand: elsewhere -O only names an
 			// order file), and -u (--upload-pack) on the subcommands that fetch.
-			if prog == "git" && (gitShortPager.MatchString(tok) || gitFetching[gitSub] && gitShortUpload.MatchString(tok)) {
+			// A cluster holding c (`git clone -qc core.sshCommand=x`) is --config there; a bare -c is refused above.
+			if prog == "git" && (gitShortPager.MatchString(tok) || gitFetching[gitSub] && (gitShortUpload.MatchString(tok) || gitShortConfig.MatchString(tok))) {
 				return false
 			}
 		}
@@ -1125,6 +1126,7 @@ var goBuildOptions = []string{
 var (
 	gitShortPager  = regexp.MustCompile(`^-[A-Za-z0-9]*O`)
 	gitShortUpload = regexp.MustCompile(`^-[A-Za-z0-9]*u`)
+	gitShortConfig = regexp.MustCompile(`^-[A-Za-z0-9]*c`)
 	// gitFetching: subcommands whose -u is --upload-pack (or that fetch, where a -u is refused to be safe).
 	gitFetching = map[string]bool{"clone": true, "fetch": true, "pull": true, "ls-remote": true, "archive": true}
 	// gitGlobalWithValue: git's global options that take the next word as their value.

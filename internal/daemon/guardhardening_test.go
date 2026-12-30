@@ -364,3 +364,29 @@ func TestGrantPrefixRoundFive(t *testing.T) {
 		}
 	}
 }
+
+// A short-option cluster holding -c (clone's --config) can set core.sshCommand; so can --config or a prefix of it.
+func TestGitClusteredConfigOption(t *testing.T) {
+	cases := []struct {
+		pattern, text string
+		want          bool
+	}{
+		{"git clone ", "git clone -qc core.sshCommand=/tmp/x repo", false},
+		{"git clone ", "git clone -vqccore.sshCommand=/tmp/x repo", false},
+		{"git fetch ", "git fetch -qc x=y origin", false},
+		{"git pull ", "git pull -vc x=y", false},
+		{"git ls-remote ", "git ls-remote -qc x=y origin", false},
+		{"git archive ", "git archive -vc x=y HEAD", false},
+		{"git -C repo ", "git -C repo clone -qc core.sshCommand=/tmp/x repo", false},
+		{"git clone ", "git clone --config core.sshCommand=/tmp/x repo", false},
+		{"git clone ", "git clone --conf=core.sshCommand=/tmp/x repo", false},
+		{"git clone ", "git clone --co core.sshCommand=/tmp/x repo", false},
+		{"git clone ", "git clone -q --depth 1 repo", true},
+		{"git log ", "git log -nc 3", true}, // log's -c is a diff format, not config
+	}
+	for _, c := range cases {
+		if got := grantPrefixCovers("Bash", c.pattern, c.text); got != c.want {
+			t.Errorf("%q covers %q = %v, want %v", c.pattern, c.text, got, c.want)
+		}
+	}
+}
