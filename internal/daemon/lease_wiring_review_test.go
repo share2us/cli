@@ -150,7 +150,10 @@ func TestLeaseReview_PasteIsBoundedInsidePasteTimeout(t *testing.T) {
 		t.Fatal("the paste ran past its bound")
 	}
 	r.rt.leases().flush()
-	if l := leaseOf(r.rt, "req-a"); l.State != lease.Typed || !l.Unverified || r.z.enters() != 0 {
+	// Bounded, and never entered. The input is still empty after the settle, so since round 3 the paste counts as
+	// never landed (pending, to be typed again) rather than unconfirmed.
+	if l := leaseOf(r.rt, "req-a"); l.State == lease.Ended || r.z.enters() != 0 ||
+		!((l.State == lease.Typed && l.Unverified) || (l.State == lease.Pending && !l.PasteSent)) {
 		t.Fatalf("lease = %+v, enters %d", l, r.z.enters())
 	}
 }

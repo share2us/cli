@@ -18,6 +18,115 @@ type channelCallerVerifier struct {
 	known    map[int]verifiedCaller
 	discover func(context.Context) (map[int]DiscoveredSession, error)
 	parent   func(int) (int, error)
+
+	// sessions: the last discovery (every running Claude process and its session), reused for callerCacheLifetime.
+	// Hook callers are resolved from it against an ancestry captured while they were connected (callerChain).
+	sessions   map[int]DiscoveredSession
+	sessionsAt time.Time
+}
+
+// chainLink is one process in a hook caller's ancestry, with its start time when the OS gives one.
+type chainLink struct {
+	pid        int
+	start      uint64
+	startKnown bool
+}
+
+// chain captures a caller's ancestry (the caller first) while it is still connected: only parent lookups and start
+// times, no process listing, so it is cheap enough for the reply path. A short-lived hook process may exit right
+// after the reply; its ancestry is what later proves which Claude process it ran in.
+func (v *channelCallerVerifier) chain(peerPID int) []chainLink {
+	parent := v.parent
+	if parent == nil {
+		parent = parentPID
+	}
+	var links []chainLink
+	for pid, i := peerPID, 0; pid > 1 && i < maxAncestry; i++ {
+		start, known := processStartTime(pid)
+		links = append(links, chainLink{pid: pid, start: start, startKnown: known})
+		next, err := parent(pid)
+		if err != nil || next == pid {
+			break
+		}
+		pid = next
+	}
+	return links
+}
+
+// cachedChainPID resolves a captured ancestry from the last discovery while that is fresh: decided is false when
+// there is none (the caller then resolves it with chainSessionPID, off the reply path).
+func (v *channelCallerVerifier) cachedChainPID(links []chainLink, session string) (pid int, decided bool) {
+	v.mu.Lock()
+	sessions, fresh := v.sessions, time.Since(v.sessionsAt) < callerCacheLifetime
+	v.mu.Unlock()
+	if !fresh || sessions == nil {
+		return 0, false
+	}
+	return matchChain(links, sessions, session), true
+}
+
+// chainSessionPID resolves a captured ancestry, discovering the running Claude processes when the last discovery is
+// stale (slow: never on a reply path). Zero is a denial.
+func (v *channelCallerVerifier) chainSessionPID(links []chainLink, session string) int {
+	if pid, ok := v.cachedChainPID(links, session); ok {
+		return pid
+	}
+	sessions, err := v.refreshSessions()
+	if err != nil {
+		return 0
+	}
+	return matchChain(links, sessions, session)
+}
+
+// refreshSessions runs a discovery and keeps it for the cached resolutions (warmed by the lease sweep while typed
+// tasks are open, so a hook's caller is usually resolved before its reply).
+func (v *channelCallerVerifier) refreshSessions() (map[int]DiscoveredSession, error) {
+	discover := v.discover
+	if discover == nil {
+		discover = discoverClaudeDefault
+	}
+	sessions, err := discover(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	v.sessions, v.sessionsAt = sessions, time.Now()
+	v.mu.Unlock()
+	return sessions, nil
+}
+
+// warm refreshes the discovery when it is older than half its lifetime.
+func (v *channelCallerVerifier) warm() {
+	v.mu.Lock()
+	stale := time.Since(v.sessionsAt) >= callerCacheLifetime/2
+	v.mu.Unlock()
+	if stale {
+		_, _ = v.refreshSessions()
+	}
+}
+
+// matchChain is the NEAREST agent process in the ancestry (a nested session never claims its parent's): its pid
+// when it is a Claude process of session whose start time is still the one captured (the pid was not reused).
+func matchChain(links []chainLink, sessions map[int]DiscoveredSession, session string) int {
+	for _, l := range links {
+		s, ok := sessions[l.pid]
+		if !ok {
+			s, ok = codexSessionOf(l.pid)
+		}
+		if !ok {
+			continue
+		}
+		if s.Tool != "claude" || s.SessionID != session || l.pid <= 1 {
+			return 0
+		}
+		if l.startKnown {
+			if now, known := processStartTime(l.pid); known && now != l.start {
+				return 0
+			}
+		}
+		return l.pid
+	}
+	return 0
 }
 
 type verifiedCaller struct {
@@ -30,6 +139,10 @@ type verifiedCaller struct {
 const callerCacheLifetime = 10 * time.Second
 const callerMissLifetime = 500 * time.Millisecond
 const maxCallerCacheEntries = 1024
+
+// discoverClaudeDefault lists the running Claude processes for the cached hook-caller resolutions (a variable so the
+// tests never run the machine's real claude).
+var discoverClaudeDefault = discoverClaudeProcesses
 
 func discoverClaudeProcesses(ctx context.Context) (map[int]DiscoveredSession, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)

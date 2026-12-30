@@ -873,18 +873,27 @@ func (m *Manager) ProcessGone(win string, pid int, procStart int64) []Effect {
 }
 
 // Unreadable: the caller could no longer find or read the window (its pane is gone or unreachable for several
-// sweeps in a row) while its process may live on. Every open lease there ends as if ended early (a held report goes
-// out with the note; anything else fails with ReasonWindowUnreadable), each with one final status, so the window's
-// guard does not hold the owner's turns for hours on a window nobody can see. An in-flight paste keeps its lock until
-// its result.
+// sweeps in a row) while its process lives on. Only leases that never started a turn of their own end: pending, or
+// typed and never owned, with no report (as the old typed-stuck rule ended only prompts no turn had bound). They fail
+// with ReasonWindowUnreadable, one final status each. An owned or reported lease may still be running its turn, so
+// it keeps the guard while its process lives (the stale-release ask covers a window nobody can see). An in-flight
+// paste keeps its lock until its result.
 func (m *Manager) Unreadable(win string) []Effect {
 	var effs []Effect
 	m.holdPumps++
 	for _, l := range m.inWindow(win) {
+		if !neverStarted(l) {
+			continue
+		}
 		effs = m.endEarly(l, ReasonWindowUnreadable, effs)
 	}
 	m.holdPumps--
 	return effs
+}
+
+// neverStarted: the lease has no turn of its own and no report (pending, or typed and never owned).
+func neverStarted(l *Lease) bool {
+	return (l.State == Pending || l.State == Typed) && l.OwnedPromptID == "" && !l.HasReport
 }
 
 // Release: rows 29 to 31 (manual or an approved release ask), per lease.
@@ -1043,6 +1052,11 @@ func (m *Manager) PasteSkipped(req string) []Effect {
 	l, ok := m.leases[req]
 	if !ok || !l.PasteInFlight {
 		return nil
+	}
+	if l.candidate != "" {
+		// A turn already started with this task's prompt (the owner pressed Enter on it): it was typed after all.
+		// Never typed again: it is an unconfirmed paste.
+		return m.PasteResult(req, false)
 	}
 	l.PasteInFlight = false
 	l.PasteSent = false

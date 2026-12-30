@@ -127,15 +127,49 @@ func TestLease_TurnNamesTheRunningTurn(t *testing.T) {
 // An unreadable window ends its leases, each with one final status: a held report with the note, the rest failed.
 func TestLease_UnreadableEndsTheWindowsLeases(t *testing.T) {
 	h := newHarness(t)
-	h.reported("A")
 	h.typedBusy("B")
 	effs := h.do(h.m.Unreadable(W))
-	wantOneFinal(t, effs, "A", StatusDone, true)
 	if f := wantOneFinal(t, effs, "B", StatusFailed, false); f.Reason != ReasonWindowUnreadable {
 		t.Fatalf("reason = %q", f.Reason)
 	}
 	h.wantGuard(W, false)
 	if effs := h.do(h.m.Unreadable(W)); len(effs) != 0 {
 		t.Fatalf("second pass: %+v", effs)
+	}
+}
+
+// An owned or reported lease may still be running its turn: an unreadable window never ends it while its process
+// lives, and the guard stays. Only the never-started lease beside it ends.
+func TestLease_UnreadableKeepsStartedLeases(t *testing.T) {
+	for _, setup := range []func(*harness){
+		func(h *harness) { h.owned("A") },
+		func(h *harness) { h.reported("A") },
+	} {
+		h := newHarness(t)
+		setup(h)
+		h.typedBusy("B")
+		effs := h.do(h.m.Unreadable(W))
+		wantOneFinal(t, effs, "B", StatusFailed, false)
+		if l, _ := h.m.Get("A"); l.State == Ended {
+			t.Fatalf("a started lease ended: %+v", l)
+		}
+		h.wantGuard(W, true)
+	}
+}
+
+// A paste the caller reports as not landed, whose prompt nonetheless started a turn (its UserPromptSubmit came while
+// the paste was in flight): it was typed after all, so it is never pasted again.
+func TestLease_PasteSkippedAfterItsTurnStartedIsNeverRetyped(t *testing.T) {
+	h := newHarness(t)
+	h.pendingInFlight("A")
+	h.do(h.m.UserPromptSubmit(W, "P1", "Share2Us task, request_id A: do it", false))
+	h.do(h.m.PasteSkipped("A"))
+	l, _ := h.m.Get("A")
+	if !l.PasteSent || l.State == Pending {
+		t.Fatalf("A = %+v", l)
+	}
+	h.adv(PasteRetryAfter)
+	if effs := h.do(h.m.Screen(W, false, false)); pastesOf(effs, "A") != 0 {
+		t.Fatalf("pasted again: %+v", effs)
 	}
 }

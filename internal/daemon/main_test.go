@@ -4,6 +4,8 @@
 package daemon
 
 import (
+	"context"
+	"errors"
 	"os"
 	"runtime"
 	"strings"
@@ -34,6 +36,10 @@ func TestMain(m *testing.M) {
 	}
 	// The tests use made-up Claude process ids; the real liveness check has its own test (TestProcessAliveSeesARealExit).
 	setProcHooks(func(int) bool { return true }, nil)
+	// Never the machine's real `claude agents` listing (the lease sweep keeps the caller discovery warm).
+	discoverClaudeDefault = func(context.Context) (map[int]DiscoveredSession, error) {
+		return nil, errors.New("no discovery in tests")
+	}
 	run = func(name string, args ...string) error {
 		serviceCallsMu.Lock()
 		serviceCalls = append(serviceCalls, name+" "+strings.Join(args, " "))

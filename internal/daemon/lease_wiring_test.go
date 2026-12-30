@@ -464,8 +464,16 @@ func TestLeaseWiring_CancelOwnedSoleLease_EscOnce(t *testing.T) {
 func TestLeaseWiring_UnconfirmedPaste_NeverRetyped(t *testing.T) {
 	r := newLeaseRig(t)
 	var tries int
-	r.z.pasteErrs, r.z.pasteErrLost = 5, true // every paste reports an error and never lands
-	r.z.onPasteErr = func() { tries++ }
+	// Every paste reports an error, and the input then holds more than our text (the owner typed beside it): it
+	// may have landed, so it is unconfirmed and never typed again. (A paste that provably never landed is typed
+	// again: TestLeaseReview3_ErroredPasteThatNeverLandedIsTypedAgain.)
+	r.z.pasteErrs = 5
+	r.z.onPasteErr = func() {
+		tries++
+		r.z.mu.Lock()
+		r.z.live.text = "owner words "
+		r.z.mu.Unlock()
+	}
 	r.deliver("req-a")
 	if got := r.c.of("req-a", "waiting"); len(got) == 0 || !strings.Contains(got[len(got)-1], "could not be confirmed") {
 		t.Fatalf("waiting = %q", got)

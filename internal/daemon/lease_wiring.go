@@ -525,8 +525,9 @@ func (t *typedLeases) userPrompt(win, promptID, prompt string) {
 	t.fire(func(m *lease.Manager) []lease.Effect { return m.UserPromptSubmit(win, promptID, prompt, false) })
 }
 
-// hookEvent applies one window hook in the event worker, after the reply: the caller's Claude process is resolved
-// (pid and start time, which can take a process listing) and the event touches only that process's window.
+// hookEvent applies one window hook in the event worker, after the reply. callerPID was bound on the reply path
+// (hookCaller): the caller's ancestry is captured there, while the short-lived hook process still exists, and resolved
+// from the last discovery when that is fresh. The event touches only that Claude process's window.
 func (t *typedLeases) hookEvent(session string, callerPID func() int, apply func(win string)) {
 	t.post(func() {
 		win, ok := t.callerWindow(session, callerPID())
@@ -629,6 +630,9 @@ func (t *typedLeases) sweep(ctx context.Context) {
 		t.fire(func(m *lease.Manager) []lease.Effect { m.Prune(); return m.Stale() })
 		return
 	}
+	// Typed tasks are open, so their windows' hooks will call: keep the Claude process discovery fresh, so those
+	// hooks' callers are resolved before the reply.
+	t.rt.channelCaller.warm()
 	byWin := map[string][]lease.Lease{}
 	var wins []string
 	for _, l := range open {
@@ -1205,6 +1209,18 @@ func (rt *Runtime) leaseControl(req daemonctl.Request) (daemonctl.Response, bool
 		}
 		return rt.channelCaller.sessionPID(req.PeerPID, session)
 	}
+	// hookCaller is for the events applied after the reply: the hook process may be gone by then, so its ancestry
+	// (parents and start times, cheap) is captured now, and resolved now too when the last discovery is fresh.
+	hookCaller := func(session string) func() int {
+		if session == "" {
+			return func() int { return 0 }
+		}
+		links := rt.channelCaller.chain(req.PeerPID)
+		if pid, ok := rt.channelCaller.cachedChainPID(links, session); ok {
+			return func() int { return pid }
+		}
+		return func() int { return rt.channelCaller.chainSessionPID(links, session) }
+	}
 	switch req.Op {
 	case "lease-hook":
 		session := req.Args["session"]
@@ -1231,7 +1247,7 @@ func (rt *Runtime) leaseControl(req daemonctl.Request) (daemonctl.Response, bool
 		default:
 			return daemonctl.Response{Err: "unknown lease event"}, true
 		}
-		t.hookEvent(session, func() int { return callerPID(session) }, apply)
+		t.hookEvent(session, hookCaller(session), apply)
 		return daemonctl.Response{OK: true}, true
 	case "channel-report":
 		id := req.Args["request_id"]
@@ -1255,7 +1271,7 @@ func (rt *Runtime) leaseControl(req daemonctl.Request) (daemonctl.Response, bool
 			return daemonctl.Response{}, false
 		}
 		if id := req.Args["prompt_id"]; id != "" {
-			t.hookEvent(session, func() int { return callerPID(session) }, func(win string) { t.preToolUse(win, id) })
+			t.hookEvent(session, hookCaller(session), func(win string) { t.preToolUse(win, id) })
 		}
 		// The hub still drops its own dead requests and may hold a channel request beside the leases.
 		resp, _ := rt.hub().channelControl(req, rt.channelCaller.sessionPID)
@@ -1270,7 +1286,7 @@ func (rt *Runtime) leaseControl(req daemonctl.Request) (daemonctl.Response, bool
 		session := req.Args["session"]
 		if t.openIn(session) > 0 {
 			promptID, what, approval := req.Args["prompt_id"], req.Args["what"], req.Args["approval"]
-			t.hookEvent(session, func() int { return callerPID(session) }, func(win string) { t.recordDenied(win, promptID, what, approval) })
+			t.hookEvent(session, hookCaller(session), func(win string) { t.recordDenied(win, promptID, what, approval) })
 		}
 		return daemonctl.Response{}, false // the hub records it for its own requests too
 	}

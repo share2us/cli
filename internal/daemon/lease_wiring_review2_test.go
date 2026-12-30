@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -142,7 +143,8 @@ func TestLeaseReview2_NotStartedLeaseRefundsItsSlot(t *testing.T) {
 }
 
 // 4. A window whose pane cannot be found or read for typedDumpFailures sweeps in a row while its process lives ends
-// its leases, each with one final status.
+// its never-started leases, each with one final status. A reported or owned lease may still be running its turn: it
+// keeps the guard (round 3).
 func TestLeaseReview2_UnreadableWindowEndsItsLeases(t *testing.T) {
 	r := newLeaseRig(t)
 	r.busy(true)
@@ -162,12 +164,33 @@ func TestLeaseReview2_UnreadableWindowEndsItsLeases(t *testing.T) {
 	if got := r.c.of("req-b", "failed"); len(got) != 1 || !strings.Contains(got[0], "can no longer be read") {
 		t.Fatalf("req-b failed = %q", got)
 	}
-	if got := r.c.of("req-a", "done"); len(got) != 1 || !strings.Contains(got[0], lease.EndedEarlyNote) {
-		t.Fatalf("req-a done = %q", got)
+	for i := 0; i < 2*typedDumpFailures; i++ {
+		r.sweep(0)
 	}
-	r.sweep(0)
-	if r.guarded() || r.c.finals("req-a") != 1 || r.c.finals("req-b") != 1 {
-		t.Fatal("guard kept, or a second final status")
+	if r.c.finals("req-b") != 1 {
+		t.Fatal("a second final status")
+	}
+	if r.state("req-a") == lease.Ended || r.c.finals("req-a") != 0 || !r.guarded() {
+		t.Fatalf("the reported lease ended (state %s) or lost the guard", r.state("req-a"))
+	}
+}
+
+// 4c. An owned lease (its turn may still run) is never ended by an unreadable window while its process lives.
+func TestLeaseReview3_UnreadableWindowKeepsAnOwnedLease(t *testing.T) {
+	r := newLeaseRig(t)
+	r.deliver("req-a")
+	r.ups("p1", taskPrompt("req-a"))
+	if r.state("req-a") != lease.Owned {
+		t.Fatalf("setup: state = %s", r.state("req-a"))
+	}
+	r.z.mu.Lock()
+	r.z.sessionsErr = errors.New("zellij: no session")
+	r.z.mu.Unlock()
+	for i := 0; i < 3*typedDumpFailures; i++ {
+		r.sweep(0)
+	}
+	if r.state("req-a") != lease.Owned || r.c.finals("req-a") != 0 || !r.guarded() {
+		t.Fatalf("state %s, finals %d, guarded %v", r.state("req-a"), r.c.finals("req-a"), r.guarded())
 	}
 }
 
@@ -329,5 +352,81 @@ func TestLeaseReview2_LeaseInAnotherProcessWindowDropsTheHandOver(t *testing.T) 
 	}
 	if l := leaseOf(rt2, "req-p"); l.State != lease.Pending || l.Window != leaseWin("win-1", otherPID) {
 		t.Fatalf("the other window's lease changed: %+v", l)
+	}
+}
+
+// --- PR #223 review round 3 ---
+
+// 3. A paste that errors and provably never lands (the same idle Claude pane shows an empty input after the settle)
+// typed nothing: the owner's draft goes back at once and the lease types the task again later, entered once.
+func TestLeaseReview3_ErroredPasteThatNeverLandedIsTypedAgain(t *testing.T) {
+	r := newLeaseRig(t)
+	old := pasteErrSettle
+	pasteErrSettle = 50 * time.Millisecond
+	t.Cleanup(func() { pasteErrSettle = old })
+	var lost int
+	r.z.pasteErrs, r.z.pasteErrLost = 1, true // the first paste reports an error and never lands
+	r.z.onPasteErr = func() { lost++ }
+	r.staleDraftNow("my half-written draft")
+	r.handOver(r.rt, "req-a")
+	if l := leaseOf(r.rt, "req-a"); l.State != lease.Pending || l.PasteSent {
+		t.Fatalf("after the lost paste: %+v", l)
+	}
+	if got := r.inputText(); got != "my half-written draft" {
+		t.Fatalf("input = %q, want the owner's draft back", got)
+	}
+	if r.z.enters() != 0 || len(r.c.of("req-a", "running")) != 0 {
+		t.Fatal("entered a paste that never landed")
+	}
+	time.Sleep(lease.PasteRetryAfter + 100*time.Millisecond)
+	for i := 0; i < 20 && r.z.enters() == 0; i++ {
+		r.sweep(20 * time.Millisecond)
+	}
+	if r.z.enters() != 1 || lost != 1 || r.pastes("request req-a:") != 1 {
+		t.Fatalf("enters %d, lost pastes %d, landed pastes %d", r.z.enters(), lost, r.pastes("request req-a:"))
+	}
+	if got := r.inputText(); got != "my half-written draft" {
+		t.Fatalf("input = %q, want the draft back after the task", got)
+	}
+}
+
+// 1. The `s2u agent hook` process exits right after its reply, before the event worker runs: its parent can no
+// longer be looked up then. The caller was resolved (or its ancestry captured) on the reply path, so the event still
+// reaches its window: with a fresh discovery, and with none (resolved in the worker from the captured ancestry).
+func TestLeaseReview3_HookCallerThatExitsAfterTheReply(t *testing.T) {
+	for _, warm := range []bool{true, false} {
+		r := newLeaseRig(t)
+		r.deliver("req-a")
+		rt := r.rt
+		var gone atomic.Bool
+		rt.channelCaller.parent = func(pid int) (int, error) {
+			if gone.Load() {
+				return 0, errors.New("no such process")
+			}
+			if pid == rigPeer {
+				return rigPID, nil
+			}
+			return 1, nil
+		}
+		rt.channelCaller.mu.Lock()
+		rt.channelCaller.known, rt.channelCaller.sessions, rt.channelCaller.sessionsAt = nil, nil, time.Time{}
+		rt.channelCaller.mu.Unlock()
+		if warm {
+			rt.channelCaller.warm()
+		}
+		tl := rt.leases()
+		release := make(chan struct{})
+		tl.post(func() { <-release }) // the worker is busy: the event is applied only after the hook has exited
+		resp := rt.control()(daemonctl.Request{PeerPID: rigPeer, Op: "lease-hook",
+			Args: map[string]string{"event": "user-prompt-submit", "session": "win-1", "prompt_id": "p1", "prompt": taskPrompt("req-a")}})
+		if !resp.OK {
+			t.Fatalf("warm=%v: refused: %+v", warm, resp)
+		}
+		gone.Store(true)
+		close(release)
+		tl.flush()
+		if got := r.state("req-a"); got != lease.Owned {
+			t.Fatalf("warm=%v: state = %s, want owned (the hook's event was dropped)", warm, got)
+		}
 	}
 }

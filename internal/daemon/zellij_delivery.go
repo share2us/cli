@@ -287,6 +287,16 @@ func (rt *Runtime) pasteTask(ctx context.Context, z zellijDriver, pane resolvedZ
 	}
 	started := time.Now()
 	if (err != nil || !waitForPastedClaudeInput(ctx, z, pane, visible)) && !recheckOurInput(ctx, z, pane, visible, settle) {
+		if err != nil && pasteNeverLanded(ctx, z, pane, current) {
+			// The paste errored and, after the whole settle time, the same Claude pane is idle with a provably empty
+			// input: nothing landed, so nothing was typed. The owner's draft goes back and the lease may type the
+			// task again later. Text that may have landed stays unconfirmed (never typed twice).
+			deps.logf("agent-bridge: paste for %s errored and never landed; it will be typed again", req.ID)
+			if stash.text != "" {
+				rt.putBackDraft(ctx, z, pane, req, stash)
+			}
+			return pasteNotTyped
+		}
 		keepDraft()
 		return pasteUnconfirmed
 	}
@@ -335,6 +345,23 @@ func (rt *Runtime) pasteTask(ctx context.Context, z zellijDriver, pane resolvedZ
 		rt.putBackDraft(ctx, z, pane, req, stash)
 	}
 	return pasteConfirmed
+}
+
+// pasteNeverLanded: after an errored paste's settle time, the pane is still the same Claude, idle (no turn running or
+// queued, no dialog) with an empty input. Then the text did not land and no one submitted it.
+func pasteNeverLanded(ctx context.Context, z zellijDriver, pane resolvedZellijPane, current func() (resolvedZellijPane, error)) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if cur, err := current(); err != nil || cur != pane {
+		return false
+	}
+	screen, err := z.Dump(ctx, pane.Session, pane.Pane)
+	if err != nil {
+		return false
+	}
+	st := parseClaudeScreen(screen)
+	return pasteableInput(screen) && !st.Busy && !turnRunning(screen) && !queuedPrompts(screen)
 }
 
 // recheckOurInput re-reads the input a few times after a paste that could not be confirmed at once (Claude can take a
