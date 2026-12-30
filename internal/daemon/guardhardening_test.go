@@ -140,7 +140,7 @@ func TestBroadGrantPrefixIsRefused(t *testing.T) {
 			t.Errorf("BroadGrantPrefix(%q) allowed a prefix that names no program", p)
 		}
 	}
-	for _, p := range []string{"FOO=1 make test"} {
+	for _, p := range []string{"LANG=C make test", "LC_ALL=C sort "} {
 		if why := BroadGrantPrefix(p); why != "" {
 			t.Errorf("BroadGrantPrefix(%q) = %q, want allowed", p, why)
 		}
@@ -402,7 +402,7 @@ func TestGrantPrefixRoundSix(t *testing.T) {
 			t.Errorf("BroadGrantPrefix(%q) allowed", p)
 		}
 	}
-	for _, p := range []string{"ls ", "go test ", "bash scripts/deploy.sh", "FOO=1 make test", "git log "} {
+	for _, p := range []string{"ls ", "go test ", "bash scripts/deploy.sh", "LANG=C make test", "git log "} {
 		if why := BroadGrantPrefix(p); why != "" {
 			t.Errorf("BroadGrantPrefix(%q) refused: %s", p, why)
 		}
@@ -495,5 +495,119 @@ func TestGrantPrefixRoundSeven(t *testing.T) {
 	}
 	if !grantPrefixCovers("Bash", "go test ", "go test -c ./pkg") {
 		t.Error("go test -c (compile only) is no longer covered")
+	}
+}
+
+// Review round 9: structural rules.
+func TestGrantPrefixRoundNine(t *testing.T) {
+	// A. a private path anywhere after the prefix (a word, or an option's value) is never covered.
+	for _, text := range []string{"cat ~/.ssh/id_rsa", "cat ~/.bash_history", "cat .env", "cat config/.env", "cat prod.env",
+		"cat id_rsa", "cat keys/server.pem", "cat tls.key", "cat a.p12", "cat b.pfx", "cat vault.kdbx", "cat ceph.keyring",
+		"cat aws-credentials.txt", "cat app.secret", "cat x.secrets", "cat /etc/shadow", "cat /etc/ssl/private/k",
+		"cat ~/.aws/config", "cat .aws/credentials", "cat ~", "cat ~root/x", "cat /proc/1/environ", "cat /home/u",
+		"cat -rn x /", "cat /home"} {
+		if grantPrefixCovers("Bash", "cat ", text) {
+			t.Errorf("cat grant covered %q", text)
+		}
+	}
+	for _, text := range []string{"grep -rn --file=.env x .", "rg --ignore-file=/home/u/.ssh/config x", "sort --files0-from=id_rsa"} {
+		pattern := strings.Fields(text)[0] + " "
+		if grantPrefixCovers("Bash", pattern, text) {
+			t.Errorf("%q covered %q (a private path as an option value)", pattern, text)
+		}
+	}
+	// the shell joins the prefix's last word with the next one
+	if grantPrefixCovers("Bash", "cat ~/", "cat ~/.ssh/id_rsa") || grantPrefixCovers("Bash", "cat src/", "cat src/.env") {
+		t.Error("a prefix ending in a folder covered a private path below it")
+	}
+	for _, text := range []string{"cat src/main.go", "cat ./README.md", "grep -rn foo .", "head -n 5 src/a.go", "cat ../x/y.go", "cat /etc/hosts",
+		"cat /var/log/syslog", `grep -rn 'a\.b' src`, "ls ./..."} {
+		pattern := strings.Fields(text)[0] + " "
+		want := !strings.Contains(text, "../")
+		if got := grantPrefixCovers("Bash", pattern, text); got != want {
+			t.Errorf("%q covers %q = %v, want %v", pattern, text, got, want)
+		}
+	}
+	// a grant's exact text is still covered
+	if !grantPrefixCovers("Bash", "cat ~/.ssh/config", "cat ~/.ssh/config") {
+		t.Error("exact text no longer covered")
+	}
+	// non-Bash path grants: never a private name or dot-segment below the granted folder
+	for _, c := range []struct{ tool, pattern, text string }{
+		{"Read", "Read /srv/app/", "Read /srv/app/.env"},
+		{"Read", "Read /srv/app/", "Read /srv/app/config/.git/config"},
+		{"Read", "Read /srv/app/", "Read /srv/app/tls/server.key"},
+		{"Read", "Read /srv/app/", "Read /srv/app/x/credentials.json"},
+		{"Grep", "Grep /srv/app/", "Grep /srv/app/.aws"},
+		{"Edit", "Edit /proj/", "Edit /proj/.github/workflows/ci.yml"},
+		{"Write", "Write /proj/", "Write /proj/deploy.pem"},
+	} {
+		if grantPrefixCovers(c.tool, c.pattern, c.text) {
+			t.Errorf("%q covered %q", c.pattern, c.text)
+		}
+	}
+	if !grantPrefixCovers("Read", "Read /srv/app/", "Read /srv/app/src/main.go") || !grantPrefixCovers("Read", "Read /srv/app/.env", "Read /srv/app/.env") {
+		t.Error("a normal or exact path grant is no longer covered")
+	}
+	// B. leading assignments: only a few harmless names, values without / or -.
+	for _, p := range []string{"LD_PRELOAD=/tmp/x.so ls ", "GIT_EXTERNAL_DIFF=x git diff ", "GOFLAGS=-toolexec=x go test ",
+		"BASH_ENV=x bash scripts/a.sh", "FOO=1 make test", "LANG=../x ls ", "TZ=-1 date", "LC_ALL=a/b sort ", "LANG=C$x ls ",
+		"TERM=-x ls ", "TZ=America/New_York date"} {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("BroadGrantPrefix(%q) allowed an environment assignment", p)
+		}
+	}
+	for _, p := range []string{"LANG=C ls ", "LC_ALL=C sort ", "TZ=UTC date", "NO_COLOR=1 go test ", "TERM=dumb git log ", "COLUMNS=200 ls ",
+		"LANG=en_US.UTF-8 ls ", "LC_ALL=de_DE.UTF-8@euro sort ", "NO_COLOR= ls ", "TERM=xterm-256color ls "} {
+		if why := BroadGrantPrefix(p); why != "" {
+			t.Errorf("BroadGrantPrefix(%q) refused: %s", p, why)
+		}
+	}
+	// C. sed, awk, perl and ruby scripts can run commands or write files: exact only.
+	for _, p := range []string{"sed -n ", "sed s/a/b/ ", "awk {print} ", "gawk -F: ", "mawk x", "perl script.pl", "ruby script.rb"} {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("BroadGrantPrefix(%q) allowed", p)
+		}
+	}
+	// E/F. more options that run programs or write files.
+	for _, c := range []struct{ pattern, text string }{
+		{"git difftool ", "git difftool --extcmd=/tmp/x"},
+		{"git difftool ", "git difftool -x /tmp/x"},
+		{"git difftool ", "git difftool -yx/tmp/x"},
+		{"git rebase ", "git rebase -x /tmp/x main"},
+		{"git rebase ", "git rebase --exec /tmp/x main"},
+		{"git format-patch ", "git format-patch -o /tmp/out HEAD~1"},
+		{"git format-patch ", "git format-patch --output-directory /tmp/out HEAD~1"},
+		{"iconv ", "iconv -f utf8 -t ascii -o /tmp/x in.txt"},
+		{"pandoc ", "pandoc in.md -o /tmp/x.html"},
+		{"gcc ", "gcc -o /tmp/x a.c"},
+		{"cc ", "cc a.c -o/tmp/x"},
+		{"clang ", "clang -o x a.c"},
+		{"g++ ", "g++ -o x a.cc"},
+		{"c++ ", "c++ -o x a.cc"},
+		{"openssl x509 ", "openssl x509 -in c.pem -out /tmp/x"},
+		{"openssl x509 ", "openssl x509 -in c.crt --out=/tmp/x"},
+		{"journalctl ", "journalctl --vacuum-size=1K"},
+		{"journalctl ", "journalctl --vacuum-time=1s"},
+		{"journalctl ", "journalctl --rotate"},
+		{"journalctl ", "journalctl --flush"},
+		{"journalctl ", "journalctl --setup-keys"},
+		{"journalctl ", "journalctl --relinquish-var"},
+		{"ss ", "ss -K dst 1.2.3.4"},
+		{"ss ", "ss -tK"},
+		{"ss ", "ss --kill"},
+		{"kubectl get ", "kubectl get pods --kubeconfig=/tmp/k"},
+	} {
+		if grantPrefixCovers("Bash", c.pattern, c.text) {
+			t.Errorf("%q covered %q", c.pattern, c.text)
+		}
+	}
+	for _, c := range []struct{ pattern, text string }{
+		{"git rebase ", "git rebase main"}, {"journalctl ", "journalctl -u nginx -n 50"}, {"ss ", "ss -tlnp"},
+		{"openssl x509 ", "openssl x509 -in c.crt -noout -text"}, {"gcc ", "gcc -O2 -c a.c"},
+	} {
+		if !grantPrefixCovers("Bash", c.pattern, c.text) {
+			t.Errorf("%q no longer covers %q", c.pattern, c.text)
+		}
 	}
 }

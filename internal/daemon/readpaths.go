@@ -33,14 +33,15 @@ func readableBy(cwd string, readDirs []string, path string) bool {
 }
 
 // sensitiveDirs: folders (anywhere in a path) that hold keys, tokens or Share2Us's own state. A read folder never
-// opens them up.
+// opens them up. These lists (and the prefixes and name patterns in sensitiveReadPath) are best-effort: they name the
+// usual places secrets live, not every place; the owner's read folders should still be narrow.
 var sensitiveDirs = map[string]bool{
 	".ssh": true, ".gnupg": true, ".aws": true, ".azure": true, ".kube": true, ".docker": true, ".password-store": true,
 	"gcloud": true, "share2us": true, ".terraform.d": true, "keyrings": true, "credentials": true, "secrets": true,
 	"appdata": true, // Windows: app tokens and browser profiles
 }
 
-// sensitiveFiles: file names that hold secrets wherever they are.
+// sensitiveFiles: file names that hold secrets wherever they are (best-effort, see sensitiveDirs).
 var sensitiveFiles = map[string]bool{
 	"shadow": true, "shadow-": true, "gshadow": true, "gshadow-": true, "sudoers": true, ".netrc": true,
 	".git-credentials": true, ".pgpass": true, ".my.cnf": true, "credentials": true, "credentials.json": true,
@@ -48,7 +49,30 @@ var sensitiveFiles = map[string]bool{
 	"secrets.yml": true, "secrets.json": true, "token": true, ".npmrc": true, ".pypirc": true, "debian.cnf": true,
 	"opasswd": true, "chap-secrets": true, "pap-secrets": true, "tailscaled.state": true, ".htpasswd": true, "htpasswd": true,
 	"sasl_passwd": true, "sasl_passwd.db": true, "master.passwd": true, "spwd.db": true, "pwd.db": true,
-	"rclone.conf": true, "initial_root_password": true, "gitlab-secrets.json": true,
+	"rclone.conf": true, "initial_root_password": true, "gitlab-secrets.json": true, "passwd.client": true,
+	"rsyncd.secrets": true, "cifs-credentials": true, "ldap.secret": true, "pam_ldap.secret": true,
+}
+
+// privateName: a file or folder name (lower case) shaped like a key, a certificate's key, a password store, an env
+// file or a credentials file, wherever it is: id_rsa*, *.pem, *.key, *.p12, *.pfx, *.kdbx, *.keyring, *.env,
+// *.secret(s), and any name holding "credentials". Best-effort, like the lists above.
+func privateName(name string) bool {
+	for _, p := range []string{"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"} {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	for _, s := range []string{".pem", ".key", ".p12", ".pfx", ".kdbx", ".keyring", ".env", ".secret", ".secrets"} {
+		if strings.HasSuffix(name, s) {
+			return true
+		}
+	}
+	return strings.Contains(name, "credentials")
+}
+
+// dotSegment: a dotfile or dot-folder name (`.ssh`, `.env`), not `.` or `..`.
+func dotSegment(name string) bool {
+	return strings.HasPrefix(name, ".") && strings.Trim(name, ".") != ""
 }
 
 // shadowCopy: the password databases and their backup copies (shadow.bak, shadow.old, gshadow-, shadow~).
@@ -73,7 +97,7 @@ func sensitiveReadPath(p string) bool {
 		"/etc/letsencrypt", "/etc/kubernetes", "/etc/rancher", "/var/lib/rancher", "/var/lib/kubelet", "/var/backups",
 		"/etc/docker", "/var/lib/postgresql", "/var/lib/mysql", "/var/lib/tailscale", "/etc/pki", "/etc/cloudflared",
 		"/var/lib/acme", "/etc/ppp", "/dev", "/var/lib/samba/private", "/etc/openvpn", "/etc/pve/priv", "/etc/gitlab",
-		"/var/lib/redis"} {
+		"/var/lib/redis", "/etc/wpa_supplicant"} {
 		prefix = strings.ToLower(prefix)
 		for _, cand := range []string{slash, trimmed} {
 			if cand == prefix || strings.HasPrefix(cand, prefix+"/") {
@@ -85,7 +109,7 @@ func sensitiveReadPath(p string) bool {
 	// every user's home and in service users' homes elsewhere (/var/lib/jenkins/.config/gh): refused anywhere outside
 	// the project. The project's own dot-folders never reach here (readableBy allows the project first).
 	for _, part := range strings.Split(trimmed, "/") {
-		if strings.HasPrefix(part, ".") && part != "." && part != ".." {
+		if dotSegment(part) {
 			return true
 		}
 	}
@@ -101,6 +125,9 @@ func sensitiveReadPath(p string) bool {
 	}
 	parts := strings.Split(strings.ToLower(slash), "/")
 	for i, part := range parts {
+		if privateName(part) {
+			return true
+		}
 		last := i == len(parts)-1
 		if sensitiveDirs[part] && !last {
 			return true

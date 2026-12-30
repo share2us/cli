@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -901,7 +902,23 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 		if ok1 && ok2 && !strings.HasPrefix(tp, "{") && !strings.HasPrefix(pp, "{") {
 			pp = path.Clean(strings.ReplaceAll(strings.TrimSpace(pp), `\`, "/"))
 			tp = path.Clean(strings.ReplaceAll(strings.TrimSpace(tp), `\`, "/"))
-			return tp == pp || strings.HasPrefix(tp, strings.TrimRight(pp, "/")+"/")
+			if tp == pp {
+				return true
+			}
+			below, ok := strings.CutPrefix(tp, strings.TrimRight(pp, "/")+"/")
+			if !ok {
+				return false
+			}
+			// A folder grant never reaches a dotfile, dot-folder or secret-shaped name below it (`.env`, `.git/config`,
+			// `tls/server.key`); a file path grant covers only that file.
+			if tool != "WebFetch" {
+				for _, seg := range strings.Split(below, "/") {
+					if dotSegment(seg) || privateName(strings.ToLower(seg)) {
+						return false
+					}
+				}
+			}
+			return true
 		}
 		return text == pattern
 	}
@@ -955,6 +972,10 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 	}
 	for _, w := range all[at+1:] {
 		for _, tok := range optionTokens(w) {
+			// A private path as an argument or an option's value (`cat ~/.ssh/id_rsa`, `grep --file=.env`).
+			if privatePathWord(tok) {
+				return false
+			}
 			if blockedOption(tok, programOptions) {
 				return false
 			}
@@ -965,12 +986,19 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 			if re := shortWriteFlag[prog]; re != nil && re.MatchString(tok) {
 				return false
 			}
+			if blockedOption(tok, programLongOptions[prog]) {
+				return false
+			}
 			// go build flags whose value names a program, linker or file to compile with (`-ldflags=-extld=/tmp/x`).
 			if prog == "go" && blockedOption(tok, goBuildOptions) {
 				return false
 			}
 			// git archive -o/--output writes the archive anywhere.
-			if prog == "git" && gitSub == "archive" && gitShortArchiveOut.MatchString(tok) {
+			if prog == "git" && (gitSub == "archive" || gitSub == "format-patch") && gitShortArchiveOut.MatchString(tok) {
+				return false
+			}
+			// git rebase -x and git difftool -x run a command.
+			if prog == "git" && (gitSub == "rebase" || gitSub == "difftool") && gitShortExec.MatchString(tok) {
 				return false
 			}
 			// git short options that run a program: `git grep -O<pager>` (any subcommand: elsewhere -O only names an
@@ -982,6 +1010,50 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 		}
 	}
 	return true
+}
+
+// privatePathWord: a word (or what follows an `=` in it) that names a private path: a dot-segment (`.ssh`, `.env`,
+// `~/.config`), a secret-shaped name (privateName), another user's home (`~root`), or a path sensitiveReadPath refuses
+// (a leading ~ is the daemon user's home), or an absolute folder too broad for a read folder (ReadPathRefused: `/`,
+// a home folder). Best-effort: it catches the usual spellings, not every way to name a file.
+func privatePathWord(w string) bool {
+	cands := []string{w}
+	for i := 0; i < len(w); i++ {
+		if w[i] == '=' {
+			cands = append(cands, w[i+1:])
+		}
+	}
+	for _, c := range cands {
+		if c == "" {
+			continue
+		}
+		if strings.HasPrefix(c, "~") {
+			if c != "~" && !strings.HasPrefix(c, "~/") {
+				return true // ~user: another user's home
+			}
+			home, err := os.UserHomeDir()
+			if err != nil || home == "" {
+				return true
+			}
+			c = home + c[1:]
+		}
+		// Segments are split at `/` only: a backslash here is a literal character (`grep 'a\.b'`), not a separator.
+		for _, seg := range strings.Split(c, "/") {
+			if dotSegment(seg) || privateName(strings.ToLower(seg)) {
+				return true
+			}
+		}
+		if filepath.IsAbs(c) {
+			// A secret path, or a folder too broad to name (`/`, `/home`, a home folder): a recursive search of it
+			// would read every dotfile below.
+			if sensitiveReadPath(filepath.Clean(c)) || ReadPathRefused(c) != "" {
+				return true
+			}
+		} else if strings.ContainsAny(c, "/\\") && sensitiveReadPath(filepath.Clean(c)) {
+			return true
+		}
+	}
+	return false
 }
 
 // grantWords splits s into shell words with quote removal: '...' is literal, "..." keeps all but \ before
@@ -1106,7 +1178,7 @@ func blockedOption(tok string, names []string) bool {
 var programOptions = []string{
 	"pre", "exec", "execdir", "exec-path", "exec-batch", "toolexec", "compress-program", "use-compress-program",
 	"output", "output-file", "output-directory", "outputdir", "command", "cmd", "shell", "editor", "pager", "rsh",
-	"plugin", "hook", "search-zip", "hostname-bin",
+	"plugin", "hook", "search-zip", "hostname-bin", "kubeconfig",
 	"vettool", "coverprofile", "cpuprofile", "memprofile", "blockprofile", "mutexprofile", "trace",
 }
 
@@ -1117,6 +1189,14 @@ var shortWriteFlag = map[string]*regexp.Regexp{
 	"go":     regexp.MustCompile(`^-o`),
 	"rg":     regexp.MustCompile(`^-[A-Za-z]*z`), // -z (--search-zip) runs decompressors
 	"fd":     regexp.MustCompile(`^-[A-Za-z]*[xX]`),
+	"iconv":  regexp.MustCompile(`^-[A-Za-z]*o`),
+	"pandoc": regexp.MustCompile(`^-[A-Za-z]*o`),
+	"gcc":    regexp.MustCompile(`^-o`),
+	"cc":     regexp.MustCompile(`^-o`),
+	"clang":  regexp.MustCompile(`^-o`),
+	"c++":    regexp.MustCompile(`^-o`),
+	"g++":    regexp.MustCompile(`^-o`),
+	"ss":     regexp.MustCompile(`^-[A-Za-z]*K`), // -K kills sockets
 	"fdfind": regexp.MustCompile(`^-[A-Za-z]*[xX]`),
 }
 
@@ -1154,13 +1234,24 @@ func gitSubcommand(words []string) string {
 	return ""
 }
 
-var gitShortArchiveOut = regexp.MustCompile(`^-[A-Za-z0-9]*o`)
+var (
+	gitShortArchiveOut = regexp.MustCompile(`^-[A-Za-z0-9]*o`)
+	gitShortExec       = regexp.MustCompile(`^-[A-Za-z0-9]*x`)
+)
+
+// programLongOptions: per-program options (single dash: exact name; double dash: any abbreviation) that write a
+// file or change the system: `openssl -out`, `journalctl --vacuum-size`, `ss --kill`.
+var programLongOptions = map[string][]string{
+	"openssl":    {"out", "keyout"},
+	"journalctl": {"vacuum-size", "vacuum-time", "vacuum-files", "rotate", "flush", "setup-keys", "relinquish-var"},
+	"ss":         {"kill"},
+}
 
 // gitProgramOptions: git long options whose value is a program to run or that move the repository git trusts
 // (`-c` and its short forms are checked separately).
 var gitProgramOptions = []string{
 	"config", "config-env", "upload-pack", "receive-pack", "exec", "ext-diff", "textconv", "open-files-in-pager",
-	"git-dir", "work-tree", "exec-path",
+	"git-dir", "work-tree", "exec-path", "extcmd",
 }
 
 var dotDotSegment = regexp.MustCompile(`(^|[/\s"'=:])\.\.($|[/\s"':])`)
@@ -1174,7 +1265,7 @@ var (
 		"find": true, "cmd": true, "powershell": true, "pwsh": true, "wsl": true, "start": true,
 		"flock": true, "strace": true, "ltrace": true, "script": true, "su": true, "runuser": true, "chroot": true, "unshare": true,
 		"nsenter": true, "tmux": true, "screen": true, "parallel": true, "stdbuf": true, "taskset": true, "ionice": true, "rlwrap": true,
-		"tar": true, "rsync": true, "osascript": true, "gdb": true, "lldb": true, "xvfb-run": true, "dbus-launch": true,
+		"tar": true, "rsync": true, "sed": true, "awk": true, "gawk": true, "mawk": true, "nawk": true, "perl": true, "ruby": true, "osascript": true, "gdb": true, "lldb": true, "xvfb-run": true, "dbus-launch": true,
 	}
 	// network transfer programs: they upload local files, read options and URL lists from files and reach any host,
 	// so no option list keeps a prefix of them narrow. Refused as prefixes; a grant on file covers only its exact text.
@@ -1187,10 +1278,17 @@ var (
 	// module argument (`bash scripts/deploy.sh`, `python3 -m pytest`) is a specific command and fine.
 	broadInterpreter = map[string]bool{
 		"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true, "ksh": true, "csh": true, "tcsh": true,
-		"python": true, "python2": true, "python3": true, "node": true, "perl": true, "ruby": true, "php": true,
+		"python": true, "python2": true, "python3": true, "node": true, "php": true,
 		"lua": true, "deno": true, "bun": true, "npx": true, "pnpx": true, "java": true, "rscript": true, "tclsh": true,
 		"sqlite3": true, "psql": true, "mysql": true, "pwsh-preview": true,
 	}
+)
+
+// safeAssignment: environment names a granted prefix may set before its program (LC_* too), and the values they may
+// take (or empty): no leading -, no /, no quotes, no $ (LANG=en_US.UTF-8, TZ=UTC). The portal mirrors this regex.
+var (
+	safeAssignment      = map[string]bool{"LANG": true, "TZ": true, "NO_COLOR": true, "TERM": true, "COLUMNS": true}
+	safeAssignmentValue = regexp.MustCompile(`^[A-Za-z0-9_.:@][A-Za-z0-9_.:@-]*$`)
 )
 
 // programName: the program a word names, lowercased, without its directory or a .exe.
@@ -1216,8 +1314,6 @@ var broadSubcommands = map[string]map[string]bool{
 	"make":    {},
 	"gradle":  {},
 	"mvn":     {},
-	"awk":     {},
-	"gawk":    {},
 	"busybox": {},
 }
 
@@ -1239,6 +1335,12 @@ func BroadGrantPrefix(prefix string) string {
 	words := strings.Fields(prefix)
 	assigned := false
 	for len(words) > 0 && strings.Contains(words[0], "=") && !strings.HasPrefix(words[0], "-") {
+		// A leading VAR=value changes how the program runs (LD_PRELOAD, GIT_EXTERNAL_DIFF, GOFLAGS, BASH_ENV): only a
+		// few display and locale settings, with plain values, are granted.
+		name, value, _ := strings.Cut(words[0], "=")
+		if !safeAssignment[name] && !strings.HasPrefix(name, "LC_") || value != "" && !safeAssignmentValue.MatchString(value) {
+			return "`" + strings.TrimSpace(prefix) + "` sets " + name + ", which can change what the program runs; only LANG, LC_*, TZ, NO_COLOR, TERM and COLUMNS with plain values (letters, digits, _ . : @ -, not starting with -) are granted"
+		}
 		words = words[1:] // leading VAR=value assignments
 		assigned = true
 	}
@@ -1267,7 +1369,7 @@ func BroadGrantPrefix(prefix string) string {
 	case (prog == "npm" || prog == "pnpm" || prog == "yarn") && len(words) >= 3 && (words[1] == "run" || words[1] == "run-script") && !strings.HasPrefix(words[2], "-"):
 		// a named package script (`npm run lint`) is a specific command
 	case broadSubcommands[prog] != nil && (len(words) == 1 || broadSubcommands[prog][words[1]] || strings.HasPrefix(words[1], "-")):
-		if prog == "make" || prog == "gradle" || prog == "mvn" || prog == "awk" || prog == "gawk" || prog == "busybox" {
+		if prog == "make" || prog == "gradle" || prog == "mvn" || prog == "busybox" {
 			if len(words) == 1 {
 				return why()
 			}

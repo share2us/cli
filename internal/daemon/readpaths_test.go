@@ -69,6 +69,11 @@ func TestSensitiveReadPath(t *testing.T) {
 		"/etc/postfix/sasl_passwd.db": true, "/var/lib/samba/private/secrets.tdb": true, "/etc/openvpn/client.conf": true,
 		"/var/lib/jenkins/.config/gh/hosts.yml": true, "/var/lib/jenkins/.bash_history": true, "/srv/app/.git/config": true,
 		"/opt/svc/.cache/x": true, "/var/lib/jenkins/jobs/x/log": false, "/etc/postfix/main.cf": false,
+		// review round 9
+		"/srv/app/prod.env": true, "/srv/app/app.secret": true, "/etc/rsyncd.secrets": true, "/etc/x.secrets": true,
+		"/etc/openldap/passwd.client": true, "/etc/cifs-credentials": true, "/etc/samba/creds/my-credentials.txt": true,
+		"/etc/ldap.secret": true, "/etc/pam_ldap.secret": true, "/etc/wpa_supplicant/wpa_supplicant.conf": true,
+		"/etc/environment": false, "/srv/app/envoy.yaml": false,
 		// review round 7
 		"/Users/bob/Library/Keychains/login.keychain-db": true, "/Users/bob/Library/Application Support/x/y": true,
 		"/users/bob/library": true, "/Users/bob/Documents/Library/x": false, "/opt/Library/x": false,
