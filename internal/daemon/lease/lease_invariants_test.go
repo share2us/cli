@@ -122,12 +122,8 @@ func runInvariants(t *testing.T, ops []byte) {
 		switch op % 22 {
 		case 0, 1:
 			name = "Deliver"
-			// A request id is delivered once; the daemon (not this machine) dedups across restarts, which drop
-			// ended leases.
-			if c.delivered[req] {
-				break
-			}
-			c.delivered[req] = true
+			// Redelivery of a request id is allowed here on purpose: the machine must ignore ids it already
+			// ended, across Prune and restarts (review round 5).
 			effs = h.m.Deliver(Delivery{Request: req, Window: win, Agent: Claude, PID: 1 + int((arg>>5)&1), ProcStart: 2, Busy: flag, Dialog: arg&0x40 != 0})
 		case 2:
 			name = "PasteResult"
@@ -188,7 +184,7 @@ func runInvariants(t *testing.T, ops []byte) {
 		case 19:
 			name = "Restart"
 			path := filepath.Join(h.dir, "leases.json")
-			if err := Save(path, h.m.Persisted()); err != nil {
+			if err := Save(path, h.m.Snapshot()); err != nil {
 				t.Fatal(err)
 			}
 			ls, err := Load(path)

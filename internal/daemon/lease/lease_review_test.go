@@ -164,7 +164,7 @@ func TestLease_SaveFileMode0600(t *testing.T) {
 		t.Skip("POSIX file modes")
 	}
 	path := filepath.Join(t.TempDir(), "leases.json")
-	if err := Save(path, []Lease{{Request: "A", Window: W, State: Reported, HasReport: true, Report: "x"}}); err != nil {
+	if err := Save(path, Snapshot{Leases: []Lease{{Request: "A", Window: W, State: Reported, HasReport: true, Report: "x"}}}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(path)

@@ -177,7 +177,7 @@ func TestLease_RestoreEndsOnlyDeadProcessLeases(t *testing.T) {
 	h.do(h.m.Deliver(Delivery{Request: "C", Window: W, Agent: Claude, PID: 50, ProcStart: 9, Busy: true}))
 	h.do(h.m.PasteResult("C", true))
 	path := h.dir + "/leases.json"
-	if err := Save(path, h.m.Persisted()); err != nil {
+	if err := Save(path, h.m.Snapshot()); err != nil {
 		t.Fatal(err)
 	}
 	ls, err := Load(path)

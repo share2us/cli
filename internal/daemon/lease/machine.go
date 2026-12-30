@@ -16,6 +16,12 @@ const MaxReportText = 4096
 // LateKeep bounds how long an ended lease is kept (and persisted) for a late follow-up.
 const LateKeep = 7 * 24 * time.Hour
 
+// EndedKeep and MaxEndedIDs bound the recently-ended request ids that Deliver ignores.
+const (
+	EndedKeep   = LateKeep
+	MaxEndedIDs = 1024
+)
+
 // Default timings (design "Checks used by the table"; staleGuardAfter in internal/daemon/guardrelease.go).
 const (
 	DefaultQuietAfter = 5 * time.Second
@@ -57,6 +63,7 @@ type window struct {
 	lastStop     time.Time // last Stop (zero = none since the last turn start)
 	lastActivity time.Time // last hook, paste, report or reminder: the idle clock
 	guard        bool
+	unknown      bool            // restored: no Screen/Deliver read yet, so busy/dialog are unknown (no paste, Idle or Quiet)
 	seen         map[string]bool // prompt ids seen in this window (bounded), to tell an older turn's late Stop
 	seenOrder    []string
 }
@@ -73,6 +80,11 @@ type Manager struct {
 	windows   map[string]*window
 	seq       uint64
 	holdPumps int // >0: pump does nothing (an event ends several leases first, then pumps once)
+
+	// Recently ended request ids, oldest first: Deliver ignores them so an ended request is never typed again,
+	// across Forget, Prune and restarts. Bounded by EndedKeep and MaxEndedIDs; persisted in the Snapshot.
+	ended      map[string]time.Time
+	endedOrder []string
 }
 
 // NewManager returns an empty Manager using now as its clock.
@@ -84,6 +96,7 @@ func NewManager(now func() time.Time) *Manager {
 		StaleAfter: DefaultStaleAfter,
 		leases:     map[string]*Lease{},
 		windows:    map[string]*window{},
+		ended:      map[string]time.Time{},
 	}
 }
 
@@ -126,7 +139,17 @@ func (m *Manager) Open() []Lease {
 	return out
 }
 
-// Persisted returns what Save writes: every open lease, plus ended leases still waiting for a possible late
+// Snapshot returns what Save writes: Persisted leases and the recently ended ids.
+func (m *Manager) Snapshot() Snapshot {
+	m.trimEnded()
+	snap := Snapshot{Leases: m.Persisted()}
+	for _, req := range m.endedOrder {
+		snap.Ended = append(snap.Ended, EndedID{Request: req, At: m.ended[req]})
+	}
+	return snap
+}
+
+// Persisted returns the leases Save writes: every open lease, plus ended leases still waiting for a possible late
 // follow-up (cancelled or failed final, no follow-up sent, ended less than LateKeep ago), so a late report after a
 // restart still reaches the sender.
 func (m *Manager) Persisted() []Lease {
@@ -149,6 +172,29 @@ func (m *Manager) Prune() {
 		if !l.open() && !l.PasteInFlight && !m.lateKept(l) {
 			delete(m.leases, req)
 		}
+	}
+	m.trimEnded()
+}
+
+// rememberEnded records an ended request id (bounded).
+func (m *Manager) rememberEnded(req string, at time.Time) {
+	if _, ok := m.ended[req]; ok {
+		return
+	}
+	m.ended[req] = at
+	m.endedOrder = append(m.endedOrder, req)
+	m.trimEnded()
+}
+
+// trimEnded drops ended ids older than EndedKeep and keeps at most MaxEndedIDs (oldest dropped first).
+func (m *Manager) trimEnded() {
+	for len(m.endedOrder) > 0 {
+		oldest := m.endedOrder[0]
+		if len(m.endedOrder) <= MaxEndedIDs && m.now().Sub(m.ended[oldest]) < EndedKeep {
+			break
+		}
+		delete(m.ended, oldest)
+		m.endedOrder = m.endedOrder[1:]
 	}
 }
 
@@ -242,6 +288,7 @@ func (m *Manager) late(l *Lease, effs []Effect) []Effect {
 
 func (m *Manager) end(l *Lease, effs []Effect) []Effect {
 	l.EndedAt = m.now()
+	m.rememberEnded(l.Request, l.EndedAt)
 	l.State = Ended // a paste still in flight keeps the window's paste lock until its PasteResult
 	effs = m.syncGuard(l.Window, effs)
 	return m.pump(l.Window, effs)
@@ -287,7 +334,7 @@ func (m *Manager) endEarly(l *Lease, reason string, effs []Effect) []Effect {
 // skips the dialog). A lease is pasted at most once.
 func (m *Manager) pump(win string, effs []Effect) []Effect {
 	w := m.win(win)
-	if m.holdPumps > 0 || m.pasteLocked(win) {
+	if m.holdPumps > 0 || w.unknown || m.pasteLocked(win) {
 		return effs
 	}
 	open := m.inWindow(win)
@@ -363,6 +410,9 @@ func (m *Manager) Deliver(d Delivery) []Effect {
 	if _, ok := m.leases[d.Request]; ok {
 		return nil
 	}
+	if _, ok := m.ended[d.Request]; ok {
+		return nil // ended recently: never typed again
+	}
 	m.seq++
 	l := &Lease{
 		Request: d.Request, Session: d.Session, Window: d.Window, Agent: d.Agent,
@@ -375,6 +425,7 @@ func (m *Manager) Deliver(d Delivery) []Effect {
 	w := m.win(d.Window)
 	w.busy = d.Busy
 	w.dialog = d.Dialog
+	w.unknown = false
 	effs := m.syncGuard(d.Window, nil)
 	effs = append(effs, SendStatus{Request: d.Request, Status: StatusWaiting})
 	return m.pump(d.Window, effs)
@@ -384,6 +435,7 @@ func (m *Manager) Deliver(d Delivery) []Effect {
 func (m *Manager) Screen(win string, busy, dialog bool) []Effect {
 	w := m.win(win)
 	w.busy, w.dialog = busy, dialog
+	w.unknown = false
 	return m.pump(win, nil)
 }
 
@@ -403,10 +455,16 @@ func (m *Manager) PasteResult(req string, ok bool) []Effect {
 			l.Unverified = true
 			l.eligible = false
 			l.candidate = ""
+			l.candStopped = false
 			effs = append(effs, SendStatus{Request: req, Status: StatusWaiting, Reason: ReasonNotConfirmed})
 		} else if l.candidate != "" {
 			l.State = Owned
 			l.OwnedPromptID = l.candidate
+			if l.candStopped {
+				// Its own Stop came before PasteResult: row 13 (done with that message after quiet).
+				l.ownStopped = true
+				l.lastMessage = l.candLastMsg
+			}
 		}
 	}
 	return m.pump(l.Window, effs)
@@ -527,6 +585,11 @@ func (m *Manager) Stop(win, id, lastMessage string) []Effect {
 				l.ownStopped = true // row 13, ends at quiet
 				l.lastMessage = lastMessage
 			}
+		case Pending:
+			if id != "" && l.PasteInFlight && l.candidate == id {
+				l.candStopped = true // applied if PasteResult makes it owned
+				l.candLastMsg = lastMessage
+			}
 		case Lingering:
 			if own {
 				effs = m.endLingering(l, effs) // row 36: its proven turn ended
@@ -551,7 +614,7 @@ func (m *Manager) quiet(w *window) bool {
 // shown); the machine adds the hook-side check.
 func (m *Manager) Quiet(win string) []Effect {
 	w := m.win(win)
-	if !m.quiet(w) {
+	if w.unknown || !m.quiet(w) {
 		return nil
 	}
 	var effs []Effect
@@ -581,7 +644,7 @@ func (m *Manager) quietLease(l *Lease, effs []Effect) []Effect {
 // reminder is typed while a paste is in flight; the window is pumped once at the end.
 func (m *Manager) Idle(win, input string, folded bool) []Effect {
 	w := m.win(win)
-	if folded || w.busy || w.dialog || w.turn != "" || m.now().Sub(w.lastActivity) < m.IdleAfter {
+	if folded || w.unknown || w.busy || w.dialog || w.turn != "" || m.now().Sub(w.lastActivity) < m.IdleAfter {
 		return nil
 	}
 	if m.pasteLocked(win) {
@@ -820,8 +883,14 @@ func (m *Manager) Stale() []Effect {
 // Restore loads leases saved by a previous daemon (rows 26 to 28): pending becomes typed + unverified (the crash
 // may have hit mid-paste; never retype), the guard goes back on before any hook is answered, and leases whose
 // process is gone end as rows 24/25. alive checks pid + start time.
-func (m *Manager) Restore(ls []Lease, alive func(Lease) bool) []Effect {
+func (m *Manager) Restore(snap Snapshot, alive func(Lease) bool) []Effect {
+	ls := snap.Leases
 	var effs []Effect
+	for _, e := range snap.Ended {
+		if e.Request != "" && m.now().Sub(e.At) < EndedKeep {
+			m.rememberEnded(e.Request, e.At)
+		}
+	}
 	dead := map[string]bool{}
 	for i := range ls {
 		l := ls[i]
@@ -833,6 +902,8 @@ func (m *Manager) Restore(ls []Lease, alive func(Lease) bool) []Effect {
 		}
 		if l.State == Ended {
 			// Kept only for a late follow-up: no guard, no liveness.
+			l.PasteInFlight = false
+			m.rememberEnded(l.Request, l.EndedAt)
 			if m.lateKept(&l) {
 				m.leases[l.Request] = &l
 			}
@@ -843,7 +914,7 @@ func (m *Manager) Restore(ls []Lease, alive func(Lease) bool) []Effect {
 		// A never-pasted pending lease is typed at the caller's next Screen/Deliver for the window (with a fresh
 		// dialog read); Restore itself pastes nothing.
 		m.leases[l.Request] = &l
-		m.win(l.Window)
+		m.win(l.Window).unknown = true // no paste, Idle or Quiet until a fresh Screen/Deliver read
 		if !alive(l) {
 			dead[l.Request] = true
 		}
@@ -853,11 +924,15 @@ func (m *Manager) Restore(ls []Lease, alive func(Lease) bool) []Effect {
 			effs = m.syncGuard(l.Window, effs)
 		}
 	}
+	// End the dead processes' leases with pastes held, as ProcessGone does; Restore never pumps.
+	m.holdPumps++
 	for _, l := range m.ordered() {
 		if dead[l.Request] && l.open() {
 			effs = m.endEarly(l, ReasonWindowClosed, effs)
+			l.PasteInFlight = false
 		}
 	}
+	m.holdPumps--
 	return effs
 }
 

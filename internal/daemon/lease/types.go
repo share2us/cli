@@ -93,6 +93,8 @@ type Lease struct {
 	pastedAt    time.Time
 	eligible    bool   // pasted into an idle window with no other open lease: may become owned
 	candidate   string // new prompt id seen before PasteResult confirmed the paste
+	candStopped bool   // the candidate's Stop also came before PasteResult (applied when it becomes owned)
+	candLastMsg string
 	turnEnded   bool   // reported, and a turn end was seen since with no new turn after it
 	ownStopped  bool   // owned, unreported, and its own Stop arrived (row 13)
 	lastMessage string // Stop's last_assistant_message for row 13

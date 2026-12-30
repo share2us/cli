@@ -16,16 +16,29 @@ import (
 const FileVersion = 1
 
 type fileFormat struct {
-	Version int     `json:"version"`
-	Leases  []Lease `json:"leases"`
+	Version int       `json:"version"`
+	Leases  []Lease   `json:"leases"`
+	Ended   []EndedID `json:"ended,omitempty"`
+}
+
+// EndedID is a recently ended request id: Deliver ignores it, so an ended request is never typed again.
+type EndedID struct {
+	Request string    `json:"request"`
+	At      time.Time `json:"at"`
+}
+
+// Snapshot is what Save writes and Load returns: the leases (Manager.Persisted) and the recently ended ids.
+type Snapshot struct {
+	Leases []Lease
+	Ended  []EndedID
 }
 
 // Save writes leases (state, report text, owned id, flags) to path atomically: write a temp file in the same
 // directory, sync it, then rename it over path. Pass Manager.Persisted(): the open leases plus ended ones kept for
 // a late follow-up.
-func Save(path string, ls []Lease) error {
-	out := fileFormat{Version: FileVersion, Leases: []Lease{}}
-	out.Leases = append(out.Leases, ls...)
+func Save(path string, snap Snapshot) error {
+	out := fileFormat{Version: FileVersion, Leases: []Lease{}, Ended: snap.Ended}
+	out.Leases = append(out.Leases, snap.Leases...)
 	data, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return err
@@ -69,20 +82,20 @@ func Save(path string, ls []Lease) error {
 // Load reads leases saved by Save. A missing file is no leases. Row 27: a pending lease whose paste was handed
 // off comes back typed + unverified (the crash may have hit mid-paste, so it is never typed again); a pending
 // lease never handed to Paste comes back pending.
-func Load(path string) ([]Lease, error) {
+func Load(path string) (Snapshot, error) {
 	data, err := readFileRetry(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return Snapshot{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return Snapshot{}, err
 	}
 	var in fileFormat
 	if err := json.Unmarshal(data, &in); err != nil {
-		return nil, fmt.Errorf("lease file %s: %w", path, err)
+		return Snapshot{}, fmt.Errorf("lease file %s: %w", path, err)
 	}
 	if in.Version != FileVersion {
-		return nil, fmt.Errorf("lease file %s: unsupported version %d", path, in.Version)
+		return Snapshot{}, fmt.Errorf("lease file %s: unsupported version %d", path, in.Version)
 	}
 	out := make([]Lease, 0, len(in.Leases))
 	for _, l := range in.Leases {
@@ -92,7 +105,7 @@ func Load(path string) ([]Lease, error) {
 		restorePending(&l)
 		out = append(out, l)
 	}
-	return out, nil
+	return Snapshot{Leases: out, Ended: in.Ended}, nil
 }
 
 // renameReplace and readFileRetry mirror internal/daemon/renameretry.go (this package cannot import daemon): on
