@@ -1758,3 +1758,43 @@ func TestRemoteToolReadsAreJudgedAsSpelled(t *testing.T) {
 		t.Error("a remote Read climbing out of the project was allowed")
 	}
 }
+
+// Review round 24: inside the project a dotfile is an ordinary file; only secret-shaped names are refused. Outside the
+// project every dot segment still is.
+func TestGrantPrefixRoundTwentyFour(t *testing.T) {
+	for _, c := range []struct{ pattern, text string }{
+		{"git add ", "git add .gitignore"}, {"cat ", "cat .github/workflows/ci.yml"},
+		{"prettier --check ", "prettier --check .eslintrc.json"}, {"ls ", "ls -la .claude"}, {"cat ", "cat ./.editorconfig"},
+	} {
+		if !grantPrefixCovers(testAt, "Bash", c.pattern, c.text) {
+			t.Errorf("%q does not cover %q", c.pattern, c.text)
+		}
+		if !grantPrefixCovers(testAt, "Bash", c.text, c.text) {
+			t.Errorf("the exact grant %q is not covered", c.text)
+		}
+	}
+	home, _ := os.UserHomeDir()
+	for _, c := range []struct{ pattern, text string }{
+		{"cat ", "cat .env"}, {"cat ", "cat .env.local"}, {"cat ", "cat config/.env"}, {"cat ", "cat .git/config"},
+		{"cat ", "cat sub/.git/hooks/pre-commit"}, {"cat ", "cat .ssh/id_rsa"}, {"cat ", "cat .aws/config"},
+		{"cat ", "cat .docker/config.json"}, {"cat ", "cat deploy/server.key"}, {"cat ", "cat secrets/x"},
+		{"cat ", "cat .config/gcloud/x"}, {"cat ", "cat " + home + "/.bashrc"}, {"cat ", "cat /etc/.hidden"},
+		{"cat ", "cat ../.gitignore"},
+	} {
+		if grantPrefixCovers(testAt, "Bash", c.pattern, c.text) {
+			t.Errorf("%q covered %q", c.pattern, c.text)
+		}
+		if grantPrefixCovers(testAt, "Bash", c.text, c.text) {
+			t.Errorf("the exact grant %q is covered", c.text)
+		}
+	}
+}
+
+// projectSecretPath relies on sensitiveDirs naming every credential store.
+func TestEveryCredentialStoreIsASensitiveDir(t *testing.T) {
+	for name := range secretStores {
+		if !sensitiveDirs[name] || !projectSecretPath(name+"/x") || !projectSecretPath(name) {
+			t.Errorf("%s is not refused inside the project", name)
+		}
+	}
+}

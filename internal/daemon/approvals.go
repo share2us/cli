@@ -1418,12 +1418,8 @@ func privateWord(place grantPlace, w string, pattern bool) bool {
 				if pattern {
 					continue
 				}
-				for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
-					if dotSegment(seg) || privateName(strings.ToLower(seg)) {
-						return true
-					}
-				}
-				if rel != "." && sensitiveReadPath(rel) {
+				// Inside the project a dotfile is an ordinary file (`git add .gitignore`); a secret-shaped one is not.
+				if rel != "." && projectSecretPath(rel) {
 					return true
 				}
 				continue

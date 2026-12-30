@@ -230,6 +230,13 @@ func sensitivePathBelow(p, granted string) bool {
 			return true
 		}
 	}
+	return secretNames(namePart)
+}
+
+// secretNames: a lower-case, slash-separated path holds a secret-shaped name: a private key or token name
+// (privateName), a secrets folder on the way (sensitiveDirs), or a secret file at its end (.env, .env.*, keys,
+// keytabs, shadow copies).
+func secretNames(namePart string) bool {
 	parts := strings.Split(namePart, "/")
 	for i, part := range parts {
 		if privateName(part) {
@@ -252,6 +259,20 @@ func sensitivePathBelow(p, granted string) bool {
 		}
 	}
 	return false
+}
+
+// projectSecretPath: a path inside the project (rel, from its root) that is secret-shaped. Unlike outside it, a
+// dotfile or dot-folder is an ordinary file here (`.gitignore`, `.github/workflows/ci.yml`); a secret name, a credential
+// store (sensitiveDirs, in secretNames, holds every secretStores name) or Git's own metadata (`.git/config`, whose
+// settings can run programs) is not.
+func projectSecretPath(rel string) bool {
+	slash := strings.ToLower(filepath.ToSlash(filepath.Clean(rel)))
+	for _, part := range strings.Split(slash, "/") {
+		if gitMetadataSegment(part) {
+			return true
+		}
+	}
+	return secretNames(slash)
 }
 
 // insideDirLexical: p is dir or below it, comparing cleaned spellings only (for validating a configured folder).
