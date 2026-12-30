@@ -12,6 +12,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+## [20261230070127] - 2026-12-30
+
 ### Fixed
 
 - Windows: the marker that keeps a window read-only during a typed task could survive the task's end when something was reading it at that moment, and tool calls in that window stayed blocked for a few minutes. Removing it is now retried.
