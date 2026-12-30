@@ -375,8 +375,17 @@ func TestLeaseReview10_UnreadableTypedTaskEndsAfterTheBound(t *testing.T) {
 	if got := r.c.of("req-a", "failed"); len(got) != 1 || !strings.Contains(got[0], "can no longer be read") {
 		t.Fatalf("failed = %q", got)
 	}
-	if r.guarded() || !n.has("could not read that window") {
-		t.Fatalf("guard on %v, owner told %q", r.guarded(), n.msgs)
+	// Round 13: it was submitted, so it may still run from Claude's queue: it lingers with its guard until its
+	// process exits or its deadline passes.
+	if !r.guarded() || r.state("req-a") != lease.Lingering || !n.has("could not read that window") {
+		t.Fatalf("guard on %v, state %s, owner told %q", r.guarded(), r.state("req-a"), n.msgs)
+	}
+	tl.mu.Lock()
+	tl.dels["req-a"].deadline = time.Now().Add(-time.Second)
+	tl.mu.Unlock()
+	r.sweep(0)
+	if r.guarded() || r.c.finals("req-a") != 1 {
+		t.Fatalf("past its deadline: guard on %v, finals %d", r.guarded(), r.c.finals("req-a"))
 	}
 }
 

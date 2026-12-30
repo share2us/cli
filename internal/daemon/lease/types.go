@@ -128,19 +128,18 @@ type Lease struct {
 	Seq      uint64    `json:"seq"`
 
 	// Runtime only (not persisted; a restore starts these from zero).
-	pastedAt      time.Time // when the Paste was emitted, then when the caller started it (PasteStarted)
-	started       bool      // the caller started the in-flight paste: PasteTimeout runs from pastedAt only then
-	eligible      bool      // pasted into an idle window with no other open lease: may become owned
-	candidate     string    // new prompt id seen before PasteResult confirmed the paste
-	candStopped   bool      // the candidate's Stop also came before PasteResult (applied when it becomes owned)
-	candCut       bool      // an Interrupt cut the candidate's turn before PasteResult: the confirmed paste is interrupted
-	candLastMsg   string    // runtime only on purpose: a restored in-flight paste becomes typed + unverified, never owned
-	turnEnded     bool      // reported, and a turn end was seen since with no new turn after it
-	force         bool      // Force send: skip the dialog wait
-	notBefore     time.Time // a paste the caller could not start (PasteSkipped) is not pumped again before this
-	begunEarly    bool      // a turn carrying its task started while its paste was still in flight (told at PasteResult)
-	begunEarlyID  string    // that turn's prompt id
-	endAfterEnter bool      // a turn ended in the window after its Enter (the turn running then is over)
+	pastedAt     time.Time // when the Paste was emitted, then when the caller started it (PasteStarted)
+	started      bool      // the caller started the in-flight paste: PasteTimeout runs from pastedAt only then
+	eligible     bool      // pasted into an idle window with no other open lease: may become owned
+	candidate    string    // new prompt id seen before PasteResult confirmed the paste
+	candStopped  bool      // the candidate's Stop also came before PasteResult (applied when it becomes owned)
+	candCut      bool      // an Interrupt cut the candidate's turn before PasteResult: the confirmed paste is interrupted
+	candLastMsg  string    // runtime only on purpose: a restored in-flight paste becomes typed + unverified, never owned
+	turnEnded    bool      // reported, and a turn end was seen since with no new turn after it
+	force        bool      // Force send: skip the dialog wait
+	notBefore    time.Time // a paste the caller could not start (PasteSkipped) is not pumped again before this
+	begunEarly   bool      // a turn carrying its task started while its paste was still in flight (told at PasteResult)
+	begunEarlyID string    // that turn's prompt id
 }
 
 // open reports whether the lease still holds its window's guard.

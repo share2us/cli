@@ -90,35 +90,17 @@ func TestLeaseReview12_TaskJoiningTheRunningTurnBegins(t *testing.T) {
 	}
 }
 
-// 2b. A turn no prompt hook announced (its first tool use), after the turn running at the Enter ended, begins it.
-func TestLeaseReview12_UnannouncedTurnAfterTheEnterBegins(t *testing.T) {
+// 2b. (Round 13) A turn no prompt hook announced never begins a queued task, by its first tool use or by its Stop:
+// that turn may be the owner's own queued prompt. Its start stays unknown.
+func TestLeaseReview12_UnannouncedTurnNeverBegins(t *testing.T) {
 	r := newLeaseRig(t)
 	r.queuedTask("req-a")
 	r.call(rigPeer, "channel-guarded", map[string]string{"session": "win-1", "prompt_id": "p-old"})
-	if got := r.c.of("req-a", "running"); len(got) != 0 {
-		t.Fatalf("the turn running at its Enter began it: %q", got)
-	}
 	r.stop("p-old", "")
 	r.call(rigPeer, "channel-guarded", map[string]string{"session": "win-1", "prompt_id": "p-new"})
-	if got := r.c.of("req-a", "running"); len(got) != 1 {
-		t.Fatalf("running = %q, want one claim", got)
-	}
-	if l := leaseOf(r.rt, "req-a"); l.BegunPromptID != "p-new" {
-		t.Fatalf("begun in %q", l.BegunPromptID)
-	}
-}
-
-// 2c. ...and so does its Stop, when that turn showed no hook before.
-func TestLeaseReview12_UnannouncedTurnsStopBegins(t *testing.T) {
-	r := newLeaseRig(t)
-	r.queuedTask("req-a")
-	r.stop("p-old", "") // the turn running at its Enter
-	if got := r.c.of("req-a", "running"); len(got) != 0 {
-		t.Fatalf("the turn running at its Enter began it: %q", got)
-	}
 	r.stop("p-new", "")
-	if l := leaseOf(r.rt, "req-a"); !l.Begun || l.BegunPromptID != "p-new" {
-		t.Fatalf("lease = begun %v in %q", l.Begun, l.BegunPromptID)
+	if l := leaseOf(r.rt, "req-a"); l.Begun || len(r.c.of("req-a", "running")) != 0 {
+		t.Fatalf("an unannounced turn began it: %+v", l)
 	}
 }
 

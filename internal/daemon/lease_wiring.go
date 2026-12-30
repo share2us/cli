@@ -553,13 +553,14 @@ func (t *typedLeases) lease(req string) (lease.Lease, bool) {
 // With the hook's prompt id, only a turn provably the task's counts: the open lease that owns it (OwnedPromptID) or
 // whose task began in it (BegunPromptID, a task queued in a busy window). Any other turn is "" (the owner's own, never
 // credited to a remote task). Without a prompt id (a command run inside the session), it is the lease whose owned or
-// begun turn is its window's running one; failing that, the session's only lease that is owned or begun. "" when
-// none.
+// begun turn is its window's running one. When a running turn is known and no lease proves it, it is the owner's:
+// "". Only when no running turn is known at all is the session's only lease that is owned or begun taken.
 func (t *typedLeases) turnOwner(session, promptID string) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
 	var running, proven []string
+	turnKnown := false
 	for _, l := range t.m.Open() {
 		if l.Session != session || l.Detached || !t.holdsWindowLocked(l, now) {
 			continue
@@ -570,21 +571,23 @@ func (t *typedLeases) turnOwner(session, promptID string) string {
 			}
 			continue
 		}
+		turn := t.m.Turn(l.Window)
+		turnKnown = turnKnown || turn != ""
 		if l.OwnedPromptID == "" && !l.Begun {
 			continue
 		}
 		proven = append(proven, l.Request)
-		if turn := t.m.Turn(l.Window); turn != "" && provesTurn(l, turn) {
+		if provesTurn(l, turn) {
 			running = append(running, l.Request)
 		}
 	}
 	switch {
 	case len(running) == 1:
 		return running[0]
-	case len(running) == 0 && len(proven) == 1:
-		return proven[0]
+	case !turnKnown && len(proven) == 1:
+		return proven[0] // no running turn is known at all: the one task that ran here
 	}
-	return ""
+	return "" // a known running turn no lease proves (the owner's own), or more than one candidate
 }
 
 // provesTurn: the turn with prompt id id is provably l's task (owned by it, or the one its queued task began in).
@@ -1058,7 +1061,9 @@ func (t *typedLeases) sweep(ctx context.Context) {
 	}
 	now := time.Now()
 	for _, l := range open {
-		if l.FinalSent || l.Final != lease.FinalNone {
+		// Failed by an unreadable window but lingering (it may run from Claude's queue): only its deadline remains.
+		lingered := l.State == lease.Lingering && l.FinalSent && l.Final == lease.FinalNone
+		if (l.FinalSent || l.Final != lease.FinalNone) && !lingered {
 			continue
 		}
 		t.mu.Lock()
@@ -1083,6 +1088,12 @@ func (t *typedLeases) sweep(ctx context.Context) {
 		}
 		t.mu.Unlock()
 		req := l.Request
+		if lingered {
+			if now.After(deadline) {
+				t.fire(func(m *lease.Manager) []lease.Effect { return m.Expire(req) })
+			}
+			continue
+		}
 		if now.After(deadline) {
 			t.fire(func(m *lease.Manager) []lease.Effect { return m.Deadline(req) })
 			continue
@@ -1190,8 +1201,8 @@ func (t *typedLeases) sweepWindow(ctx context.Context, win string, open []lease.
 			for _, e := range effs {
 				// A task whose text was typed ended because nobody can see the window: it may still sit there and run.
 				if st, ok := e.(lease.SendStatus); ok && st.Reason == lease.ReasonWindowUnreadable && st.PasteSent {
-					t.logf("agent-bridge: ended typed request %s: the window of session %s could not be read", st.Request, session)
-					t.rt.notify("Share2Us", "A task typed into your Claude window was ended: Share2Us could not read that window for a long time. Its text may still be there and run; you can remove it.")
+					t.logf("agent-bridge: gave up on typed request %s: the window of session %s could not be read", st.Request, session)
+					t.rt.notify("Share2Us", "Share2Us gave up on a task typed into your Claude window: it could not read that window for a long time. The task may still be there and run; you can remove it.")
 				}
 			}
 			t.enqueue(effs...)
@@ -1242,7 +1253,7 @@ func (t *typedLeases) mayRemind(win string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, l := range t.m.Open() {
-		if l.Window == win && !l.Reminded && (l.State == lease.Typed || l.State == lease.Owned || l.State == lease.Interrupted) {
+		if l.Window == win && l.Remindable() { // never one that may not have been submitted (it gets no reminder)
 			return true
 		}
 	}
@@ -1661,38 +1672,88 @@ func (t *typedLeases) typeReminder(ctx context.Context, e lease.TypeText) {
 
 // pressEsc presses Escape once in the window (row 36: a cancelled task that owns the window's running turn). The
 // machine decided it when the cancel came; by the time the effect runs that turn may have ended and the owner's own
-// one begun. So right before the key, the window's running turn must still be the lease's proven one (under mu), and
-// a fresh read of the screen must still show a turn running; otherwise no Esc is sent.
+// one begun. So the key goes only into the lease's own pane, and only while, at the moment of the key: the window's
+// running turn is still the lease's proven one, it is the window's only open lease, no paste runs or waits in the
+// session (its paste lock is held through the key, so none starts), and a fresh read of the pane shows a turn
+// running. There is no session-level fallback: when the pane cannot be resolved or read, or nothing confirms the
+// turn, no Esc is pressed and the owner is told the task may still be running.
 func (t *typedLeases) pressEsc(ctx context.Context, e lease.PressEsc) {
 	session := winSession(e.Window)
-	ownsTurn := func() bool {
+	key := reminderLock + e.Request
+	t.mu.Lock()
+	free := t.pasting[session] == ""
+	if free {
+		t.pasting[session] = key
+	}
+	t.mu.Unlock()
+	if free {
+		defer func() {
+			t.mu.Lock()
+			if t.pasting[session] == key {
+				delete(t.pasting, session)
+			}
+			t.mu.Unlock()
+		}()
+	}
+	// alone: "" when the Esc may go now; otherwise why not. ownsTurn false: its turn is over (nothing to stop).
+	alone := func() (why string, ownsTurn bool) {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		l, ok := t.m.Get(e.Request)
-		return ok && l.State != lease.Ended && l.OwnedPromptID != "" && t.m.Turn(e.Window) == l.OwnedPromptID
-	}
-	if !ownsTurn() {
-		t.logf("agent-bridge: cancelled request %s no longer owns the running turn of session %s; no Esc", e.Request, session)
-		return
-	}
-	zs, zp := "", ""
-	if pane, err := t.rt.leaseWindowPane(ctx, session, t.windowPID(e.Window)); err == nil {
-		zs, zp = pane.Session, pane.Pane
-		screen, derr := t.rt.paneDriver().Dump(ctx, zs, zp)
-		if derr != nil || !(parseClaudeScreen(screen).Busy || turnRunning(screen)) {
-			t.logf("agent-bridge: cancelled request %s: no running turn shows in session %s; no Esc", e.Request, session)
-			return
+		if !ok || l.State == lease.Ended || l.OwnedPromptID == "" || t.m.Turn(e.Window) != l.OwnedPromptID {
+			return "its turn is over", false
 		}
+		if t.m.OpenIn(e.Window) != 1 {
+			return "other tasks are open in its window", true
+		}
+		for _, o := range t.m.Open() {
+			if o.Session == session && (o.PasteInFlight || (o.State == lease.Pending && !o.PasteSent)) {
+				return "a paste runs or waits in the session", true // the Esc could land in it
+			}
+		}
+		return "", true
 	}
-	if !ownsTurn() {
-		t.logf("agent-bridge: cancelled request %s no longer owns the running turn of session %s; no Esc", e.Request, session)
+	mayStillRun := func(why string) {
+		t.logf("agent-bridge: cancelled request %s: no Esc in session %s (%s)", e.Request, session, why)
+		t.rt.notify("Share2Us", "A task in your Claude window was cancelled by its sender, but Share2Us could not safely stop it. It may still be running; stop it yourself if it should not finish.")
+	}
+	check := func() bool {
+		why, owns := alone()
+		if why == "" && !free {
+			why = "a paste runs in the session"
+		}
+		switch {
+		case why == "":
+			return true
+		case owns:
+			mayStillRun(why)
+		default:
+			t.logf("agent-bridge: cancelled request %s: %s in session %s; no Esc", e.Request, why, session)
+		}
+		return false
+	}
+	if !check() {
 		return
 	}
-	if t.rt.pressEscape(ctx, session, zs, zp) {
-		t.logf("agent-bridge: interrupted cancelled request %s in session %s", e.Request, session)
-	} else {
-		t.logf("agent-bridge: cancelled request %s: no way to reach the window of session %s", e.Request, session)
+	pane, err := t.rt.leaseWindowPane(ctx, session, t.windowPID(e.Window))
+	if err != nil {
+		mayStillRun("its pane could not be found")
+		return
 	}
+	z := t.rt.paneDriver()
+	screen, derr := z.Dump(ctx, pane.Session, pane.Pane)
+	if derr != nil || !(parseClaudeScreen(screen).Busy || turnRunning(screen)) {
+		mayStillRun("no running turn shows in its pane")
+		return
+	}
+	if !check() {
+		return
+	}
+	if !agentPaneLive(ctx, z, pane.Session, pane.Pane) || z.Key(ctx, pane.Session, pane.Pane, "Esc") != nil {
+		mayStillRun("the key could not be sent to its pane")
+		return
+	}
+	t.logf("agent-bridge: interrupted cancelled request %s in session %s", e.Request, session)
 }
 
 // askRelease asks the owner, in the app, to release a lease open past the stale period (row 41), and says so on the
@@ -1778,8 +1839,8 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 		_ = AppendHop(hop)
 		t.sendFinal(ctx, client, s.Request, "done", out, false)
 	case s.Status == lease.StatusFailed:
-		if !s.PasteSent && d != nil && d.refund != nil {
-			d.refund() // never typed (deadline, or typed delivery turned off): the hourly slot it took is given back
+		if (!s.PasteSent || s.Reason == lease.ReasonNotSubmitted) && d != nil && d.refund != nil {
+			d.refund() // never typed or never submitted (deadline, typed delivery turned off, text cleared): slot back
 		}
 		hop.Status = "failed"
 		_ = AppendHop(hop)
