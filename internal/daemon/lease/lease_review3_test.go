@@ -20,7 +20,11 @@ func TestLease_ProcessGone_NoPasteToDeadPane_PumpsSurvivor(t *testing.T) {
 	if pastesOf(effs, "B") != 0 {
 		t.Fatalf("pasted into the dead pane: %+v", effs)
 	}
-	if pastesOf(effs, "C") != 1 {
+	// Review round 6: with survivors the window's screen is unknown until a fresh read, then C goes.
+	if pastesOf(effs, "C") != 0 {
+		t.Fatalf("pasted before a fresh screen read: %+v", effs)
+	}
+	if effs := h.do(h.m.Screen(W, false, false)); pastesOf(effs, "C") != 1 || pastesOf(effs, "B") != 0 {
 		t.Fatalf("survivor's pending lease left stuck: %+v", effs)
 	}
 	h.wantState("A", Ended)

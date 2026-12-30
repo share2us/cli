@@ -64,30 +64,34 @@ const (
 
 // Lease is one delivered request. The exported fields are what Save persists.
 type Lease struct {
-	Request       string    `json:"request"`
-	Session       string    `json:"session"`
-	Window        string    `json:"window"`
-	Agent         Agent     `json:"agent"`
-	PID           int       `json:"pid"`
-	ProcStart     int64     `json:"proc_start"` // process start time (fact 4: pid + start time detects reuse)
-	State         State     `json:"state"`
-	OwnedPromptID string    `json:"owned_prompt_id,omitempty"`
-	HasReport     bool      `json:"has_report,omitempty"`
-	Report        string    `json:"report,omitempty"` // already-scanned sender text (see Manager.Report)
-	Unverified    bool      `json:"unverified,omitempty"`
-	FinalSent     bool      `json:"final_sent,omitempty"`
-	FinalStatus   Status    `json:"final_status,omitempty"` // the final status sent (picks the late follow-up reason)
-	FinalReason   string    `json:"final_reason,omitempty"`
-	Reminded      bool      `json:"reminded,omitempty"`
-	Final         Final     `json:"final,omitempty"` // cancel/deadline kind
-	LateSent      bool      `json:"late_sent,omitempty"`
-	ReleaseAsked  bool      `json:"release_asked,omitempty"`
-	EscSent       bool      `json:"esc_sent,omitempty"`
-	PasteSent     bool      `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
-	PasteInFlight bool      `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
-	Opened        time.Time `json:"opened"`
-	EndedAt       time.Time `json:"ended_at,omitempty"`
-	Seq           uint64    `json:"seq"`
+	Request       string `json:"request"`
+	Session       string `json:"session"`
+	Window        string `json:"window"`
+	Agent         Agent  `json:"agent"`
+	PID           int    `json:"pid"`
+	ProcStart     int64  `json:"proc_start"` // process start time (fact 4: pid + start time detects reuse)
+	State         State  `json:"state"`
+	OwnedPromptID string `json:"owned_prompt_id,omitempty"`
+	HasReport     bool   `json:"has_report,omitempty"`
+	Report        string `json:"report,omitempty"` // already-scanned sender text (see Manager.Report)
+	Unverified    bool   `json:"unverified,omitempty"`
+	FinalSent     bool   `json:"final_sent,omitempty"`
+	FinalStatus   Status `json:"final_status,omitempty"` // the final status sent (picks the late follow-up reason)
+	FinalReason   string `json:"final_reason,omitempty"`
+	Reminded      bool   `json:"reminded,omitempty"`
+	Final         Final  `json:"final,omitempty"` // cancel/deadline kind
+	LateSent      bool   `json:"late_sent,omitempty"`
+	ReleaseAsked  bool   `json:"release_asked,omitempty"`
+	EscSent       bool   `json:"esc_sent,omitempty"`
+	// ReportTurnDone is sticky: the turn that carried the report has ended (a turn end seen after the report, or
+	// the report came after its own Stop). A later turn never clears it; it decides the ended-early note and lets
+	// the next quiet end the lease.
+	ReportTurnDone bool      `json:"report_turn_done,omitempty"`
+	PasteSent      bool      `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
+	PasteInFlight  bool      `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
+	Opened         time.Time `json:"opened"`
+	EndedAt        time.Time `json:"ended_at,omitempty"`
+	Seq            uint64    `json:"seq"`
 
 	// Runtime only (not persisted; a restore starts these from zero).
 	pastedAt    time.Time
