@@ -186,9 +186,20 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		if !deferred {
 			return rt.pasteTask(ctx, z, pane, current, client, deps, req, visible, stash, force, count)
 		}
-		// Pumped later than this delivery's checks: the window is checked again, as for a new delivery. An owner
-		// draft that has stayed the same for draftStaleAfter is set aside and put back after, as on the immediate
-		// path; a fresher one holds the task back until a later try.
+		// Pumped later than this delivery's checks: the window is checked again, as for a new delivery, starting
+		// with the session's binding as it is now. An owner draft that has stayed the same for draftStaleAfter is set
+		// aside and put back after, as on the immediate path; a fresher one holds the task back until a later try.
+		fresh, why, ok := currentTypedBinding(req.TargetSessionID)
+		if why != "" {
+			d.refused = why // turned off, or no longer bound: it can never be typed
+			return pasteRefused
+		}
+		if !ok || !TerminalTypedReady(req.TargetSessionID, session.PID) {
+			return pasteNotTyped // the bindings could not be read, or the window's hook proof is missing: later
+		}
+		current := func() (resolvedZellijPane, error) {
+			return resolveZellijPaneWith(ctx, z, fresh, session, processPane)
+		}
 		now, err := current()
 		if err != nil {
 			return pasteNotTyped
@@ -512,6 +523,9 @@ func (rt *Runtime) probeSuggestion(ctx context.Context, z zellijDriver, pane res
 		return true
 	}
 	rt.typedBlockMu.Lock()
+	if rt.draftKnown == nil {
+		rt.draftKnown = map[string]string{}
+	}
 	rt.draftKnown[session] = text
 	rt.typedBlockMu.Unlock()
 	return false
@@ -519,18 +533,42 @@ func (rt *Runtime) probeSuggestion(ctx context.Context, z zellijDriver, pane res
 
 var suggestionProbeWait = 300 * time.Millisecond
 
+// currentTypedBinding reloads a session's binding for a deferred paste. why is set when typed delivery can never
+// happen for it (turned off, or the binding is gone); ok is false when the bindings could not be read (try later).
+func currentTypedBinding(session string) (b Binding, why string, ok bool) {
+	list, err := LoadBindings()
+	if err != nil {
+		return Binding{}, "", false
+	}
+	b, found := BindingForSession(list, session)
+	switch {
+	case !found:
+		return b, "the session is no longer bound to Share2Us, so the task was never typed", true
+	case b.TypedDeliveryDisabled || b.Zellij == nil:
+		return b, "typed delivery was turned off for the session, so the task was never typed", true
+	}
+	return b, "", true
+}
+
 // inputIsSuggestion: the text in Claude's input is its own ghost suggestion, not anyone's draft (zellij's dump drops
-// the dim colour that tells them apart). A text already probed is answered from memory; a stable new one is probed
-// (one key typed and removed) only when probe is set, and the answer is kept, so each text is probed at most once.
-func (rt *Runtime) inputIsSuggestion(ctx context.Context, z zellijDriver, pane resolvedZellijPane, session, screen string, probe bool) bool {
+// the dim colour that tells them apart). A stable text that is not a known draft is probed (one key typed and
+// removed) only when probe is set. The answer is remembered for that text only while the input keeps it: a changed or
+// empty input forgets it (forgetSuggestion). fresh ignores the remembered answer and probes again (right before a
+// reminder is typed: the owner may have accepted the same suggestion with Tab, which leaves a real draft with the
+// same text).
+func (rt *Runtime) inputIsSuggestion(ctx context.Context, z zellijDriver, pane resolvedZellijPane, session, screen string, probe, fresh bool) bool {
 	text := strings.TrimSpace(parseClaudeScreen(screen).Input)
 	if text == "" {
+		rt.forgetSuggestion(session)
 		return false
 	}
 	rt.typedBlockMu.Lock()
-	known := rt.suggestionKnown != nil && rt.suggestionKnown[session] == text
+	known := rt.suggestionKnown[session]
+	if known != text || fresh {
+		delete(rt.suggestionKnown, session) // the input changed (or is judged again): the old answer is void
+	}
 	rt.typedBlockMu.Unlock()
-	if known {
+	if known == text && !fresh {
 		return true
 	}
 	if !probe || !rt.suggestionCandidate(session, screen) || !rt.probeSuggestion(ctx, z, pane, session, screen) {
@@ -543,6 +581,13 @@ func (rt *Runtime) inputIsSuggestion(ctx context.Context, z zellijDriver, pane r
 	rt.suggestionKnown[session] = text
 	rt.typedBlockMu.Unlock()
 	return true
+}
+
+// forgetSuggestion drops the remembered suggestion of a session (its input is empty or holds something else now).
+func (rt *Runtime) forgetSuggestion(session string) {
+	rt.typedBlockMu.Lock()
+	delete(rt.suggestionKnown, session)
+	rt.typedBlockMu.Unlock()
 }
 
 func (rt *Runtime) noteTypedBlock(id, reason string) {

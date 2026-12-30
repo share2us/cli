@@ -60,8 +60,9 @@ func (r *leaseRig) queueBehindAPaste() {
 }
 
 // 1. After a restart, the server hands back a request that ended here before it was ever typed (cancelled while it
-// queued). Nothing is typed, and the attempt gives back what it took: the owner's draft and the hourly slot. It does
-// not wait either.
+// queued). Nothing is typed, and the owner's draft and the hourly slot end as they were. It does not wait either.
+// (Since round 4 the hand-over stops at the resend check before any of that is taken; deliver's own ended paths are
+// covered by TestLeaseReview4_DeliverOfAnEndedRequestIsDropped.)
 func TestLeaseReview2_DroppedDeliveryGivesBackWhatItTook(t *testing.T) {
 	r := newLeaseRig(t)
 	r.queueBehindAPaste()

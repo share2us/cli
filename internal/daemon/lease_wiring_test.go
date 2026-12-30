@@ -6,6 +6,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -30,11 +31,22 @@ type leaseClient struct {
 	mu        sync.Mutex
 	got       []leaseReport
 	cancelled map[string]bool
+	// down: the next this many final reports (done, failed) do not reach the server (counted in lost, not recorded);
+	// a negative value loses every one.
+	down int
+	lost int
 }
 
 func (c *leaseClient) AgentReportResult(_ context.Context, id, status, result string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if (status == "done" || status == "failed") && c.down != 0 {
+		if c.down > 0 {
+			c.down--
+		}
+		c.lost++
+		return errors.New("server unreachable")
+	}
 	if status == "running" && c.cancelled[id] {
 		return &clicore.APIError{Status: 409, Code: "cancelled"}
 	}

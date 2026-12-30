@@ -138,6 +138,10 @@ type SendStatus struct {
 	Note         bool
 	NoReport     bool // Text is the turn's last message, not a report (row 13)
 	LateFollowUp bool
+
+	// The lease as it was when the status was created (stamp): its caller may run after the lease is pruned.
+	Session, Window     string
+	PasteSent, Reminded bool
 }
 
 // Paste types the delivered task into the window (Enter included). Emitted at most once per request.

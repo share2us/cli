@@ -53,29 +53,43 @@ func (v *channelCallerVerifier) chain(peerPID int) []chainLink {
 	return links
 }
 
-// cachedChainPID resolves a captured ancestry from the last discovery while that is fresh: decided is false when
-// there is none (the caller then resolves it with chainSessionPID, off the reply path).
-func (v *channelCallerVerifier) cachedChainPID(links []chainLink, session string) (pid int, decided bool) {
+// codexSessionLookup asks whether a process is a Codex session (codexSessionOf; a variable so a test can count and
+// fake it).
+var codexSessionLookup = codexSessionOf
+
+// codexNearer: a process nearer to the caller than links[at] is a Codex session. Run off the reply path.
+func codexNearer(links []chainLink, at int) bool {
+	for i := 0; i < at && i < len(links); i++ {
+		if _, ok := codexSessionLookup(links[i].pid); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// cachedChainMatch resolves a captured ancestry from the last discovery while that is fresh, from cached sessions
+// only (no per-process lookups: it runs on the reply path). Only a match decides: with no fresh discovery, or no
+// match in it (a Claude process started since, or a Codex one), the caller resolves it with chainSessionPID, off the
+// reply path. A match is confirmed off the reply path too (codexNearer, with the matched link's index at).
+func (v *channelCallerVerifier) cachedChainMatch(links []chainLink, session string) (pid, at int, decided bool) {
 	v.mu.Lock()
 	sessions, fresh := v.sessions, time.Since(v.sessionsAt) < callerCacheLifetime
 	v.mu.Unlock()
 	if !fresh || sessions == nil {
-		return 0, false
+		return 0, -1, false
 	}
-	return matchChain(links, sessions, session), true
+	pid, at = matchChainAt(links, sessions, session, false)
+	return pid, at, pid > 1
 }
 
-// chainSessionPID resolves a captured ancestry, discovering the running Claude processes when the last discovery is
-// stale (slow: never on a reply path). Zero is a denial.
+// chainSessionPID resolves a captured ancestry with a fresh discovery of the running Claude processes, and per-process
+// Codex lookups (slow: never on a reply path). Zero is a denial.
 func (v *channelCallerVerifier) chainSessionPID(links []chainLink, session string) int {
-	if pid, ok := v.cachedChainPID(links, session); ok {
-		return pid
-	}
 	sessions, err := v.refreshSessions()
 	if err != nil {
 		return 0
 	}
-	return matchChain(links, sessions, session)
+	return matchChain(links, sessions, session, true)
 }
 
 // refreshSessions runs a discovery and keeps it for the cached resolutions (warmed by the lease sweep while typed
@@ -107,26 +121,35 @@ func (v *channelCallerVerifier) warm() {
 
 // matchChain is the NEAREST agent process in the ancestry (a nested session never claims its parent's): its pid
 // when it is a Claude process of session whose start time is still the one captured (the pid was not reused).
-func matchChain(links []chainLink, sessions map[int]DiscoveredSession, session string) int {
-	for _, l := range links {
+//
+// lookupCodex also asks each process whether it is a Codex session (codexSessionOf, which can run lsof): only off the
+// reply path. Without it, a chain whose nearest agent is a Codex process is simply not matched.
+func matchChain(links []chainLink, sessions map[int]DiscoveredSession, session string, lookupCodex bool) int {
+	pid, _ := matchChainAt(links, sessions, session, lookupCodex)
+	return pid
+}
+
+// matchChainAt is matchChain with the index of the matched link (-1 when none).
+func matchChainAt(links []chainLink, sessions map[int]DiscoveredSession, session string, lookupCodex bool) (int, int) {
+	for i, l := range links {
 		s, ok := sessions[l.pid]
-		if !ok {
-			s, ok = codexSessionOf(l.pid)
+		if !ok && lookupCodex {
+			s, ok = codexSessionLookup(l.pid)
 		}
 		if !ok {
 			continue
 		}
 		if s.Tool != "claude" || s.SessionID != session || l.pid <= 1 {
-			return 0
+			return 0, -1
 		}
 		if l.startKnown {
 			if now, known := processStartTime(l.pid); known && now != l.start {
-				return 0
+				return 0, -1
 			}
 		}
-		return l.pid
+		return l.pid, i
 	}
-	return 0
+	return 0, -1
 }
 
 type verifiedCaller struct {

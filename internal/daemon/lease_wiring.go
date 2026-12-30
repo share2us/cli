@@ -75,6 +75,9 @@ const (
 	// pasteNotTyped: nothing was typed (a deferred paste whose checks failed, or another paste runs in the pane).
 	// The lease stays pending and is pasted later.
 	pasteNotTyped
+	// pasteRefused: nothing was typed and nothing can be: typed delivery was turned off for the session, or its
+	// binding is gone (leaseDelivery.refused says which). The lease ends as not started.
+	pasteRefused
 )
 
 // leaseDelivery is the runtime side of one lease: what the daemon needs to type it and to tell its sender. Not
@@ -96,6 +99,8 @@ type leaseDelivery struct {
 	// refund gives back the hourly typed-delivery slot this delivery reserved (nil when it took none). Called when
 	// the lease ends without its text ever being typed.
 	refund func()
+	// refused: why a pasteRefused paste can never be typed. Set and read on the goroutine that ran the paste.
+	refused string
 	// approvalShowing / approvalSeen: Claude's approval dialog during the task (said to the sender, noted on done).
 	approvalShowing, approvalSeen bool
 }
@@ -120,11 +125,18 @@ type typedLeases struct {
 
 	// The machine is saved off the reply path: saveLocked marks it dirty and wakes the saver, which writes the
 	// newest snapshot (coalesced). saveNow writes it at once (flush, shutdown).
-	dirty    bool
-	saveCh   chan struct{}
-	saveMu   sync.Mutex
-	evq      []func() // hook events, applied in order by one worker after the daemon has replied
-	evBusy   bool
+	dirty  bool
+	saveCh chan struct{}
+	saveMu sync.Mutex
+	evq    []func() // hook events, applied in order by one worker after the daemon has replied
+	evBusy bool
+
+	// finals: each request's final status for the sender, kept to retry a failed send and to send it again when an
+	// ended request is handed over again (lease_finals.go). finalsBusy: a retry pass runs (flush waits for it).
+	finals     map[string]*finalRecord
+	finalsBusy bool
+	finalsMu   sync.Mutex // serializes writes of the finals file
+
 	logf     func(string, ...any)
 	lastPoll map[string]time.Time // request -> last cancel poll
 
@@ -138,7 +150,7 @@ func newTypedLeases(rt *Runtime) *typedLeases {
 	t := &typedLeases{
 		rt: rt, m: lease.NewManager(time.Now), dels: map[string]*leaseDelivery{}, denied: map[string][]string{},
 		awaiting: map[string][]string{}, pasting: map[string]string{}, lastPoll: map[string]time.Time{},
-		unread: map[string]int{}, goneAt: map[string]time.Time{}, saveCh: make(chan struct{}, 1), logf: func(string, ...any) {},
+		unread: map[string]int{}, goneAt: map[string]time.Time{}, finals: map[string]*finalRecord{}, saveCh: make(chan struct{}, 1), logf: func(string, ...any) {},
 	}
 	t.qcond = sync.NewCond(&t.qmu)
 	if p, err := typedLeasesPath(); err == nil {
@@ -324,7 +336,7 @@ func (t *typedLeases) holds(req string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	l, ok := t.m.Get(req)
-	return ok && !l.Detached
+	return ok && !l.Detached && l.State != lease.Ended // an ended one is never typed again: see resendEnded
 }
 
 // isOpen: req's lease still holds its window's guard.
@@ -433,7 +445,11 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 	t.mu.Lock()
 	if l, ok := t.m.Get(d.req.ID); ok && !(l.Detached && l.Window == win) {
 		t.mu.Unlock()
-		if l.Detached || l.State == lease.Ended {
+		if l.State == lease.Ended {
+			t.resendEnded(ctx, d.req.ID) // handed over again: the server never heard its final
+			return deliverDropped
+		}
+		if l.Detached {
 			return deliverDropped // nothing typed here, and the lease that holds it is not this one to type
 		}
 		return deliverTaken // already a lease: never typed twice
@@ -467,6 +483,7 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 		delete(t.dels, d.req.ID)
 		_ = EndTypedGuard(session, d.req.ID)
 		t.mu.Unlock()
+		t.resendEnded(ctx, d.req.ID)
 		return deliverDropped
 	}
 	var mine bool
@@ -503,10 +520,17 @@ func (t *typedLeases) pasteDone(req, session string, out pasteOutcome) {
 	if d := t.dels[req]; d != nil && out == pasteConfirmed {
 		d.entered = true
 	}
+	why := ""
+	if d := t.dels[req]; d != nil {
+		why = d.refused
+	}
 	effs := t.applyLocked(func(m *lease.Manager) []lease.Effect {
 		var effs []lease.Effect
 		if out == pasteNotTyped {
 			return m.PasteSkipped(req)
+		}
+		if out == pasteRefused {
+			return m.Abandon(req, why)
 		}
 		if out == pasteCancelled {
 			effs = append(effs, m.Cancel(req)...)
@@ -623,6 +647,7 @@ func (t *typedLeases) loop(ctx context.Context) {
 
 // sweep raises the clock- and screen-driven events for every window with open leases.
 func (t *typedLeases) sweep(ctx context.Context) {
+	t.kickFinals(ctx) // finals the server did not take, when their retry is due
 	t.mu.Lock()
 	open := t.m.Open()
 	t.mu.Unlock()
@@ -763,7 +788,9 @@ func (t *typedLeases) sweepWindow(ctx context.Context, win string, open []lease.
 		return
 	}
 	input := ""
-	if !st.InputEmpty && !t.rt.inputIsSuggestion(ctx, z, pane, session, screen, t.mayRemind(win)) {
+	if st.InputEmpty {
+		t.rt.forgetSuggestion(session) // an empty input: whatever was remembered about it is void
+	} else if !t.rt.inputIsSuggestion(ctx, z, pane, session, screen, t.mayRemind(win), false) {
 		input = st.Input
 	}
 	folded := foldedClaudePaste.MatchString(strings.TrimSpace(input))
@@ -873,6 +900,7 @@ func (t *typedLeases) restore() int {
 	if t.path == "" {
 		return 0
 	}
+	t.loadFinals() // finals not yet taken by the server are sent once the bridge has its client
 	snap, err := lease.Load(t.path)
 	if err != nil {
 		t.logf("agent-bridge: could not read the saved typed leases: %v", err)
@@ -953,7 +981,7 @@ func (t *typedLeases) work() {
 // flush waits until every queued effect has run (tests, and the sweep's own ordering).
 func (t *typedLeases) flush() {
 	t.qmu.Lock()
-	for t.working || len(t.queue) > 0 || t.evBusy || len(t.evq) > 0 {
+	for t.working || len(t.queue) > 0 || t.evBusy || len(t.evq) > 0 || t.finalsBusy {
 		t.qcond.Wait()
 	}
 	t.qmu.Unlock()
@@ -1045,7 +1073,7 @@ func (t *typedLeases) typeReminder(ctx context.Context, e lease.TypeText) {
 	}
 	st := parseClaudeScreen(screen)
 	empty := pasteableInput(screen) ||
-		(claudeUIReady(screen) && !st.Dialog && t.rt.inputIsSuggestion(ctx, z, pane, winSession(e.Window), screen, true))
+		(claudeUIReady(screen) && !st.Dialog && t.rt.inputIsSuggestion(ctx, z, pane, winSession(e.Window), screen, true, true))
 	if !empty || st.Busy || turnRunning(screen) || queuedPrompts(screen) {
 		failed("the window is not idle with an empty input")
 		return
@@ -1101,7 +1129,12 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 	t.mu.Lock()
 	d := t.dels[s.Request]
 	client := t.client
-	l, _ := t.m.Get(s.Request)
+	// The lease facts come from the status (stamped when it was created): the lease may be pruned by now. Only the
+	// reminder's outcome is read live, since a reminder that could not be typed (ReminderFailed) clears it after.
+	reminded := s.Reminded
+	if l, ok := t.m.Get(s.Request); ok {
+		reminded = l.Reminded
+	}
 	denied, awaiting := t.denied[s.Request], t.awaiting[s.Request]
 	entered := d != nil && d.entered
 	approvals := d != nil && d.approvalSeen
@@ -1118,7 +1151,7 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 		t.logf("agent-bridge: the %s status of %s waits for the connection to the server", s.Status, s.Request)
 		return
 	}
-	hop := HopRecord{Time: time.Now().UTC(), RequestID: s.Request, Tool: "claude", Target: l.Session, RanIn: l.Session, Mode: "typed"}
+	hop := HopRecord{Time: time.Now().UTC(), RequestID: s.Request, Tool: "claude", Target: s.Session, RanIn: s.Session, Mode: "typed"}
 	if d != nil {
 		hop.Tool, hop.From, hop.Prompt = d.req.Tool, d.req.SenderDeviceID, d.shown
 		if d.waited > 0 {
@@ -1128,9 +1161,7 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 	switch {
 	case s.LateFollowUp:
 		text := "(Share2Us: this answer " + s.Reason + ".)\n\n" + s.Text
-		if err := client.AgentReportResult(ctx, s.Request, "done", capReply(text)); err != nil {
-			t.logf("agent-bridge: the late answer for %s was not taken: %v", s.Request, err)
-		}
+		t.sendFinal(ctx, client, s.Request, "done", capReply(text))
 	case s.Status == lease.StatusDone:
 		out := s.Text
 		if strings.TrimSpace(out) == "" {
@@ -1148,23 +1179,23 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 		}
 		hop.Status = "done"
 		_ = AppendHop(hop)
-		_ = client.AgentReportResult(ctx, s.Request, "done", out)
+		t.sendFinal(ctx, client, s.Request, "done", out)
 	case s.Status == lease.StatusFailed:
-		if s.Reason == lease.ReasonDeadlineNotStarted && d != nil && d.refund != nil {
-			d.refund() // never typed: the hourly slot it took is given back
+		if !s.PasteSent && d != nil && d.refund != nil {
+			d.refund() // never typed (deadline, or typed delivery turned off): the hourly slot it took is given back
 		}
 		hop.Status = "failed"
 		_ = AppendHop(hop)
-		_ = client.AgentReportResult(ctx, s.Request, "failed", leaseFailedText(s.Reason))
+		t.sendFinal(ctx, client, s.Request, "failed", leaseFailedText(s.Reason))
 	case s.Status == lease.StatusCancelled:
 		// The server already has the cancel; nothing to report. A task whose text sits unsent in the input is the
 		// owner's to clear.
 		hop.Status = "cancelled"
 		_ = AppendHop(hop)
-		if !l.PasteSent && d != nil && d.refund != nil {
+		if !s.PasteSent && d != nil && d.refund != nil {
 			d.refund() // cancelled before its text was ever typed
 		}
-		if !entered && l.PasteSent {
+		if !entered && s.PasteSent {
 			t.rt.notify("Share2Us", "A prompt in your "+hop.Tool+" input was cancelled by its sender and was NOT submitted. You can clear it.")
 		}
 	case s.Status == lease.StatusWaiting:
@@ -1179,7 +1210,7 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 		case lease.ReasonInterrupted:
 			text = "The turn in the " + hop.Tool + " window was interrupted before the agent reported this task; Share2Us waits for its report."
 		default:
-			if !l.Reminded {
+			if !reminded {
 				return // the reminder could not be typed (ReminderFailed): nothing to say yet
 			}
 			text = "The " + hop.Tool + " window went idle without a report for this task; Share2Us reminded the agent once."
@@ -1216,9 +1247,16 @@ func (rt *Runtime) leaseControl(req daemonctl.Request) (daemonctl.Response, bool
 			return func() int { return 0 }
 		}
 		links := rt.channelCaller.chain(req.PeerPID)
-		if pid, ok := rt.channelCaller.cachedChainPID(links, session); ok {
-			return func() int { return pid }
+		if pid, at, ok := rt.channelCaller.cachedChainMatch(links, session); ok {
+			return func() int {
+				if codexNearer(links, at) {
+					return 0 // a nested Codex session is nearer: never its parent's window
+				}
+				return pid
+			}
 		}
+		// Not in the last discovery (none fresh, a Claude process started since, a Codex one): discovered now, in
+		// the worker, against the ancestry captured above.
 		return func() int { return rt.channelCaller.chainSessionPID(links, session) }
 	}
 	switch req.Op {

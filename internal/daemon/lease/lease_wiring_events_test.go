@@ -173,3 +173,36 @@ func TestLease_PasteSkippedAfterItsTurnStartedIsNeverRetyped(t *testing.T) {
 		t.Fatalf("pasted again: %+v", effs)
 	}
 }
+
+// Every status carries the lease facts its caller needs, as they were when it was created (the lease may be pruned
+// before the caller runs it).
+func TestLease_StatusesCarryTheirLease(t *testing.T) {
+	h := newHarness(t)
+	h.typedBusy("A")
+	h.m.leases["A"].Session = "sess"
+	effs := h.do(h.m.Cancel("A"))
+	var got *SendStatus
+	for _, e := range effs {
+		if s, ok := e.(SendStatus); ok && s.Request == "A" {
+			got = &s
+		}
+	}
+	if got == nil || got.Session != "sess" || got.Window != W || !got.PasteSent {
+		t.Fatalf("status = %+v", got)
+	}
+}
+
+// Abandon ends a never-typed pending lease as not started, with one final status; a typed one is left alone.
+func TestLease_AbandonEndsANeverTypedLease(t *testing.T) {
+	h := newHarness(t)
+	h.pendingInFlight("A")
+	effs := h.do(h.m.Abandon("A", "typed delivery was turned off"))
+	if f := wantOneFinal(t, effs, "A", StatusFailed, false); f.Reason != "typed delivery was turned off" || f.PasteSent {
+		t.Fatalf("final = %+v", f)
+	}
+	h.wantState("A", Ended)
+	h.typedBusy("B")
+	if effs := h.do(h.m.Abandon("B", "off")); len(effs) != 0 {
+		t.Fatalf("a typed lease was abandoned: %+v", effs)
+	}
+}

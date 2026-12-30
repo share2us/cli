@@ -43,6 +43,12 @@ func Save(path string, snap Snapshot) error {
 	if err != nil {
 		return err
 	}
+	return WriteOwnerOnly(path, data)
+}
+
+// WriteOwnerOnly writes data to path atomically (a synced temp file in the same directory, renamed over path),
+// readable by the owner only: the lease files hold report text.
+func WriteOwnerOnly(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

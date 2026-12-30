@@ -263,8 +263,16 @@ func (m *Manager) final(l *Lease, s SendStatus, effs []Effect) []Effect {
 	l.FinalSent = true
 	l.FinalStatus = s.Status
 	l.FinalReason = s.Reason
+	return append(effs, stamp(l, s))
+}
+
+// stamp fills a status with the lease facts its sender-side handling needs, as they are when it is created: the
+// caller runs it later, when the lease may already be pruned.
+func stamp(l *Lease, s SendStatus) SendStatus {
 	s.Request = l.Request
-	return append(effs, s)
+	s.Session, s.Window = l.Session, l.Window
+	s.PasteSent, s.Reminded = l.PasteSent, l.Reminded
+	return s
 }
 
 // lateAllowed: only a cancelled or failed final gets a late follow-up; a done final never does.
@@ -292,7 +300,7 @@ func (m *Manager) late(l *Lease, effs []Effect) []Effect {
 	default:
 		reason = ReasonLateFailed
 	}
-	return append(effs, SendStatus{Request: l.Request, Status: StatusDone, Text: l.Report, Reason: reason, LateFollowUp: true})
+	return append(effs, stamp(l, SendStatus{Status: StatusDone, Text: l.Report, Reason: reason, LateFollowUp: true}))
 }
 
 func (m *Manager) end(l *Lease, effs []Effect) []Effect {
@@ -445,7 +453,7 @@ func (m *Manager) Deliver(d Delivery) []Effect {
 	w.dialog = d.Dialog
 	w.unknown = false
 	effs := m.syncGuard(d.Window, nil)
-	effs = append(effs, SendStatus{Request: d.Request, Status: StatusWaiting})
+	effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting}))
 	return m.pump(d.Window, effs)
 }
 
@@ -491,11 +499,11 @@ func (m *Manager) PasteResult(req string, ok bool) []Effect {
 			l.candStopped = false
 			l.candLastMsg = ""
 			l.candCut = false
-			effs = append(effs, SendStatus{Request: req, Status: StatusWaiting, Reason: ReasonNotConfirmed})
+			effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonNotConfirmed}))
 		} else if l.candCut {
 			l.candCut = false
 			l.State = Interrupted // as for a typed lease (row 21): then the reminder path
-			effs = append(effs, SendStatus{Request: req, Status: StatusWaiting, Reason: ReasonInterrupted})
+			effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonInterrupted}))
 		} else if l.candidate != "" {
 			l.State = Owned
 			l.OwnedPromptID = l.candidate
@@ -757,7 +765,7 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 			reminded = true
 			effs = append(effs,
 				TypeText{Request: l.Request, Window: win, Text: ReminderText(l.Request)},
-				SendStatus{Request: l.Request, Status: StatusWaiting, Reason: "reminded to report"})
+				stamp(l, SendStatus{Status: StatusWaiting, Reason: "reminded to report"}))
 		case Reminded:
 			effs = m.final(l, SendStatus{Status: StatusFailed, Reason: ReasonNoReport}, effs)
 			effs = m.end(l, effs)
@@ -810,10 +818,10 @@ func (m *Manager) Interrupt(win, id string) []Effect {
 			// Not quiet yet: a queued or merged prompt may still belong to it (row 21).
 			l.OwnStopped = false
 			l.State = Interrupted
-			effs = append(effs, SendStatus{Request: l.Request, Status: StatusWaiting, Reason: ReasonInterrupted})
+			effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonInterrupted}))
 		case Typed, Reminded:
 			l.State = Interrupted
-			effs = append(effs, SendStatus{Request: l.Request, Status: StatusWaiting, Reason: ReasonInterrupted})
+			effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonInterrupted}))
 		case Lingering:
 			// Its own proven turn, or a lingering lease that already reported: the reporting turn is over.
 			if (id != "" && l.OwnedPromptID == id) || l.HasReport {
@@ -990,6 +998,35 @@ func (m *Manager) Deadline(req string) []Effect {
 	effs := m.final(l, SendStatus{Status: StatusFailed, Reason: ReasonDeadline}, nil)
 	l.State = Lingering // row 40
 	return effs
+}
+
+// EndedRecently: req ended here and is still remembered (Deliver ignores it).
+func (m *Manager) EndedRecently(req string) bool {
+	if l, ok := m.leases[req]; ok {
+		return l.State == Ended
+	}
+	_, ok := m.ended[req]
+	return ok
+}
+
+// Abandon: the caller can no longer type a pending lease's text at all (typed delivery was turned off for the
+// session, or its binding is gone). A lease whose text was never typed ends as not started, with reason and one
+// final status. A lease whose paste may have landed is left to the usual rows.
+func (m *Manager) Abandon(req, reason string) []Effect {
+	l, ok := m.leases[req]
+	if !ok || !l.open() || l.State != Pending {
+		return nil
+	}
+	if l.PasteInFlight {
+		// Its paste was handed to the caller, which reports it never started.
+		l.PasteInFlight = false
+		l.PasteSent = false
+	}
+	if l.PasteSent {
+		return nil
+	}
+	effs := m.final(l, SendStatus{Status: StatusFailed, Reason: reason}, nil)
+	return m.end(l, effs)
 }
 
 // Stale: row 41. One release ask per lease open past StaleAfter; no state change.
