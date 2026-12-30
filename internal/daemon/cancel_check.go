@@ -80,7 +80,7 @@ var startPoll = 500 * time.Millisecond
 // typedTurnStarted: the window submitted this hop (its prompt hook bound the prompt id), so
 // the running turn is the hop's, not the owner's.
 func typedTurnStarted(session, request string) bool {
-	return TypedGuardRequest(session) == request && TypedGuardPromptID(session) != ""
+	return TypedGuardPromptID(session, request) != ""
 }
 
 // interruptTypedTurn stops a cancelled hop in an open window with one Escape, which is how
@@ -93,7 +93,7 @@ func (rt *Runtime) interruptTypedTurn(ctx context.Context, deps Deps, session, r
 	t := time.NewTicker(startPoll)
 	defer t.Stop()
 	for {
-		if TypedGuardRequest(session) != request {
+		if !TypedGuardOpen(session, request) {
 			return // the turn ended or the window closed
 		}
 		if typedTurnStarted(session, request) {

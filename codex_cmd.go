@@ -80,7 +80,7 @@ func (a app) codexWindowHook(event string, in hookInput, call func(daemonctl.Req
 		}
 		_ = daemon.BindTypedPromptID(in.SessionID, in.Prompt, in.TurnID)
 	case daemon.CodexStopHook:
-		if in.TurnID != "" && daemon.TypedGuardPromptID(in.SessionID) == in.TurnID {
+		if in.TurnID != "" && daemon.TypedGuardBound(in.SessionID, in.TurnID) {
 			_, _ = call(daemonctl.Request{Op: "codex-turn-done", Args: map[string]string{
 				"session": in.SessionID, "turn": in.TurnID, "reply": strings.TrimSpace(in.LastAssistantMessage)}})
 		}
