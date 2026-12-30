@@ -522,6 +522,10 @@ func (rt *Runtime) scheduler(ctx context.Context, opts Options, deps Deps) {
 			if n := rt.hub().releaseOrphans(rt.sessionIdleFunc()); n > 0 {
 				deps.logf("agent-bridge: released %d restored request(s) whose session is idle", n)
 			}
+			// A typed-guard marker that does not parse would otherwise block that window until a tool call clears it.
+			if n := SweepCorruptTypedGuards(OrphanGuardAgeDaemonUp); n > 0 {
+				deps.logf("agent-bridge: removed %d corrupt typed-guard marker(s)", n)
+			}
 			now := time.Now()
 			// Ask in the app, on the portal and by email: a headless machine shows no desktop notice. A failed ask is retried.
 			for _, g := range rt.hub().unaskedStaleGuards(now, staleGuardAfter, guardAskRetry) {

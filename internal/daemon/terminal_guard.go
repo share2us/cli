@@ -253,14 +253,23 @@ func beginTypedGuard(session, request string, pid int, queued bool) error {
 // corrupt or unreadable marker is left to the orphan sweep.
 func sweepOlderTypedGuards(session, request string, created time.Time) {
 	for _, e := range typedGuardEntries(session) {
-		if e.placeholder || e.record.Request == request || !e.record.Created.Before(created) {
+		if e.placeholder || e.record.Request == request || !sortsBefore(e.record, created, request) {
 			continue
 		}
 		other := e.record.Request
 		_ = removeGuardFileIf(e.path, session, func(r terminalGuardRecord) bool {
-			return r.Request == other && r.Created.Before(created)
+			return r.Request == other && sortsBefore(r, created, request)
 		})
 	}
+}
+
+// sortsBefore: r sorts before a record of request created at created, in typedGuardEntries' order (creation time,
+// then request). Two begins in one clock tick then leave exactly one marker: the one that sorts last.
+func sortsBefore(r terminalGuardRecord, created time.Time, request string) bool {
+	if !r.Created.Equal(created) {
+		return r.Created.Before(created)
+	}
+	return r.Request < request
 }
 
 // typedGuardEntry is one open typed-guard record and the file it lives in.
@@ -300,7 +309,7 @@ func typedGuardEntries(session string) []typedGuardEntry {
 			continue
 		}
 		path := filepath.Join(dir, name)
-		switch record, state := readTypedMarker(path, session); state {
+		switch record, state := readTypedMarker(path); state {
 		case markerOK:
 			out = append(out, typedGuardEntry{path: path, record: record})
 		case markerLocked, markerCorrupt:
@@ -330,7 +339,9 @@ const (
 	markerCorrupt // read, but not a typed-guard record of this session with a request
 )
 
-func readTypedMarker(path, session string) (terminalGuardRecord, markerState) {
+// readTypedMarker reads a typed-guard marker file. Its record must name the session its file name carries
+// (active-<sha(session)>[-<sha(request)>].json) and a request; anything else that was read is corrupt.
+func readTypedMarker(path string) (terminalGuardRecord, markerState) {
 	data, err := readFileRetry(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return terminalGuardRecord{}, markerGone
@@ -339,7 +350,8 @@ func readTypedMarker(path, session string) (terminalGuardRecord, markerState) {
 		return terminalGuardRecord{}, markerLocked
 	}
 	var record terminalGuardRecord
-	if json.Unmarshal(data, &record) != nil || record.Session != session || record.Request == "" {
+	if json.Unmarshal(data, &record) != nil || record.Request == "" || record.Session == "" ||
+		markerSessionHash(filepath.Base(path)) != guardHash(record.Session) {
 		return terminalGuardRecord{}, markerCorrupt
 	}
 	return record, markerOK
@@ -347,9 +359,18 @@ func readTypedMarker(path, session string) (terminalGuardRecord, markerState) {
 
 // removeCorruptGuardFile removes path only while it still reads as corrupt, re-checking on each Windows retry: a
 // marker that has since been rewritten with a real record, or that cannot be read at all, is left alone.
-func removeCorruptGuardFile(path, session string) error {
+// markerSessionHash is the sha(session) part of a typed-guard marker's file name ("" if the name is not one).
+func markerSessionHash(name string) string {
+	rest, ok := strings.CutPrefix(name, "active-")
+	if !ok || !strings.HasSuffix(rest, ".json") || len(rest) < 64 {
+		return ""
+	}
+	return rest[:64]
+}
+
+func removeCorruptGuardFile(path string) error {
 	for i := 0; ; i++ {
-		if _, state := readTypedMarker(path, session); state != markerCorrupt {
+		if _, state := readTypedMarker(path); state != markerCorrupt {
 			return nil
 		}
 		err := os.Remove(path)
@@ -381,13 +402,68 @@ type TypedGuard struct {
 	Request  string
 	PromptID string
 	Queued   bool
+	// Placeholder: the marker exists but its record is unknown (Request is "unreadable:<name>"). It counts for the
+	// deny, but is never bound, completed or abandoned.
+	Placeholder bool
+}
+
+// TypedGuardBusy: session has a typed-guard marker that keeps `agent run` out. A marker that does not parse counts
+// only while it is younger than orphanAge (the orphan sweeps remove it after that), so it cannot block runs forever;
+// a real record, or a marker that cannot be read at all, always counts.
+func TypedGuardBusy(session string, orphanAge time.Duration) bool {
+	for _, e := range typedGuardEntries(session) {
+		if !e.corrupt || !olderThan(e.path, orphanAge) {
+			return true
+		}
+	}
+	return false
+}
+
+// olderThan: path is a regular file last written at least age ago.
+func olderThan(path string, age time.Duration) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) >= age
+}
+
+// SweepCorruptTypedGuards removes every session's typed-guard markers that do not parse and are older than minAge
+// (the daemon's guard sweep), and returns how many it removed. A marker that cannot be read is never removed.
+func SweepCorruptTypedGuards(minAge time.Duration) int {
+	base, err := userConfigDir()
+	if err != nil {
+		return 0
+	}
+	dir := terminalGuardDir(base)
+	names, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, entry := range names {
+		if markerSessionHash(entry.Name()) == "" {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if !olderThan(path, minAge) {
+			continue
+		}
+		if _, state := readTypedMarker(path); state != markerCorrupt {
+			continue
+		}
+		if removeCorruptGuardFile(path) == nil {
+			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // TypedGuards lists session's open typed-guard records, oldest first.
 func TypedGuards(session string) []TypedGuard {
 	var out []TypedGuard
 	for _, e := range typedGuardEntries(session) {
-		out = append(out, TypedGuard{Request: e.record.Request, PromptID: e.record.PromptID, Queued: e.record.Queued})
+		out = append(out, TypedGuard{Request: e.record.Request, PromptID: e.record.PromptID, Queued: e.record.Queued,
+			Placeholder: e.placeholder})
 	}
 	return out
 }
@@ -446,7 +522,7 @@ func BindTypedPromptID(session, prompt, promptID string) bool {
 	}
 	for _, e := range typedGuardEntries(session) {
 		record := e.record
-		if record.PromptID != "" || !strings.Contains(prompt, ", request "+record.Request+":") {
+		if e.placeholder || record.PromptID != "" || !strings.Contains(prompt, ", request "+record.Request+":") {
 			continue
 		}
 		record.PromptID = promptID
@@ -770,13 +846,12 @@ func ClearOrphanTypedGuard(session, request string, minAge time.Duration) bool {
 			continue
 		}
 		found = true
-		info, err := os.Stat(e.path)
-		if err != nil || !info.Mode().IsRegular() || time.Since(info.ModTime()) < minAge {
+		if !olderThan(e.path, minAge) {
 			continue
 		}
 		switch {
 		case e.corrupt:
-			_ = removeCorruptGuardFile(e.path, session)
+			_ = removeCorruptGuardFile(e.path)
 		case !e.placeholder:
 			_ = removeGuardFileIf(e.path, session, func(r terminalGuardRecord) bool { return r.Request == request })
 		}

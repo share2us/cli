@@ -5,6 +5,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -238,5 +240,60 @@ func TestOwnerPromptRegistersGuardOnlyWhenMissing(t *testing.T) {
 	registered = false // daemon restarted after SessionStart
 	if !ensureChannelGuardReady("s1", call) || registrationCalls != 1 {
 		t.Fatal("owner prompt did not recover missing daemon registration")
+	}
+}
+
+// A marker that does not parse is an "unreadable:" placeholder: it still denies tool use, but the hooks never abandon,
+// complete or bind it (the daemon must never be sent an "unreadable:" request id).
+func TestPlaceholderMarkerIsNeverAbandoned(t *testing.T) {
+	config := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", config)
+	sum := func(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
+	dir := filepath.Join(config, "share2us", "agents", "terminal-guards")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "active-"+sum("session-1")+"-"+sum("request-1")+".json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var sent []daemonctl.Request
+	old := abandonTypedCall
+	abandonTypedCall = func(req daemonctl.Request) (daemonctl.Response, bool) {
+		sent = append(sent, req)
+		return daemonctl.Response{OK: true}, true
+	}
+	t.Cleanup(func() { abandonTypedCall = old })
+	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"type":"user","uuid":"owner","parentUuid":"root","message":{"role":"user","content":"my own turn"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previous := os.Stdin
+	defer func() { os.Stdin = previous }()
+	for _, event := range []string{"pre-tool-use", "stop"} {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := hookInput{SessionID: "session-1", PromptID: "prompt-owner", ToolUseID: "tool-owner", TranscriptPath: transcript,
+			CWD: t.TempDir(), ToolName: "Bash", ToolInput: map[string]any{"command": "echo owner"}}
+		if err := json.NewEncoder(writer).Encode(in); err != nil {
+			t.Fatal(err)
+		}
+		writer.Close()
+		os.Stdin = reader
+		var out bytes.Buffer
+		(app{stdout: &out}).agentHook([]string{event})
+		reader.Close()
+		if event == "pre-tool-use" && !strings.Contains(out.String(), `"permissionDecision":"deny"`) {
+			t.Fatalf("a placeholder marker did not deny tool use: %q", out.String())
+		}
+	}
+	for _, req := range sent {
+		if strings.HasPrefix(req.Args["request_id"], "unreadable:") {
+			t.Fatalf("sent %s for a placeholder: %+v", req.Op, req)
+		}
+	}
+	if len(daemon.TypedGuardRequests("session-1")) != 1 {
+		t.Fatal("the placeholder marker was removed")
 	}
 }

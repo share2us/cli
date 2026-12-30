@@ -414,3 +414,164 @@ func TestLockedMarkerNeverSweptAsCorrupt(t *testing.T) {
 		t.Fatalf("a locked marker was removed: %v", err)
 	}
 }
+
+// Two begins in one clock tick: the tie is broken on the request, the order typedGuardEntries sorts by, so exactly
+// one marker survives (the one sorting last), whichever sweep runs first.
+func TestBeginTypedGuardSweepBreaksTiesOnRequest(t *testing.T) {
+	for _, first := range []string{"req-a", "req-b"} {
+		t.Run(first, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			tick := time.Now().UTC()
+			for _, r := range []string{"req-a", "req-b"} {
+				if err := writeTypedGuardAt("s1", r, 123, false, tick); err != nil {
+					t.Fatal(err)
+				}
+			}
+			second := map[string]string{"req-a": "req-b", "req-b": "req-a"}[first]
+			sweepOlderTypedGuards("s1", first, tick)
+			sweepOlderTypedGuards("s1", second, tick)
+			if got := TypedGuardRequests("s1"); !reflect.DeepEqual(got, []string{"req-b"}) {
+				t.Fatalf("markers after a tie = %v, want only req-b", got)
+			}
+		})
+	}
+}
+
+func writeCorruptMarker(t *testing.T, session, name string, age time.Duration) string {
+	t.Helper()
+	path, _ := typedGuardPath(session, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"session":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	when := time.Now().Add(-age)
+	if err := os.Chtimes(path, when, when); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TypedGuards marks placeholders so the hooks never bind, complete or abandon an "unreadable:" id.
+func TestTypedGuardsMarkPlaceholders(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := AddTypedGuard("s1", "req-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	writeCorruptMarker(t, "s1", "req-2", 0)
+	var real, placeholders int
+	for _, g := range TypedGuards("s1") {
+		if g.Placeholder != strings.HasPrefix(g.Request, "unreadable:") {
+			t.Fatalf("placeholder flag wrong on %+v", g)
+		}
+		if g.Placeholder {
+			placeholders++
+		} else {
+			real++
+		}
+	}
+	if real != 1 || placeholders != 1 {
+		t.Fatalf("real=%d placeholders=%d", real, placeholders)
+	}
+	// A prompt naming the placeholder id must not bind it (that would rewrite the corrupt file as a real record).
+	for _, g := range TypedGuards("s1") {
+		if g.Placeholder && BindTypedPromptID("s1", "[Share2Us] from device x, request "+g.Request+":\n\nwork", "p-1") {
+			t.Fatal("a placeholder was bound")
+		}
+	}
+	if !TypedGuards("s1")[0].Placeholder && !TypedGuards("s1")[1].Placeholder {
+		t.Fatal("the placeholder became a real record")
+	}
+}
+
+// A corrupt marker blocks `agent run` only while it is younger than the orphan age; a locked one always does.
+func TestTypedGuardBusyIgnoresOldCorruptMarkers(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if TypedGuardBusy("s1", OrphanGuardAgeDaemonUp) {
+		t.Fatal("an empty window is busy")
+	}
+	path := writeCorruptMarker(t, "s1", "req-1", 0)
+	if !TypedGuardBusy("s1", OrphanGuardAgeDaemonUp) {
+		t.Fatal("a young corrupt marker does not make the window busy")
+	}
+	old := time.Now().Add(-OrphanGuardAgeDaemonUp - time.Minute)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if TypedGuardBusy("s1", OrphanGuardAgeDaemonUp) {
+		t.Fatal("an old corrupt marker keeps the window busy forever")
+	}
+	if err := AddTypedGuard("s2", "req-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	real, _ := typedGuardPath("s2", "req-1")
+	if err := os.Chtimes(real, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if !TypedGuardBusy("s2", OrphanGuardAgeDaemonUp) {
+		t.Fatal("an old real marker is not busy")
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := os.Chmod(real, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(real, 0o600) })
+		if !TypedGuardBusy("s2", OrphanGuardAgeDaemonUp) {
+			t.Fatal("an old locked marker is not busy")
+		}
+	}
+}
+
+// The daemon's guard sweep removes old corrupt markers of every session, and nothing else.
+func TestSweepCorruptTypedGuards(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	age := OrphanGuardAgeDaemonUp + time.Minute
+	oldCorrupt := writeCorruptMarker(t, "s1", "req-1", age)
+	youngCorrupt := writeCorruptMarker(t, "s2", "req-1", 0)
+	// Valid JSON in a file named for another session is corrupt too.
+	foreign, _ := typedGuardPath("s3", "req-1")
+	if err := writeGuardFile(foreign, terminalGuardRecord{Session: "not-s3", Request: "req-1", PID: 123}); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-age)
+	_ = os.Chtimes(foreign, old, old)
+	if err := AddTypedGuard("s4", "req-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	valid, _ := typedGuardPath("s4", "req-1")
+	_ = os.Chtimes(valid, old, old)
+	if err := writeTerminalGuard("s5", "proof", terminalGuardRecord{Session: "s5", PID: 123}); err != nil {
+		t.Fatal(err)
+	}
+	proof, _ := terminalGuardPath("s5", "proof")
+	if err := os.WriteFile(proof, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(proof, old, old)
+	if n := SweepCorruptTypedGuards(OrphanGuardAgeDaemonUp); n != 2 {
+		t.Fatalf("swept %d, want 2", n)
+	}
+	for _, p := range []string{oldCorrupt, foreign} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Fatalf("old corrupt marker %s survived", filepath.Base(p))
+		}
+	}
+	for _, p := range []string{youngCorrupt, valid, proof} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Fatalf("%s was removed: %v", filepath.Base(p), err)
+		}
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		locked := writeCorruptMarker(t, "s6", "req-1", age)
+		if err := os.Chmod(locked, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o600) })
+		_ = os.Chtimes(locked, old, old)
+		SweepCorruptTypedGuards(OrphanGuardAgeDaemonUp)
+		if _, err := os.Lstat(locked); err != nil {
+			t.Fatal("a locked marker was swept")
+		}
+	}
+}

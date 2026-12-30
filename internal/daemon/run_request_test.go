@@ -6,6 +6,8 @@ package daemon
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -299,5 +301,31 @@ func TestBashModeInputIgnoresTranscriptBoxes(t *testing.T) {
 	real := rule + "\n!\u00a0 echo ok\n" + rule + "\n  ! for shell mode\n"
 	if got, ok := bashModeInput(fake + real); !ok || got != "echo ok" {
 		t.Fatalf("bottom box = %q, %v", got, ok)
+	}
+}
+
+// A corrupt marker blocks runs only until it is older than the orphan age, so it cannot lock out `agent run` forever.
+func TestOldCorruptMarkerDoesNotBlockRuns(t *testing.T) {
+	for _, tc := range []struct {
+		age   time.Duration
+		typed bool
+	}{{0, false}, {OrphanGuardAgeDaemonUp + time.Minute, true}} {
+		runtime, _, z := runHarness(t, "", clicore.ApprovalState{ID: "r-1", Kind: "run", Status: "approved"})
+		path, _ := typedGuardPath("win-1", "corrupt")
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Now().Add(-tc.age)
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+		suggest(t, runtime, "echo hi")
+		waitIdle(t, runtime)
+		if typed := z.enters() == 1; typed != tc.typed {
+			t.Fatalf("corrupt marker aged %s: typed=%v, want %v", tc.age, typed, tc.typed)
+		}
 	}
 }

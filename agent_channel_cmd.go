@@ -168,6 +168,11 @@ func (a app) agentHook(args []string) int {
 		var open []string
 		notStarted := 0
 		for _, g := range guards {
+			if g.Placeholder {
+				// Its record is unknown: it still denies, but is never abandoned or released here.
+				open = append(open, g.Request)
+				continue
+			}
 			if daemon.TypedHopNotStarted(in.SessionID, g.Request, in.TranscriptPath) {
 				notStarted++ // queued behind the owner's turn and not submitted yet: it doesn't apply to this turn
 				continue
@@ -228,6 +233,9 @@ func (a app) agentHook(args []string) int {
 		// later-turn checks run per record. Replaced by the lease manager in slice 2c.
 		request := ""
 		for _, g := range daemon.TypedGuards(in.SessionID) {
+			if g.Placeholder {
+				continue // an unknown record is never completed or abandoned; it clears as an orphan
+			}
 			if g.PromptID != "" {
 				if in.PromptID == g.PromptID {
 					if request == "" {
@@ -408,8 +416,11 @@ func completeHookTurn(session, request, reply string, call daemon.ChannelCaller)
 // A distinct Claude prompt_id means the typed turn is no longer the turn
 // executing tools. Only an acknowledged daemon cancellation clears the marker;
 // without the daemon, the later turn bypasses that stale marker by prompt id.
+// abandonTypedCall is the daemon call abandonTypedTurn makes (a test seam).
+var abandonTypedCall = daemonctl.Call
+
 func (a app) abandonTypedTurn(session, request string) {
-	resp, ok := daemonctl.Call(daemonctl.Request{Op: "channel-abandon-typed", Args: map[string]string{
+	resp, ok := abandonTypedCall(daemonctl.Request{Op: "channel-abandon-typed", Args: map[string]string{
 		"session": session, "request_id": request,
 	}})
 	if ok && resp.OK {
