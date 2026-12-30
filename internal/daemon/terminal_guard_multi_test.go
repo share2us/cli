@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -194,5 +195,19 @@ func TestBeginTypedGuardReplacesALeftover(t *testing.T) {
 	}
 	if got := TypedGuardRequests("s2"); len(got) != 1 {
 		t.Fatalf("another window's marker was removed: %v", got)
+	}
+}
+
+// A config dir with glob characters in its path must not hide the markers (the guard would fail open).
+func TestTypedGuardsFoundUnderAGlobLikeConfigDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "[work]*?")
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return dir, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	if err := AddTypedGuard("s1", "req-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	if got := TypedGuardRequests("s1"); len(got) != 1 || got[0] != "req-1" {
+		t.Fatalf("markers = %v", got)
 	}
 }

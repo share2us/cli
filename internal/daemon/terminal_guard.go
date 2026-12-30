@@ -266,12 +266,24 @@ func typedGuardEntries(session string) []typedGuardEntry {
 		return nil
 	}
 	dir := terminalGuardDir(base)
-	paths, _ := filepath.Glob(filepath.Join(dir, "active-"+guardHash(session)+"-*.json"))
-	paths = append(paths, filepath.Join(dir, "active-"+guardHash(session)+".json"))
+	// Names are matched by prefix, not a glob over the full path: a config dir with '[' or '*' in it must not hide
+	// every marker (the guard would fail open).
+	prefix, legacy := "active-"+guardHash(session)+"-", "active-"+guardHash(session)+".json"
+	names, _ := os.ReadDir(dir)
 	var out []typedGuardEntry
-	for _, path := range paths {
+	for _, n := range names {
+		name := n.Name()
+		if name != legacy && !(strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".json")) {
+			continue
+		}
+		path := filepath.Join(dir, name)
 		if record, ok := readGuardFile(path, session); ok && record.Request != "" {
 			out = append(out, typedGuardEntry{path: path, record: record})
+		} else if _, err := readFileRetry(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			// A marker that exists but cannot be read (held open on Windows) still guards: fail closed. Its request
+			// is unknown, so nothing binds or ends it here; a later read sees the real record.
+			out = append(out, typedGuardEntry{path: path, record: terminalGuardRecord{Session: session,
+				Request: "unreadable:" + name}})
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {

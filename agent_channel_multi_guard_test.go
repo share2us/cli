@@ -38,7 +38,11 @@ func runPreToolUseNoDaemon(t *testing.T, session string) string {
 // ageTypedGuard backdates the on-disk record of request so the orphan rule sees it as abandoned.
 func ageTypedGuard(t *testing.T, request string, by time.Duration) {
 	t.Helper()
-	dir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "share2us", "agents", "terminal-guards")
+	cfg, err := os.UserConfigDir() // the root the daemon package uses on every OS (setConfigHome points it here)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(cfg, "share2us", "agents", "terminal-guards")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +63,7 @@ func ageTypedGuard(t *testing.T, request string, by time.Duration) {
 
 // Slice 2b: with the daemon unreachable the hook denies while ANY open record remains, not just the oldest.
 func TestTwoTypedHopsFailClosedWithoutDaemon(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	setConfigHome(t, t.TempDir())
 	if err := daemon.AddTypedGuard("session-1", "request-1", 123); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +86,7 @@ func TestTwoTypedHopsFailClosedWithoutDaemon(t *testing.T) {
 
 // Ending one lease keeps the other's record and the window guard.
 func TestEndingOneTypedHopKeepsTheOthersGuard(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	setConfigHome(t, t.TempDir())
 	if err := daemon.AddTypedGuard("session-1", "request-1", 123); err != nil {
 		t.Fatal(err)
 	}
