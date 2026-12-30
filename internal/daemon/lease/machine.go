@@ -499,6 +499,9 @@ func (m *Manager) PasteResult(req string, ok bool) []Effect {
 func (m *Manager) UserPromptSubmit(win, id, prompt string, running bool) []Effect {
 	w := m.win(win)
 	m.touch(win)
+	if id == "" {
+		return nil // no prompt id: it can neither start a provable turn nor bind an owned lease
+	}
 	if running || (w.turn != "" && id == w.turn) {
 		return nil // row 6: text joined the running turn; not provable whose
 	}
@@ -657,6 +660,8 @@ func (m *Manager) quietLease(l *Lease, effs []Effect) []Effect {
 		return m.endReported(l, false, effs)
 	case l.State == Lingering && l.HasReport && (l.turnEnded || l.ReportTurnDone):
 		return m.endLingering(l, effs)
+	case l.State == Lingering && l.ownStopped:
+		return m.endLingering(l, effs) // cancelled/deadline after its own Stop: its turn is over once quiet
 	case l.State == Owned && l.ownStopped:
 		effs = m.final(l, SendStatus{Status: StatusDone, Text: l.lastMessage, NoReport: true}, effs)
 		return m.end(l, effs)
@@ -685,7 +690,10 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 	var effs []Effect
 	reminded := false
 	for _, l := range m.inWindow(win) {
-		if input != "" && strings.Contains(input, l.Request) {
+		// The request id in the input holds the lease (its task text may not be submitted yet). Not for a lease
+		// already reminded: the id there may be the reminder itself, typed but not sent, and a reminded lease
+		// must still fail when idle comes again.
+		if input != "" && !l.Reminded && strings.Contains(input, l.Request) {
 			continue
 		}
 		if m.quiet(w) {
@@ -736,6 +744,7 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 // Interrupt: rows 20 to 22 (and 36). Codex runs no hook on Esc, so a Codex lease ignores it.
 func (m *Manager) Interrupt(win, id string) []Effect {
 	w := m.win(win)
+	quietBefore := m.quiet(w) // an own-stopped owned lease settles as row 13 only once the window was quiet
 	m.touch(win)
 	w.turn = ""
 	w.lastStop = time.Time{}
@@ -748,10 +757,12 @@ func (m *Manager) Interrupt(win, id string) []Effect {
 		case Reported:
 			effs = m.endReported(l, !turnFinished(l), effs)
 		case Owned:
-			if l.ownStopped {
-				effs = m.quietLease(l, effs) // its own turn already ended: settle as row 13
+			if l.ownStopped && quietBefore {
+				effs = m.quietLease(l, effs) // its own turn ended and the window stayed quiet: row 13
 				continue
 			}
+			// Not quiet yet: a queued or merged prompt may still belong to it (row 21).
+			l.ownStopped = false
 			l.State = Interrupted
 			effs = append(effs, SendStatus{Request: l.Request, Status: StatusWaiting, Reason: ReasonInterrupted})
 		case Typed, Reminded:
@@ -854,9 +865,11 @@ func (m *Manager) Cancel(req string) []Effect {
 		l.State = Lingering // row 35, no Esc
 		return m.final(l, cancelled, nil)
 	case Owned:
-		if l.ownStopped {
-			return m.quietLease(l, nil) // its own turn already ended: settle as row 13 first
+		if l.ownStopped && m.quiet(m.win(l.Window)) {
+			return m.quietLease(l, nil) // its own turn ended and the window is quiet: row 13
 		}
+		// Rows 36/37. With its own Stop seen but no quiet yet, no Esc (its turn is over) and it lingers until the
+		// next quiet, since a queued or merged prompt may still belong to it.
 		l.State = Lingering
 		effs := m.final(l, cancelled, nil)
 		w := m.win(l.Window)
@@ -890,8 +903,8 @@ func (m *Manager) Deadline(req string) []Effect {
 		l.State = Lingering
 		return effs
 	}
-	if l.State == Owned && l.ownStopped {
-		return m.quietLease(l, nil) // its own turn already ended: settle as row 13 first
+	if l.State == Owned && l.ownStopped && m.quiet(m.win(l.Window)) {
+		return m.quietLease(l, nil) // its own turn ended and the window is quiet: row 13
 	}
 	if l.State == Pending && !l.PasteSent {
 		// Never typed: nothing can run, so nothing to linger for.
@@ -906,8 +919,15 @@ func (m *Manager) Deadline(req string) []Effect {
 // Stale: row 41. One release ask per lease open past StaleAfter; no state change.
 func (m *Manager) Stale() []Effect {
 	var effs []Effect
+	wins := make([]string, 0, len(m.windows))
 	for win := range m.windows {
-		effs = append(effs, m.pasteTimeouts(win)...)
+		wins = append(wins, win)
+	}
+	sort.Strings(wins) // deterministic effect order
+	for _, win := range wins {
+		if timedOut := m.pasteTimeouts(win); len(timedOut) > 0 {
+			effs = m.pump(win, append(effs, timedOut...)) // the lock cleared: the next pending lease may go
+		}
 	}
 	for _, l := range m.ordered() {
 		if !l.open() || l.ReleaseAsked || m.now().Sub(l.Opened) < m.StaleAfter {

@@ -72,6 +72,7 @@ func TestLease_InterruptAfterOwnStop_SettlesRow13(t *testing.T) {
 	h := newHarness(t)
 	h.owned("A")
 	h.do(h.m.Stop(W, "P1", "last words"))
+	h.adv(5 * time.Second) // row 13 settles once the window is quiet (review round 7)
 	effs := h.do(h.m.Interrupt(W, "Pother"))
 	h.wantState("A", Ended)
 	s := wantOneFinal(t, effs, "A", StatusDone, false)
