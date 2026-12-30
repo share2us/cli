@@ -18,6 +18,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ### Changed
 
+- Agents: a timed approval for commands starting with some text no longer covers options that run another program or write a file (`rg --pre`, `go test -exec`, `sort -o`, `git log --output`), nor a prefix that is only `NAME=value` settings or a system folder such as `/usr/bin/`.
 - Agents: a delivered prompt's read command no longer needs your approval because of characters inside quotes. `grep -E 'a.*b'` or `grep -n "func (h"` runs like any other read; `$`, backquotes and backslashes inside double quotes still need it.
 
 

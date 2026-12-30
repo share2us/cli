@@ -56,6 +56,11 @@ func TestSensitiveReadPath(t *testing.T) {
 		"/var/lib/docker/containers/c/config.v2.json": true, "/home/u/.docker/config.json": true,
 		"/home/alice/.config/gh/hosts.yml": true, "/home/alice/notes/x.txt": false, "/etc/kubernetes/admin.conf": true,
 		"/etc/rancher/k3s/k3s.yaml": true, "/var/backups/shadow.bak": true,
+		"/etc/Sudoers.d/admins": true, "/private/etc/SSL/Private/server": true, "/Users/Bob/.ssh/id_x": true,
+		"/var/lib/tailscale/tailscaled.state": true, "/etc/krb5.keytab": true, "/etc/mysql/debian.cnf": true,
+		"/etc/security/opasswd": true, "/etc/pki/tls/private/k": true, "/etc/cloudflared/t.json": true,
+		"/var/lib/acme/x/key": true, "/etc/ppp/chap-secrets": true, "/home/alice/app/credentials/sa.json": true,
+
 		"/private/etc/hosts": false, "/private/etc/ssl/private/k": true, "/var/lib/docker/volumes/db/_data/x": true,
 		"/etc/ssh/ssh_host_ed25519_key": true, "/etc/ssh/sshd_config": false, "/etc/wireguard/wg0.conf": true,
 		"/etc/NetworkManager/system-connections/home.nmconnection": true,
@@ -70,7 +75,8 @@ func TestReadPathRefused(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	for dir, refused := range map[string]bool{
 		"/etc": false, "/var/log": false, "/": true, "etc": true, home: true, filepath.Join(home, ".ssh"): true,
-		"/proc": true, filepath.Dir(home): true, "/home": true, "/Users": true, filepath.Join(home, "logs"): false, filepath.Join(home, ".config"): true,
+		"/proc": true, filepath.Dir(home): true, "/home": true, "/Users": true, "/home/alice": true, "/Users/bob": true,
+		"/home/alice/logs": false, "/var": true, "/dev": true, filepath.Join(home, "logs"): false, filepath.Join(home, ".config"): true,
 	} {
 		if got := ReadPathRefused(dir) != ""; got != refused {
 			t.Errorf("ReadPathRefused(%q) refused=%v, want %v", dir, got, refused)
@@ -138,8 +144,13 @@ func TestReadFoldersInDeliveredPrompts(t *testing.T) {
 			t.Errorf("allowed a recursive listing %q outside the project", no)
 		}
 	}
-	if deny, _ := HookDecision(project, "Glob", map[string]any{"path": outside, "pattern": "**/*.conf"}, false); !deny {
-		t.Error("allowed a recursive Glob outside the project")
+	for _, pat := range []string{"**/*.conf", "*/*/*", "private/*"} {
+		if deny, _ := HookDecision(project, "Glob", map[string]any{"path": outside, "pattern": pat}, false); !deny {
+			t.Errorf("allowed a Glob %q reaching into folders outside the project", pat)
+		}
+	}
+	if deny, _ := HookDecision(project, "Glob", map[string]any{"path": outside, "pattern": "*.conf"}, false); deny {
+		t.Error("refused a one-level Glob in an allowed folder")
 	}
 	// From a subfolder of the bound project (the session cd'ed), the owner's read folders still apply; a separate,
 	// unbound repo below another folder never inherits them.

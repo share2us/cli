@@ -872,6 +872,10 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 	if tool == "Bash" && BroadGrantPrefix(pattern) != "" {
 		return text == pattern
 	}
+	// A prefix that itself chains or redirects (`ls; rm `) is not a command prefix: covered only exactly.
+	if tool == "Bash" && (strings.ContainsAny(pattern, "\n\r;&|`<>(") || strings.Contains(pattern, "${") || strings.Contains(pattern, "$[")) {
+		return text == pattern
+	}
 	if tool != "Bash" {
 		pp, ok1 := strings.CutPrefix(pattern, tool+" ")
 		tp, ok2 := strings.CutPrefix(text, tool+" ")
@@ -920,7 +924,30 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 	if f := strings.Fields(pattern); len(f) > 0 && programName(f[0]) == "git" && gitProgramOption.MatchString(rest) {
 		return false
 	}
+	// Options that run another program or write a file, on any program (`rg --pre ./x.sh`, `sort --compress-program=x`,
+	// `go test -exec x`, `git log --output=~/.bashrc`): a prefix grant never covers them.
+	if programOption.MatchString(rest) {
+		return false
+	}
+	if f := strings.Fields(pattern); len(f) > 0 && shortWriteFlag[programName(f[0])] != nil {
+		for _, w := range strings.Fields(rest) {
+			if shortWriteFlag[programName(f[0])].MatchString(w) {
+				return false
+			}
+		}
+	}
 	return true
+}
+
+// programOption: an option whose value is a program, command, hook or output file.
+var programOption = regexp.MustCompile(`(^|[\s=])--?(pre|exec|execdir|exec-path|toolexec|compress-program|use-compress-program|output|output-file|output-directory|command|cmd|shell|editor|pager|rsh|plugin|hook)($|[=\s])`)
+
+// shortWriteFlag: per-program short options that write a file or run a program.
+var shortWriteFlag = map[string]*regexp.Regexp{
+	"sort": regexp.MustCompile(`^-[A-Za-z]*o`),
+	"tree": regexp.MustCompile(`^-[A-Za-z]*o`),
+	"go":   regexp.MustCompile(`^-o`),
+	"rg":   regexp.MustCompile(`^-[A-Za-z]*z`), // --search-zip runs decompressors
 }
 
 var gitProgramOption = regexp.MustCompile(`(^|\s)(-c\S*|--config\S*|--upload-pack\S*|--receive-pack\S*|--exec\S*|--ext-diff|--textconv|--open-files-in-pager\S*|--git-dir\S*|--work-tree\S*|--exec-path\S*)($|[=\s])`)
@@ -985,15 +1012,28 @@ var broadSubcommands = map[string]map[string]bool{
 // its subcommand (they run programs named in their value). Name the exact command instead.
 func BroadGrantPrefix(prefix string) string {
 	words := strings.Fields(prefix)
+	assigned := false
 	for len(words) > 0 && strings.Contains(words[0], "=") && !strings.HasPrefix(words[0], "-") {
 		words = words[1:] // leading VAR=value assignments
+		assigned = true
 	}
+	all := strings.TrimSpace(prefix)
 	if len(words) == 0 {
+		if assigned {
+			// only assignments: any command could follow them
+			return "`" + all + "` would allow any command; name the command too"
+		}
 		return ""
 	}
 	prog := programName(words[0])
 	why := func() string {
 		return "`" + strings.Join(words, " ") + "` would allow any command; name the whole command or script it should run, for example `bash scripts/deploy.sh` or `npm test`"
+	}
+	if folder := strings.TrimRight(strings.ReplaceAll(words[0], `\`, "/"), "/"); folder != words[0] &&
+		(folder == "" || folder == "." || folder == ".." || strings.HasPrefix(folder, "/") || strings.Contains(folder, ":") || strings.HasPrefix(folder, "~")) {
+		// an absolute or top folder, not a program: it would cover every program in it, shells included (`/usr/bin/`).
+		// A project folder of scripts (`./scripts/`) stays allowed.
+		return "`" + all + "` names a folder, not a program, so it would allow any program in it; name the program too"
 	}
 	switch {
 	case broadWrapper[prog]:

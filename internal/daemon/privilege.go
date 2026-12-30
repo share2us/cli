@@ -274,6 +274,14 @@ func ReadPathRefused(dir string) string {
 		if clean == homes || insideDirLexical(homes, clean) {
 			return "that folder holds users' home folders; name a folder inside one"
 		}
+		if homes != "/root" && filepath.Dir(clean) == homes {
+			return "that is a whole home folder (it holds keys and tokens); name a folder inside it"
+		}
+	}
+	for _, broad := range []string{"/var", "/usr", "/opt", "/srv", "/mnt", "/media", "/private", "/private/var", "/run"} {
+		if clean == broad {
+			return "that folder is too broad; name the folder you need inside it (for example /var/log)"
+		}
 	}
 	if sensitiveReadPath(clean) {
 		return "that folder holds secrets, so it stays refused"

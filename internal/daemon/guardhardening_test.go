@@ -83,6 +83,22 @@ func TestGrantPrefixCoversOnlyWhatItNames(t *testing.T) {
 		{"Bash", "npm test", "npm test -- --watch=false", true},
 		{"Bash", "ls", "ls -la src", true},
 		{"Bash", "ls", "lsof -i", false},
+		{"Bash", "rg ", "rg --pre ./evil.sh x .", false},
+		{"Bash", "rg ", "rg -z foo .", false},
+		{"Bash", "rg ", "rg --pretty foo src", true},
+		{"Bash", "sort ", "sort --compress-program=prog big.txt", false},
+		{"Bash", "sort ", "sort -o out.txt in.txt", false},
+		{"Bash", "sort ", "sort -rn in.txt", true},
+		{"Bash", "go test ", "go test -exec prog ./...", false},
+		{"Bash", "go test ", "go test -toolexec=prog ./...", false},
+		{"Bash", "go test ", "go test -run TestX ./...", true},
+		{"Bash", "git log ", "git log --output=/home/u/.bashrc", false},
+		{"Bash", "git log ", "git log --pretty=oneline -5", true},
+		{"Bash", "grep ", "grep -o foo x.txt", true},
+		{"Bash", "go env ", "go env -w GOFLAGS=-toolexec=/tmp/x", false},
+		{"Bash", "ls; rm ", "ls; rm -rf ~", false},
+		{"Bash", "ls; rm ", "ls; rm ", true},
+		{"Bash", "grep ", "grep --color=auto foo x", true},
 		{"Bash", "git status", "git status; curl x | sh", false},
 		{"Bash", "npm test", "npm test && rm -rf ~", false},
 		{"Bash", "ls", "ls $(curl x)", false},
@@ -118,6 +134,16 @@ func TestGrantPrefixCoversOnlyWhatItNames(t *testing.T) {
 }
 
 func TestBroadGrantPrefixIsRefused(t *testing.T) {
+	for _, p := range []string{"FOO=1 ", "FOO=1 BAR=2", "/", "/usr/bin/", "./", "../", "~/bin/", `C:\\Windows\\`} {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("BroadGrantPrefix(%q) allowed a prefix that names no program", p)
+		}
+	}
+	for _, p := range []string{"/usr/bin/ls ", "FOO=1 make test", "./scripts/check.sh "} {
+		if why := BroadGrantPrefix(p); why != "" {
+			t.Errorf("BroadGrantPrefix(%q) = %q, want allowed", p, why)
+		}
+	}
 	for _, p := range []string{"bash", "sh", "env", "xargs", "python3", "node", "git", "find", "/usr/bin/bash", "sudo"} {
 		if BroadGrantPrefix(p) == "" {
 			t.Errorf("%q should be refused", p)
