@@ -40,6 +40,8 @@ type fakeZellij struct {
 	late      string
 	// onPasteErr runs (unlocked) when a paste reports an error.
 	onPasteErr func()
+	// onDump runs (locked) before each live read: a test can change what Claude's input shows.
+	onDump func()
 	// sessionsErr makes list-sessions fail (zellij busy); onScroll runs (locked) on ScrollToBottom.
 	sessionsErr error
 	onScroll    func()
@@ -58,12 +60,24 @@ type fakeZellij struct {
 // liveInput is a tiny model of Claude's input box for tests that depend on what the daemon
 // types (clearing, pasting, restoring): one row of text, and whether a turn is running.
 type liveInput struct {
-	text string
-	busy bool
+	text   string
+	busy   bool
+	dialog bool // Claude's approval dialog shows instead of the input
+	// suggestion: text is Claude's ghost suggestion (the dump cannot tell it from a draft). A typed key or a paste
+	// replaces it; erasing back to empty shows it again.
+	suggestion bool
+	ghost      string
+	queued     string // a prompt Claude lists as queued behind the running turn ("⎿ Queued"), shown above the input
 }
 
 func (l *liveInput) screen() string {
+	if l.dialog {
+		return claudeFixture("Do you want to proceed?\n│ ❯ 1. Yes │\n  2. No\nEsc to cancel")
+	}
 	s := "│ ❯ " + l.text + " │"
+	if l.queued != "" {
+		s = "  ⎿ Queued: " + l.queued + "\n" + s
+	}
 	if l.busy {
 		s += "\nesc to interrupt"
 	}
@@ -93,6 +107,9 @@ func (f *fakeZellij) Dump(context.Context, string, string) (string, error) {
 	if f.live != nil {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.onDump != nil {
+			f.onDump()
+		}
 		if f.late != "" {
 			if f.pasteLate--; f.pasteLate < 0 {
 				f.live.text += folded(f.late)
@@ -155,6 +172,9 @@ func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {
 	}
 	if f.live != nil {
 		f.mu.Lock()
+		if f.live.suggestion {
+			f.live.ghost, f.live.text, f.live.suggestion = f.live.text, "", false
+		}
 		if failed && f.pasteLate > 0 {
 			f.late = text // lands a few reads later
 		} else {
@@ -203,8 +223,14 @@ func (f *fakeZellij) Key(_ context.Context, _, _, key string) error {
 			}
 		default:
 			if len([]rune(key)) == 1 {
+				if f.live.suggestion {
+					f.live.ghost, f.live.text, f.live.suggestion = f.live.text, "", false
+				}
 				f.live.text += key
 			}
+		}
+		if f.live.text == "" && f.live.ghost != "" {
+			f.live.text, f.live.ghost, f.live.suggestion = f.live.ghost, "", true
 		}
 	}
 	return nil

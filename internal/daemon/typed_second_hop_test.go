@@ -36,6 +36,7 @@ func TestSecondHopIsTypedRightAfterTheFirst(t *testing.T) {
 	for z.enters() < 2 {
 		select {
 		case <-c.reportNotify:
+		case <-time.After(5 * time.Millisecond): // the paste runs on its own goroutine: Enter may follow the last report
 		case <-deadline:
 			for _, r := range c.reportsSnapshot() {
 				t.Logf("report: %s | %.140s", r[0], r[1])

@@ -34,6 +34,16 @@ const (
 	Ended State = "ended"
 )
 
+// EnterState says whether Enter was pressed on a lease's typed task, as far as the caller knows. Persisted, so a
+// restart still tells "not submitted" from "submitted" and from "unknown".
+type EnterState string
+
+const (
+	EnterUnknown EnterState = ""    // never recorded (a paste a crash or a timeout cut off): say nothing either way
+	EnterNo      EnterState = "no"  // the text was not submitted (cancelled before Enter, or never shown)
+	EnterYes     EnterState = "yes" // Enter was pressed on the confirmed text
+)
+
 // Agent is the kind of session the lease was delivered into.
 type Agent string
 
@@ -90,23 +100,46 @@ type Lease struct {
 	// OwnStopped: owned, unreported, and its own Stop arrived (row 13); it ends done with LastMessage at the next
 	// quiet or idle, or at once if it is ended some other way first. Persisted with LastMessage so a restart in the
 	// quiet period does not send a finished task down the reminder path.
-	OwnStopped    bool      `json:"own_stopped,omitempty"`
-	LastMessage   string    `json:"last_message,omitempty"`    // Stop's last_assistant_message, already scanned by the caller, capped
-	PasteSent     bool      `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
-	PasteInFlight bool      `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
-	Opened        time.Time `json:"opened"`
-	EndedAt       time.Time `json:"ended_at,omitempty"`
-	Seq           uint64    `json:"seq"`
+	OwnStopped  bool   `json:"own_stopped,omitempty"`
+	LastMessage string `json:"last_message,omitempty"` // Stop's last_assistant_message, already scanned by the caller, capped
+	// Strict: the task runs under the read-only (--agent-strict) guard. Persisted so a restart never weakens it.
+	Strict bool `json:"strict,omitempty"`
+	// Detached: pending, and the caller has no text to type for it (restored after a restart that lost it). Never
+	// pasted until Attach; its deadline ends it as not started.
+	Detached bool `json:"detached,omitempty"`
+	// RemindFrom: the state a reminded lease came from, so a reminder that could not be typed (ReminderFailed)
+	// puts it back.
+	RemindFrom    State  `json:"remind_from,omitempty"`
+	PasteSent     bool   `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
+	PasteInFlight bool   `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
+	PasteGen      uint64 `json:"-"`                         // counts the Paste effects emitted (runtime only)
+	// Entered: whether Enter was pressed on the task (MarkEntered). Project: the project the window's session was
+	// bound to when the task was delivered (a late follow-up from a resumed process must come from the same one).
+	Entered EnterState `json:"entered,omitempty"`
+	// Begun: a turn that carried the typed (not owned) task started, under BegunPromptID ("" when the hook had no id):
+	// its task runs (ReasonTurnStarted was sent once). Persisted, so a restart still knows it ran.
+	Begun         bool   `json:"begun,omitempty"`
+	BegunPromptID string `json:"begun_prompt_id,omitempty"`
+	Project       string `json:"project,omitempty"`
+	// Deadline: when the request's hold ends (from its CreatedAt), persisted so a restart keeps it.
+	Deadline time.Time `json:"deadline,omitempty"`
+	Opened   time.Time `json:"opened"`
+	EndedAt  time.Time `json:"ended_at,omitempty"`
+	Seq      uint64    `json:"seq"`
 
 	// Runtime only (not persisted; a restore starts these from zero).
-	pastedAt    time.Time
-	eligible    bool   // pasted into an idle window with no other open lease: may become owned
-	candidate   string // new prompt id seen before PasteResult confirmed the paste
-	candStopped bool   // the candidate's Stop also came before PasteResult (applied when it becomes owned)
-	candCut     bool   // an Interrupt cut the candidate's turn before PasteResult: the confirmed paste is interrupted
-	candLastMsg string // runtime only on purpose: a restored in-flight paste becomes typed + unverified, never owned
-	turnEnded   bool   // reported, and a turn end was seen since with no new turn after it
-	force       bool   // Force send: skip the dialog wait
+	pastedAt     time.Time // when the Paste was emitted, then when the caller started it (PasteStarted)
+	started      bool      // the caller started the in-flight paste: PasteTimeout runs from pastedAt only then
+	eligible     bool      // pasted into an idle window with no other open lease: may become owned
+	candidate    string    // new prompt id seen before PasteResult confirmed the paste
+	candStopped  bool      // the candidate's Stop also came before PasteResult (applied when it becomes owned)
+	candCut      bool      // an Interrupt cut the candidate's turn before PasteResult: the confirmed paste is interrupted
+	candLastMsg  string    // runtime only on purpose: a restored in-flight paste becomes typed + unverified, never owned
+	turnEnded    bool      // reported, and a turn end was seen since with no new turn after it
+	force        bool      // Force send: skip the dialog wait
+	notBefore    time.Time // a paste the caller could not start (PasteSkipped) is not pumped again before this
+	begunEarly   bool      // a turn carrying its task started while its paste was still in flight (told at PasteResult)
+	begunEarlyID string    // that turn's prompt id
 }
 
 // open reports whether the lease still holds its window's guard.
@@ -129,10 +162,22 @@ type SendStatus struct {
 	Note         bool
 	NoReport     bool // Text is the turn's last message, not a report (row 13)
 	LateFollowUp bool
+
+	// The lease as it was when the status was created (stamp): its caller may run after the lease is pruned.
+	Session, Window     string
+	PasteSent, Reminded bool
+	Entered             EnterState
+	// Begun: a turn carrying the task was seen to start (Lease.Begun). Owned: the lease proved a turn its own.
+	Begun, Owned bool
 }
 
-// Paste types the delivered task into the window (Enter included). Emitted at most once per request.
-type Paste struct{ Request, Window string }
+// Paste types the delivered task into the window (Enter included). Emitted at most once per request, except after
+// a PasteSkipped (nothing was typed). Gen is the lease's PasteGen when it was emitted: the caller runs it only while
+// the lease still has that paste in flight.
+type Paste struct {
+	Request, Window string
+	Gen             uint64
+}
 
 // TypeText types a reminder into the window (row 17). At most once per request.
 type TypeText struct{ Request, Window, Text string }

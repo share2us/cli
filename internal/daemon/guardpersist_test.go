@@ -69,7 +69,7 @@ func TestHeldChannelRequestIsSavedUntilItEnds(t *testing.T) {
 	if got := rec.get(); len(got) != 1 || !got[0].HasReported || got[0].Reported != "done it" {
 		t.Fatalf("the report was not saved: %+v", got)
 	}
-	h.turnEndedForCaller("s1", "", true, 111, "")
+	h.turnEndedForCaller("s1", 111)
 	if v := recv(t, result); v != "done it" {
 		t.Fatalf("result %q", v)
 	}
@@ -108,7 +108,7 @@ func TestRestoredHoldGuardsAndIsAdopted(t *testing.T) {
 	if !h.reportFromCaller("r1", "finished", 111) {
 		t.Fatal("the running process could not report it")
 	}
-	h.turnEndedForCaller("s1", "", true, 111, "")
+	h.turnEndedForCaller("s1", 111)
 	if v := recv(t, result); v != "finished" {
 		t.Fatalf("result %q", v)
 	}
@@ -183,7 +183,7 @@ func TestUnadoptedRestoredHoldBecomesAnOrphanThenEnds(t *testing.T) {
 		}
 	}
 	// r1: its turn ends. r3: its session is idle. r2 (adopted) is untouched by both.
-	h.turnEndedForCaller("s1", "", true, 111, "")
+	h.turnEndedForCaller("s1", 111)
 	if active, _ := h.guarded("s1"); active {
 		t.Fatal("the orphan outlived its turn")
 	}
@@ -222,7 +222,7 @@ func TestRestoredHoldWithoutABridgeIsBounded(t *testing.T) {
 func TestRestoredRequestEndedBeforeHandOverIsNotRunAgain(t *testing.T) {
 	h := newChannelHub()
 	h.restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now(), Reported: "the result", HasReported: true}}, allAlive, noStart)
-	h.turnEndedForCaller("s1", "", true, 111, "")
+	h.turnEndedForCaller("s1", 111)
 	if active, _ := h.guarded("s1"); active {
 		t.Fatal("still guarded after its turn ended")
 	}
@@ -261,7 +261,7 @@ func TestRefusalsSurviveARestart(t *testing.T) {
 	h2.restore(rec.get(), allAlive, noStart)
 	result, _ := h2.adopt("r1", "s1")
 	h2.reportFromCaller("r1", "done", 111)
-	h2.turnEndedForCaller("s1", "", true, 111, "")
+	h2.turnEndedForCaller("s1", 111)
 	v := recv(t, result)
 	if !strings.Contains(v, "Blocked on the target") || !strings.Contains(v, "rm -rf build") || !strings.Contains(v, "Waiting for the target owner") {
 		t.Fatalf("sender got %q", v)
@@ -277,7 +277,7 @@ func TestStoppingDaemonDoesNotWipeHolds(t *testing.T) {
 	h.poll("s1", 111)
 	h.stopPersistingRemovals()
 	h.reportFromCaller("r1", "x", 111)
-	h.turnEndedForCaller("s1", "", true, 111, "")
+	h.turnEndedForCaller("s1", 111)
 	if got := rec.get(); len(got) != 1 || got[0].Request != "r1" || !got[0].HasReported || got[0].Reported != "x" {
 		t.Fatalf("saved = %+v (the hold, with its report, must outlive the stopping daemon)", got)
 	}
@@ -602,7 +602,7 @@ func TestEndedRequestSurvivesASecondRestart(t *testing.T) {
 	h := newChannelHub()
 	h.restore([]savedHold{{Request: "r1", Session: "s1", PID: 111, Since: time.Now(), Reported: "real", HasReported: true}}, allAlive, noStart)
 	h.enablePersist(rec.save)
-	h.turnEndedForCaller("s1", "", true, 111, "")
+	h.turnEndedForCaller("s1", 111)
 	ended := rec.getEnded()
 	if len(ended) != 1 || ended[0].Request != "r1" || ended[0].Text != "real" {
 		t.Fatalf("ended = %+v", ended)
@@ -742,29 +742,10 @@ func TestStoppingKeepsOnlyUnsentResults(t *testing.T) {
 	h.mu.Lock()
 	h.forget("sent")
 	h.mu.Unlock()
-	h.turnEndedForCaller("s2", "", true, 222, "") // nobody reads unsent's result
+	h.turnEndedForCaller("s2", 222) // nobody reads unsent's result
 	got := rec.get()
 	if len(got) != 1 || got[0].Request != "unsent" {
 		t.Fatalf("saved = %+v, want only the unsent one", got)
-	}
-}
-
-// A typed hop whose process moved to another session ends too, with its reason.
-func TestTypedHopOfAMovedProcessEnds(t *testing.T) {
-	t.Cleanup(setProcHooks(allAlive, noStart))
-	h := newChannelHub()
-	h.procSessions = func() (map[int]map[string]bool, error) { return map[int]map[string]bool{111: {"s2": true}}, nil }
-	_, abort, ok := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "t1"}, 111)
-	if !ok {
-		t.Fatal("refused")
-	}
-	if n := h.dropMoved(); n != 1 {
-		t.Fatalf("ended %d", n)
-	}
-	select {
-	case <-abort:
-	default:
-		t.Fatal("the typed hop was not told")
 	}
 }
 

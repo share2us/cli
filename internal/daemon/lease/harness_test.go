@@ -111,6 +111,9 @@ func (h *harness) pendingInFlight(req string) {
 	h.t.Helper()
 	h.do(h.m.Deliver(Delivery{Request: req, Window: W, Agent: Claude, PID: 42, ProcStart: 7}))
 	h.wantState(req, Pending)
+	if l, _ := h.m.Get(req); l.PasteInFlight {
+		h.do(h.m.PasteStarted(req, l.PasteGen)) // the caller starts it at once
+	}
 }
 
 func (h *harness) interrupted(req string) {

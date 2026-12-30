@@ -12,38 +12,6 @@ import (
 	clicore "github.com/share2us/cli-core"
 )
 
-// A window that is working is never typed into, however long the hop waits (owner, 2026-12-22): Claude would
-// queue it behind the running turn and hand its prompt hook that turn's id. It is typed once the turn ends.
-func TestBusyWindowIsNeverTypedInto(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	old := injectHoldPoll
-	injectHoldPoll = time.Millisecond
-	t.Cleanup(func() { injectHoldPoll = old })
-	runtime, z, dir := typedRuntime(t)
-	z.live = &liveInput{busy: true}
-	c := &fakeAgentClient{reportNotify: make(chan struct{}, 64)}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
-		signedReq(t, clicore.AgentRequest{ID: "req-busy", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"}))
-	waitForReport(t, c, "waiting", "a turn is running in that window")
-	time.Sleep(50 * time.Millisecond) // many polls
-	z.mu.Lock()
-	pasted := len(z.pasted)
-	z.live.busy = false // the owner's turn ends
-	z.mu.Unlock()
-	if pasted != 0 || z.enters() != 0 {
-		t.Fatalf("typed into a busy window: pasted %d, enters %d", pasted, z.enters())
-	}
-	waitForReport(t, c, "running", "Delivered")
-	for end := time.Now().Add(2 * time.Second); z.enters() == 0 && time.Now().Before(end); {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if z.enters() != 1 {
-		t.Fatalf("enter=%d, want one once idle", z.enters())
-	}
-}
-
 // Someone's unsent text in the input is not typed over while it may still be changing
 // (younger than draftStaleAfter); the sender is told what blocks.
 func TestDraftInTheInputIsNeverTypedOver(t *testing.T) {

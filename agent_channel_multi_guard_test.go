@@ -106,3 +106,49 @@ func TestEndingOneTypedHopKeepsTheOthersGuard(t *testing.T) {
 		t.Fatalf("no open record, tool denied: %q", out)
 	}
 }
+
+// PR #223 review round 8, finding 3: a marker whose record cannot be parsed (a placeholder) goes through the same
+// orphan rule as any other: with no daemon lease behind it, it is cleared once old enough and stops blocking.
+func TestPlaceholderMarkerWithNoDaemonLeaseClears(t *testing.T) {
+	setConfigHome(t, t.TempDir())
+	if err := daemon.AddTypedGuard("session-1", "request-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(cfg, "share2us", "agents", "terminal-guards")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var marker string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "active-") {
+			marker = filepath.Join(dir, e.Name())
+		}
+	}
+	if marker == "" {
+		t.Fatal("no marker")
+	}
+	if err := os.WriteFile(marker, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if g := daemon.TypedGuards("session-1"); len(g) != 1 || !g[0].Placeholder {
+		t.Fatalf("setup: guards = %+v", g)
+	}
+	if out := runPreToolUseNoDaemon(t, "session-1"); !strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Fatalf("a fresh placeholder did not guard: %q", out)
+	}
+	old := time.Now().Add(-(daemon.OrphanGuardAgeDaemonDown + time.Minute))
+	if err := os.Chtimes(marker, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if out := runPreToolUseNoDaemon(t, "session-1"); strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Fatalf("an old placeholder with no daemon lease still blocks: %q", out)
+	}
+	if g := daemon.TypedGuards("session-1"); len(g) != 0 {
+		t.Fatalf("guards left = %+v", g)
+	}
+}

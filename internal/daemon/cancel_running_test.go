@@ -26,9 +26,9 @@ func (c *flipClient) AgentInjectStatus(context.Context, string) (clicore.AgentIn
 }
 
 func fastPolls(t *testing.T) {
-	oldA, oldS := approvalPoll, startPoll
-	approvalPoll, startPoll = 5*time.Millisecond, 5*time.Millisecond
-	t.Cleanup(func() { approvalPoll, startPoll = oldA, oldS })
+	oldS := startPoll
+	startPoll = 5 * time.Millisecond
+	t.Cleanup(func() { startPoll = oldS })
 	setCancelPoll(t, 5*time.Millisecond)
 }
 
@@ -51,56 +51,6 @@ func escapes(z *fakeZellij) int {
 		}
 	}
 	return n
-}
-
-// startTyped delivers a typed hop and waits until it reports "running".
-func startTyped(t *testing.T, id string) (*Runtime, *fakeZellij, *flipClient) {
-	t.Helper()
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	fastPolls(t)
-	runtime, z, dir := typedRuntime(t, "│ ❯  │", "│ ❯ [Pasted text #1 +3 lines] │")
-	c := &flipClient{fakeAgentClient: fakeAgentClient{reportNotify: make(chan struct{}, 8)}}
-	runtime.handleInject(context.Background(), c, typedRunner(dir), keyedDeps(),
-		signedReq(t, clicore.AgentRequest{ID: id, Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "a long refactor"}))
-	waitForReport(t, &c.fakeAgentClient, "running", "")
-	return runtime, z, c
-}
-
-// Cancelling a typed hop whose turn is running interrupts it with one Escape, reports nothing.
-func TestCancelInterruptsARunningTypedTurn(t *testing.T) {
-	runtime, z, c := startTyped(t, "req-stop")
-	if !BindTypedPromptID("win-1", "[Share2Us] from device laptop, request req-stop: ...", "prompt-1") {
-		t.Fatal("could not bind the prompt (the window's hook)")
-	}
-	c.cancel.Store(true)
-	waitIdle(t, runtime)
-	if n := escapes(z); n != 1 {
-		t.Fatalf("want exactly one Escape, got %d (keys %v)", n, z.keys)
-	}
-	noFinalReport(t, &c.fakeAgentClient)
-}
-
-// A cancelled hop still queued behind the owner's own turn is not interrupted early (that
-// would stop the owner's turn); it is interrupted the moment it starts.
-func TestCancelOfAQueuedHopWaitsForItsOwnTurn(t *testing.T) {
-	runtime, z, c := startTyped(t, "req-queued")
-	c.cancel.Store(true)
-	time.Sleep(60 * time.Millisecond)
-	if n := escapes(z); n != 0 {
-		t.Fatalf("pressed Escape during the owner's turn (%d)", n)
-	}
-	if !BindTypedPromptID("win-1", "[Share2Us] from device laptop, request req-queued: ...", "prompt-2") {
-		t.Fatal("could not bind the prompt")
-	}
-	waitIdle(t, runtime)
-	deadline := time.Now().Add(2 * time.Second)
-	for escapes(z) == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if n := escapes(z); n != 1 {
-		t.Fatalf("want one Escape once the hop started, got %d", n)
-	}
-	noFinalReport(t, &c.fakeAgentClient)
 }
 
 // blockingRunner runs until its context is cancelled, like a long agent turn.

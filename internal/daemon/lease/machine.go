@@ -22,14 +22,26 @@ const (
 	MaxEndedIDs = 1024
 )
 
-// PasteTimeout: an in-flight paste with no PasteResult this long counts as unconfirmed.
-const PasteTimeout = 30 * time.Second
+// PasteTimeout: an in-flight paste with no PasteResult this long after the caller started it (PasteStarted) counts
+// as unconfirmed. PasteQueueTimeout bounds a Paste the caller never started (it waits behind other windows' pastes
+// on the caller's one worker, each bounded inside PasteTimeout): only a lost effect gets that far. PasteTimeout is long
+// enough for the caller's paste budget (half of it) to hold a whole errored-paste watch (30 s) and what follows it.
+const (
+	PasteTimeout      = 90 * time.Second
+	PasteQueueTimeout = 10 * time.Minute
+)
+
+// PasteRetryAfter: a paste the caller could not start (PasteSkipped) waits this long before it is pumped again.
+const PasteRetryAfter = 2 * time.Second
 
 // Default timings (design "Checks used by the table"; staleGuardAfter in internal/daemon/guardrelease.go).
 const (
 	DefaultQuietAfter = 5 * time.Second
 	DefaultIdleAfter  = 45 * time.Second
 	DefaultStaleAfter = 10 * time.Minute
+	// DefaultUnreadableAfter: a window that cannot be read this long ends its typed leases that never proved a turn
+	// (Unreadable).
+	DefaultUnreadableAfter = 10 * time.Minute
 )
 
 // Reasons sent with statuses (design state table).
@@ -39,6 +51,7 @@ const (
 	ReasonInterrupted        = "interrupted"
 	ReasonNoReport           = "the agent did not report a result; ask the owner"
 	ReasonWindowClosed       = "the window closed before the task reported"
+	ReasonWindowUnreadable   = "the window can no longer be read, so Share2Us cannot tell whether the task runs"
 	ReasonReleased           = "released by the owner before it reported"
 	ReasonDeadline           = "stays read-only in that window until the task's turn ends"
 	ReasonLateCancelled      = "arrived after the task was cancelled"
@@ -46,6 +59,12 @@ const (
 	ReasonLateFailed         = "arrived after the task was marked failed"
 	ReasonLateReleased       = "arrived after the task was released"
 	ReasonLateWindowClosed   = "arrived after the window closed"
+	// ReasonTurnStarted marks the waiting status a lease sends when a turn carrying its task starts (the caller
+	// claims "running" then for a task it queued behind a running turn). Never shown to the sender as text.
+	ReasonTurnStarted = "its turn started"
+	// ReasonNotSubmitted: the task's text was typed but never submitted (Enter not known to be pressed, no turn of it
+	// seen) and is gone from the idle, empty input: it did not start (the caller gives its slot back).
+	ReasonNotSubmitted = "the task was typed into the window but never submitted, so it did not start"
 )
 
 // Delivery is a request arriving for a window (rows 1, 2).
@@ -54,8 +73,11 @@ type Delivery struct {
 	Agent                    Agent
 	PID                      int
 	ProcStart                int64
-	Busy                     bool // the screen shows a running turn
-	Dialog                   bool // a dialog shows: the paste waits (Force send skips this)
+	Busy                     bool      // the screen shows a running turn
+	Dialog                   bool      // a dialog shows: the paste waits (Force send skips this)
+	Strict                   bool      // the read-only guard applies (persisted with the lease)
+	Project                  string    // the project the session was bound to (persisted; checks a late follow-up)
+	Deadline                 time.Time // when the request's hold ends (persisted; the caller's deadline check)
 }
 
 // window is the per-window runtime view. None of it is persisted: a restored window starts with no running turn
@@ -68,6 +90,7 @@ type window struct {
 	lastActivity time.Time // last hook, paste, report or reminder: the idle clock
 	guard        bool
 	unknown      bool            // restored: no Screen/Deliver read yet, so busy/dialog are unknown (no paste, Idle or Quiet)
+	unreadSince  time.Time       // first Unreadable since the last Screen read (zero = readable)
 	seen         map[string]bool // prompt ids seen in this window (bounded), to tell an older turn's late Stop
 	seenOrder    []string
 }
@@ -79,6 +102,8 @@ type Manager struct {
 	QuietAfter time.Duration
 	IdleAfter  time.Duration
 	StaleAfter time.Duration
+	// UnreadableAfter: how long a window may stay unreadable before its typed leases with no proven turn end.
+	UnreadableAfter time.Duration
 
 	leases    map[string]*Lease
 	windows   map[string]*window
@@ -91,16 +116,20 @@ type Manager struct {
 	endedOrder []string
 }
 
+// SetClock replaces the Manager's clock (tests drive the wiring's machine with a fake one).
+func (m *Manager) SetClock(now func() time.Time) { m.now = now }
+
 // NewManager returns an empty Manager using now as its clock.
 func NewManager(now func() time.Time) *Manager {
 	return &Manager{
-		now:        now,
-		QuietAfter: DefaultQuietAfter,
-		IdleAfter:  DefaultIdleAfter,
-		StaleAfter: DefaultStaleAfter,
-		leases:     map[string]*Lease{},
-		windows:    map[string]*window{},
-		ended:      map[string]time.Time{},
+		now:             now,
+		QuietAfter:      DefaultQuietAfter,
+		IdleAfter:       DefaultIdleAfter,
+		StaleAfter:      DefaultStaleAfter,
+		UnreadableAfter: DefaultUnreadableAfter,
+		leases:          map[string]*Lease{},
+		windows:         map[string]*window{},
+		ended:           map[string]time.Time{},
 	}
 }
 
@@ -258,8 +287,18 @@ func (m *Manager) final(l *Lease, s SendStatus, effs []Effect) []Effect {
 	l.FinalSent = true
 	l.FinalStatus = s.Status
 	l.FinalReason = s.Reason
+	return append(effs, stamp(l, s))
+}
+
+// stamp fills a status with the lease facts its sender-side handling needs, as they are when it is created: the
+// caller runs it later, when the lease may already be pruned.
+func stamp(l *Lease, s SendStatus) SendStatus {
 	s.Request = l.Request
-	return append(effs, s)
+	s.Session, s.Window = l.Session, l.Window
+	s.PasteSent, s.Reminded = l.PasteSent, l.Reminded
+	s.Entered = l.Entered
+	s.Begun, s.Owned = l.Begun, l.OwnedPromptID != ""
+	return s
 }
 
 // lateAllowed: only a cancelled or failed final gets a late follow-up; a done final never does.
@@ -287,7 +326,7 @@ func (m *Manager) late(l *Lease, effs []Effect) []Effect {
 	default:
 		reason = ReasonLateFailed
 	}
-	return append(effs, SendStatus{Request: l.Request, Status: StatusDone, Text: l.Report, Reason: reason, LateFollowUp: true})
+	return append(effs, stamp(l, SendStatus{Status: StatusDone, Text: l.Report, Reason: reason, LateFollowUp: true}))
 }
 
 func (m *Manager) end(l *Lease, effs []Effect) []Effect {
@@ -349,7 +388,7 @@ func (m *Manager) pump(win string, effs []Effect) []Effect {
 	}
 	open := m.inWindow(win)
 	for _, l := range open {
-		if l.State != Pending || l.PasteSent {
+		if l.State != Pending || l.PasteSent || l.Detached || m.now().Before(l.notBefore) {
 			continue
 		}
 		if w.dialog && !l.force {
@@ -358,10 +397,12 @@ func (m *Manager) pump(win string, effs []Effect) []Effect {
 		l.PasteSent = true
 		l.PasteInFlight = true
 		l.pastedAt = m.now()
+		l.started = false
 		// Owned is possible only for a paste into an idle window: no turn running and no other open lease.
 		l.eligible = w.turn == "" && !w.busy && len(open) == 1
 		w.lastActivity = m.now()
-		return append(effs, Paste{Request: l.Request, Window: win})
+		l.PasteGen++
+		return append(effs, Paste{Request: l.Request, Window: win, Gen: l.PasteGen})
 	}
 	return effs
 }
@@ -429,7 +470,8 @@ func (m *Manager) Deliver(d Delivery) []Effect {
 	m.seq++
 	l := &Lease{
 		Request: d.Request, Session: d.Session, Window: d.Window, Agent: d.Agent,
-		PID: d.PID, ProcStart: d.ProcStart, State: Pending, Opened: m.now(), Seq: m.seq,
+		PID: d.PID, ProcStart: d.ProcStart, State: Pending, Opened: m.now(), Seq: m.seq, Strict: d.Strict,
+		Project: d.Project, Deadline: d.Deadline,
 	}
 	if l.Agent == "" {
 		l.Agent = Claude
@@ -440,8 +482,40 @@ func (m *Manager) Deliver(d Delivery) []Effect {
 	w.dialog = d.Dialog
 	w.unknown = false
 	effs := m.syncGuard(d.Window, nil)
-	effs = append(effs, SendStatus{Request: d.Request, Status: StatusWaiting})
+	effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting}))
 	return m.pump(d.Window, effs)
+}
+
+// Continue: the owner approved an action the request's task was blocked on, and the continuation (new text the owner
+// allowed, not the task typed a second time) is to be typed into the session as part of the same request. Unlike
+// Deliver, a request that ended here opens again: a fresh pending lease in d.Window, with no report, no final and no
+// proven turn. False (nothing changed) for a lease of another session, one whose paste is in flight, one cancelled or
+// past its deadline, and one still open (its report or final is still to come): the continuation waits for it.
+func (m *Manager) Continue(d Delivery) ([]Effect, bool) {
+	if l, ok := m.leases[d.Request]; ok {
+		if l.Session != d.Session || l.PasteInFlight || l.Final != FinalNone || l.open() {
+			return nil, false
+		}
+		delete(m.leases, d.Request) // ended: it holds no guard
+		m.forgetEnded(d.Request)
+		return m.Deliver(d), true
+	}
+	m.forgetEnded(d.Request)
+	return m.Deliver(d), true
+}
+
+// forgetEnded drops req from the recently ended ids (Continue opens it again).
+func (m *Manager) forgetEnded(req string) {
+	if _, ok := m.ended[req]; !ok {
+		return
+	}
+	delete(m.ended, req)
+	for i, r := range m.endedOrder {
+		if r == req {
+			m.endedOrder = append(m.endedOrder[:i], m.endedOrder[i+1:]...)
+			break
+		}
+	}
 }
 
 // Screen updates the caller's read of the window (busy, dialog) and pastes a waiting lease if it now can.
@@ -449,6 +523,7 @@ func (m *Manager) Screen(win string, busy, dialog bool) []Effect {
 	w := m.win(win)
 	w.busy, w.dialog = busy, dialog
 	w.unknown = false
+	w.unreadSince = time.Time{} // read again: the unreadable clock starts over
 	effs := m.pasteTimeouts(win)
 	return m.pump(win, effs)
 }
@@ -458,13 +533,39 @@ func (m *Manager) Screen(win string, busy, dialog bool) []Effect {
 func (m *Manager) pasteTimeouts(win string) []Effect {
 	var effs []Effect
 	for _, l := range m.ordered() {
-		if l.Window == win && l.PasteInFlight && m.now().Sub(l.pastedAt) >= PasteTimeout {
+		limit := PasteQueueTimeout
+		if l.started {
+			limit = PasteTimeout
+		}
+		if l.Window == win && l.PasteInFlight && m.now().Sub(l.pastedAt) >= limit {
 			m.holdPumps++
 			effs = append(effs, m.PasteResult(l.Request, false)...)
 			m.holdPumps--
 		}
 	}
 	return effs
+}
+
+// PasteStarted: the caller started the paste with generation gen (it may have waited behind other pastes). The
+// PasteTimeout clock runs from now. A stale generation, or a paste no longer in flight, changes nothing.
+func (m *Manager) PasteStarted(req string, gen uint64) []Effect {
+	l, ok := m.leases[req]
+	if !ok || !l.PasteInFlight || l.PasteGen != gen {
+		return nil
+	}
+	l.pastedAt = m.now()
+	l.started = true
+	return nil
+}
+
+// MarkEntered records whether Enter was pressed on the lease's task (persisted with the lease).
+func (m *Manager) MarkEntered(req string, entered bool) {
+	if l, ok := m.leases[req]; ok {
+		l.Entered = EnterNo
+		if entered {
+			l.Entered = EnterYes
+		}
+	}
 }
 
 // PasteResult: rows 3 and 4.
@@ -486,11 +587,11 @@ func (m *Manager) PasteResult(req string, ok bool) []Effect {
 			l.candStopped = false
 			l.candLastMsg = ""
 			l.candCut = false
-			effs = append(effs, SendStatus{Request: req, Status: StatusWaiting, Reason: ReasonNotConfirmed})
+			effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonNotConfirmed}))
 		} else if l.candCut {
 			l.candCut = false
 			l.State = Interrupted // as for a typed lease (row 21): then the reminder path
-			effs = append(effs, SendStatus{Request: req, Status: StatusWaiting, Reason: ReasonInterrupted})
+			effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonInterrupted}))
 		} else if l.candidate != "" {
 			l.State = Owned
 			l.OwnedPromptID = l.candidate
@@ -500,6 +601,10 @@ func (m *Manager) PasteResult(req string, ok bool) []Effect {
 				l.LastMessage = l.candLastMsg
 			}
 		}
+		if ok && l.begunEarly && l.State == Typed {
+			effs = m.begin(l, l.begunEarlyID, effs) // its turn started before the paste was confirmed
+		}
+		l.begunEarly, l.begunEarlyID = false, ""
 	}
 	return m.pump(l.Window, effs)
 }
@@ -513,14 +618,18 @@ func (m *Manager) PasteResult(req string, ok bool) []Effect {
 func (m *Manager) UserPromptSubmit(win, id, prompt string, running bool) []Effect {
 	w := m.win(win)
 	m.touch(win)
+	// The hooks that start no new turn here (no id, text joining the running turn, a late hook of an older turn) still
+	// show a typed task's text running: it begins, whichever turn it joined.
+	early := id == "" || running || (w.turn != "" && id == w.turn) || w.seen[id]
+	effs := m.beginCarried(win, id, prompt, early)
 	if id == "" {
-		return nil // no prompt id: it can neither start a provable turn nor bind an owned lease
+		return effs // no prompt id: it can neither start a provable turn nor bind an owned lease
 	}
 	if running || (w.turn != "" && id == w.turn) {
-		return nil // row 6: text joined the running turn; not provable whose
+		return effs // row 6: text joined the running turn; not provable whose
 	}
 	if id != "" && w.seen[id] {
-		return nil // a late hook of an older turn: it must not restart that turn
+		return effs // a late hook of an older turn: it must not restart that turn
 	}
 	// Eligibility is spent on the first new turn after the paste, whether it carries the request id or not
 	// (review round 8): a later prompt with the id, such as the reminder, must never make the lease owned.
@@ -543,7 +652,36 @@ func (m *Manager) UserPromptSubmit(win, id, prompt string, running bool) []Effec
 			l.candidate = id // bound if PasteResult confirms the paste
 		}
 	}
-	return nil
+	return append(effs, m.beginCarried(win, id, prompt, true)...) // the leases not owned just now (still typed) begin
+}
+
+// beginCarried: a prompt carrying a typed (not owned) lease's task started that task. A task queued behind a running
+// turn can never be owned, so this is the sign that it runs; said once (ReasonTurnStarted), so the caller can claim
+// "running" for a task it queued. An eligible lease is left out unless all is set: it may become owned by this very
+// prompt (its "running" was claimed before Enter).
+func (m *Manager) beginCarried(win, id, prompt string, all bool) []Effect {
+	var effs []Effect
+	for _, l := range m.inWindow(win) {
+		if l.Begun || l.Reminded || !strings.Contains(prompt, l.Request) || (l.eligible && !all) {
+			continue
+		}
+		switch {
+		case l.State == Pending && l.PasteInFlight:
+			l.begunEarly, l.begunEarlyID = true, id // told when PasteResult confirms the paste
+		case l.PasteSent && !l.PasteInFlight && l.State == Typed:
+			effs = m.begin(l, id, effs)
+		}
+	}
+	return effs
+}
+
+// begin marks a typed lease's task as running under the turn id (once).
+func (m *Manager) begin(l *Lease, id string, effs []Effect) []Effect {
+	if l.Begun {
+		return effs
+	}
+	l.Begun, l.BegunPromptID = true, id
+	return append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonTurnStarted}))
 }
 
 // PreToolUse: row 7, and row 8 when it shows a prompt id no UserPromptSubmit announced.
@@ -551,7 +689,7 @@ func (m *Manager) PreToolUse(win, id string) []Effect {
 	w := m.win(win)
 	m.touch(win)
 	if id != "" && id != w.turn && !w.seen[id] { // a seen id that is not running is a late hook of an older turn
-		m.turnStarted(win, id)
+		m.turnStarted(win, id) // its prompt is unseen: no typed task begins in it (only a prompt carrying it does)
 	}
 	return nil
 }
@@ -612,12 +750,12 @@ func (m *Manager) Stop(win, id, lastMessage string) []Effect {
 	// ends only a lease that owns that id. A Stop with an id never seen is the running turn's end (a queued or
 	// merged turn runs under an id no hook announced, live check 2026-12-30).
 	older := id != "" && w.turn != "" && id != w.turn && w.seen[id]
+	var effs []Effect
 	if !older {
 		w.turn = ""
 		w.lastStop = m.now()
 	}
 	m.markSeen(w, id)
-	var effs []Effect
 	for _, l := range m.inWindow(win) {
 		own := id != "" && l.OwnedPromptID == id
 		if older && !own {
@@ -732,6 +870,16 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 		}
 		switch l.State {
 		case Typed, Owned, Interrupted:
+			if !submitted(l) && !l.Begun && l.OwnedPromptID == "" {
+				// Never known to be submitted and no turn of it seen: a reminder would ask for a task that may never
+				// have run. Its text is not in the input (checked above); in an idle, empty input it is gone, so it did
+				// not start. Any other text (the owner's) keeps it waiting.
+				if strings.TrimSpace(input) == "" {
+					effs = m.final(l, SendStatus{Status: StatusFailed, Reason: ReasonNotSubmitted}, effs)
+					effs = m.end(l, effs)
+				}
+				break
+			}
 			// The reminder is typed only into an EMPTY input box (the caller strips dim suggestion text first):
 			// typing into an owner draft would submit the owner's half-written text. It waits for a later Idle.
 			if !l.Reminded && (strings.TrimSpace(input) != "" || reminded) {
@@ -745,13 +893,14 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 				effs = m.end(l, effs)
 				break
 			}
+			l.RemindFrom = l.State
 			l.State = Reminded
 			l.Reminded = true
 			l.eligible = false
 			reminded = true
 			effs = append(effs,
 				TypeText{Request: l.Request, Window: win, Text: ReminderText(l.Request)},
-				SendStatus{Request: l.Request, Status: StatusWaiting, Reason: "reminded to report"})
+				stamp(l, SendStatus{Status: StatusWaiting, Reason: "reminded to report"}))
 		case Reminded:
 			effs = m.final(l, SendStatus{Status: StatusFailed, Reason: ReasonNoReport}, effs)
 			effs = m.end(l, effs)
@@ -804,10 +953,10 @@ func (m *Manager) Interrupt(win, id string) []Effect {
 			// Not quiet yet: a queued or merged prompt may still belong to it (row 21).
 			l.OwnStopped = false
 			l.State = Interrupted
-			effs = append(effs, SendStatus{Request: l.Request, Status: StatusWaiting, Reason: ReasonInterrupted})
+			effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonInterrupted}))
 		case Typed, Reminded:
 			l.State = Interrupted
-			effs = append(effs, SendStatus{Request: l.Request, Status: StatusWaiting, Reason: ReasonInterrupted})
+			effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonInterrupted}))
 		case Lingering:
 			// Its own proven turn, or a lingering lease that already reported: the reporting turn is over.
 			if (id != "" && l.OwnedPromptID == id) || l.HasReport {
@@ -864,6 +1013,87 @@ func (m *Manager) ProcessGone(win string, pid int, procStart int64) []Effect {
 		delete(m.windows, win)
 	}
 	return effs
+}
+
+// Unreadable: the caller could no longer find or read the window (its pane is gone or unreachable for several
+// sweeps in a row) while its process lives on. Pending leases whose text was never pasted end at once: they fail with
+// ReasonWindowUnreadable, one final status each. A lease whose text was typed but never proved a turn of its own
+// (typed, unconfirmed, interrupted, reminded or lingering, neither owned nor begun) gives up once the window has
+// stayed unreadable for UnreadableAfter (from the first Unreadable since the last Screen read): one that was never
+// submitted (Entered not yes) ends the same way; one that was submitted fails but lingers with its guard (it may
+// still run from Claude's queue) until its process exits or its deadline passes. An owned or reported lease keeps its marker
+// while its process lives (until its deadline, or the stale-release ask). An in-flight paste keeps its lock until its
+// result.
+func (m *Manager) Unreadable(win string) []Effect {
+	w := m.win(win)
+	if w.unreadSince.IsZero() {
+		w.unreadSince = m.now()
+	}
+	long := m.now().Sub(w.unreadSince) >= m.UnreadableAfter
+	var effs []Effect
+	m.holdPumps++
+	for _, l := range m.inWindow(win) {
+		switch {
+		case neverStarted(l):
+			effs = m.endEarly(l, ReasonWindowUnreadable, effs)
+		case !long || !unprovenTyped(l):
+		case submitted(l):
+			// Submitted, never proven to start: it may sit queued in the window and run later. Failed now, but it
+			// lingers with its guard until its process exits or its deadline passes (Expire).
+			if l.State != Lingering {
+				effs = m.final(l, SendStatus{Status: StatusFailed, Reason: ReasonWindowUnreadable}, effs)
+				l.State = Lingering
+			}
+		default:
+			effs = m.endEarly(l, ReasonWindowUnreadable, effs)
+		}
+	}
+	m.holdPumps--
+	return effs
+}
+
+// submitted: Enter is known to have been pressed on the lease's task. A confirmed PasteResult says so (MarkEntered
+// may also record it); an unconfirmed paste (Unverified) or one cancelled before Enter does not.
+func submitted(l *Lease) bool { return l.Submitted() }
+
+// Submitted: Enter is known to have been pressed on the task (see submitted).
+func (l Lease) Submitted() bool {
+	return l.Entered == EnterYes || (l.Entered == EnterUnknown && l.PasteSent && !l.PasteInFlight && !l.Unverified)
+}
+
+// Remindable: an unreported task that may get the one reminder (row 17): known to be submitted, or proven to have run.
+func (l Lease) Remindable() bool {
+	return !l.Reminded && (l.State == Typed || l.State == Owned || l.State == Interrupted) &&
+		(l.Submitted() || l.Begun || l.OwnedPromptID != "")
+}
+
+// unprovenTyped: the lease's text was handed to a paste that has finished, and no turn was ever proven to be its own
+// (neither owned nor begun).
+func unprovenTyped(l *Lease) bool {
+	if l.OwnedPromptID != "" || l.Begun || l.PasteInFlight || l.HasReport {
+		return false
+	}
+	switch l.State {
+	case Typed, Interrupted, Reminded, Lingering:
+		return true
+	}
+	return false
+}
+
+// Expire ends a lease that lingers after an unreadable window failed it (Unreadable) once its request's deadline has
+// passed (the caller's clock): nothing more can be said for it, and it must not hold its window past the deadline. A
+// lease lingering after a cancel or its own deadline is not this one's (it waits for its turn, rows 35 to 40).
+func (m *Manager) Expire(req string) []Effect {
+	l, ok := m.leases[req]
+	if !ok || l.State != Lingering || !l.FinalSent || l.Final != FinalNone || l.FinalReason != ReasonWindowUnreadable {
+		return nil
+	}
+	return m.endLingering(l, nil)
+}
+
+// neverStarted: the lease's text was never handed to a paste, so nothing of it can run.
+func neverStarted(l *Lease) bool {
+	return l.State == Pending && !l.PasteSent && !l.PasteInFlight
 }
 
 // Release: rows 29 to 31 (manual or an approved release ask), per lease.
@@ -962,6 +1192,60 @@ func (m *Manager) Deadline(req string) []Effect {
 	return effs
 }
 
+// EndedRecently: req ended here and is still remembered (Deliver ignores it).
+func (m *Manager) EndedRecently(req string) bool {
+	if l, ok := m.leases[req]; ok {
+		return l.State == Ended
+	}
+	_, ok := m.ended[req]
+	return ok
+}
+
+// Abandon: the caller can no longer type a pending lease's text at all (typed delivery was turned off for the
+// session, or its binding is gone). A lease whose text was never typed ends as not started, with reason and one
+// final status. A lease whose paste may have landed is left to the usual rows.
+//
+// A lease that went final while its paste was handed off (cancelled or past its deadline: lingering, or already
+// ended) is no longer pending: nothing was typed for it, so it is handled as a skipped paste (the in-flight flags
+// clear, a lingering lease ends) rather than left in flight to time out as unconfirmed.
+func (m *Manager) Abandon(req, reason string) []Effect {
+	l, ok := m.leases[req]
+	if !ok {
+		return nil
+	}
+	if !l.open() || l.State != Pending {
+		if l.PasteInFlight {
+			return m.PasteSkipped(req)
+		}
+		return nil
+	}
+	if l.PasteInFlight {
+		// Its paste was handed to the caller, which reports it never started.
+		l.PasteInFlight = false
+		l.PasteSent = false
+	}
+	if l.PasteSent {
+		return nil
+	}
+	effs := m.final(l, SendStatus{Status: StatusFailed, Reason: reason}, nil)
+	return m.end(l, effs)
+}
+
+// Rehome moves a detached lease that was never handed to a paste to another process window of its session (the
+// session was resumed in a new Claude process after a restart, and the server handed the request over again there).
+// Nothing was ever typed for it, so it may be typed in the new window; both windows' guards follow.
+func (m *Manager) Rehome(req, win string, pid int, procStart int64) []Effect {
+	l, ok := m.leases[req]
+	if !ok || !l.open() || l.State != Pending || !l.Detached || l.PasteSent || l.PasteInFlight || l.Window == win {
+		return nil
+	}
+	old := l.Window
+	l.Window, l.PID, l.ProcStart = win, pid, procStart
+	m.win(win)
+	effs := m.syncGuard(old, nil)
+	return m.syncGuard(win, effs)
+}
+
 // Stale: row 41. One release ask per lease open past StaleAfter; no state change.
 func (m *Manager) Stale() []Effect {
 	var effs []Effect
@@ -986,6 +1270,77 @@ func (m *Manager) Stale() []Effect {
 		}
 	}
 	return effs
+}
+
+// Turn is the prompt id of the turn running in the window now ("" when none is known).
+func (m *Manager) Turn(win string) string { return m.win(win).turn }
+
+// Detach marks a pending, never-pasted lease as having no text the caller can type (its delivery was lost over a
+// restart): it is not pasted until Attach, and its deadline ends it as not started (never as unconfirmed).
+func (m *Manager) Detach(req string) []Effect {
+	l, ok := m.leases[req]
+	if !ok || l.State != Pending || l.PasteSent {
+		return nil
+	}
+	l.Detached = true
+	return nil
+}
+
+// Attach gives a detached lease its text again (the server handed the request over once more): it is pasted like
+// any pending lease.
+func (m *Manager) Attach(req string) []Effect {
+	l, ok := m.leases[req]
+	if !ok || l.State != Pending || !l.Detached {
+		return nil
+	}
+	l.Detached = false
+	return m.pump(l.Window, nil)
+}
+
+// PasteSkipped: the caller did not start a Paste (its checks failed, or another paste runs in the pane), so nothing
+// was typed. The lease is pending again, unsent, and is pumped again after PasteRetryAfter; the paste lock clears.
+//
+// A lease that went final while its paste was handed off (cancelled or past its deadline, now lingering) has nothing
+// that can run, so it ends; one that already ended just frees the lock.
+func (m *Manager) PasteSkipped(req string) []Effect {
+	l, ok := m.leases[req]
+	if !ok || !l.PasteInFlight {
+		return nil
+	}
+	if l.candidate != "" {
+		// A turn already started with this task's prompt (the owner pressed Enter on it): it was typed after all.
+		// Never typed again: it is an unconfirmed paste.
+		return m.PasteResult(req, false)
+	}
+	l.PasteInFlight = false
+	l.PasteSent = false
+	switch l.State {
+	case Pending:
+		l.notBefore = m.now().Add(PasteRetryAfter)
+		return m.pump(l.Window, nil)
+	case Lingering:
+		return m.endLingering(l, nil)
+	}
+	return m.pump(l.Window, nil)
+}
+
+// ReminderFailed: the caller could not type the reminder TypeText asked for (row 17), so nothing was typed. The
+// lease goes back to the state it was reminded from and may be reminded at a later idle; the window's idle clock
+// restarts.
+func (m *Manager) ReminderFailed(req string) []Effect {
+	l, ok := m.leases[req]
+	if !ok || l.State != Reminded {
+		return nil
+	}
+	from := l.RemindFrom
+	if from == "" {
+		from = Typed
+	}
+	l.State = from
+	l.Reminded = false
+	l.RemindFrom = ""
+	m.touch(l.Window)
+	return nil
 }
 
 // Restore loads leases saved by a previous daemon (rows 26 to 28): pending becomes typed + unverified (the crash

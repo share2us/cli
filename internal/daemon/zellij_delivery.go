@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -21,18 +22,21 @@ const (
 	pasteVerifyPoll   = 25 * time.Millisecond
 )
 
-// tryTypedInject attempts guarded delivery into an idle Claude input box. It
-// returns true once it has taken ownership of the hop. False means it typed
-// nothing and the caller may use the normal channel/wait path.
+// tryTypedInject attempts guarded delivery into an open Claude window. It returns true once the typed-lease manager
+// has taken the hop. False means it typed nothing and the caller may use the normal channel/wait path.
 func (rt *Runtime) tryTypedInject(ctx context.Context, client AgentClient, runner AgentRunner, deps Deps, req clicore.AgentRequest, binding Binding, session DiscoveredSession, shown, prompt, senderName, cwd string, waited time.Duration) bool {
 	return rt.typedInject(ctx, client, runner, deps, req, binding, session, shown, prompt, senderName, cwd, waited, false)
 }
 
-// typedInject is tryTypedInject; force is the owner's "Force send" (owner 2026-12-08): type it now
-// and press Enter twice, without waiting out a busy turn, a draft's age, an earlier open hop or the
-// hourly limit. It still never types into a dialog or a screen that is not Claude's input (an Enter
-// there could answer a permission prompt), still sets the owner's draft aside and puts it back,
-// and still guards the hop.
+// typedInject is tryTypedInject; force is the owner's "Force send" (owner 2026-12-08): type it now and press Enter
+// twice, without waiting out a draft's age or the hourly limit. It still never types into a dialog or a screen that
+// is not Claude's input (an Enter there could answer a permission prompt), still sets the owner's draft aside and puts
+// it back, and is still guarded.
+//
+// A window whose turn is running is typed into too (owner 2026-12-30, guard-lease slice 2): Claude queues the task
+// or hands it into the running turn, and the task is keyed by its request id, so it ends on its own report, never on
+// "the next turn end". Once every check has passed, the task becomes a lease (lease_wiring.go): its marker is written,
+// it is pasted and submitted, and from then on the lease manager owns it (its statuses, its guard, its end).
 func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner AgentRunner, deps Deps, req clicore.AgentRequest, binding Binding, session DiscoveredSession, shown, prompt, senderName, cwd string, waited time.Duration, force bool) bool {
 	// Terminal controls in sender-controlled text must never reach Zellij.
 	// ESC is especially dangerous: it can end bracketed paste before our
@@ -48,6 +52,33 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	// sufficient for guarded terminal delivery when the organisation disables
 	// development channels. Plain Claude never writes that proof.
 	if binding.TypedDeliveryDisabled || binding.Zellij == nil || !TerminalTypedReady(req.TargetSessionID, session.PID) {
+		return false
+	}
+	cont := isContinuation(ctx) // set by continueAfterApproval only, never from the wire
+	held, claimed := rt.leases().claimInject(req.ID, cont)
+	if held {
+		return true // already typed here, or waiting its turn to be (its lease owns it): never typed twice
+	}
+	if !claimed {
+		deps.logf("agent-bridge: request %s is already being typed by another attempt", req.ID)
+		return true // that attempt types it, or gives it back to the wait
+	}
+	defer rt.leases().releaseInject(req.ID)
+	if cont {
+		// Before any screen or draft work: a continuation waits while the task it continues is open, and stops for
+		// good when it can never be typed here (its wait sends nothing more).
+		switch st, why := rt.leases().continuationState(req.ID, req.TargetSessionID); st {
+		case contLater:
+			rt.noteTypedBlock(req.ID, why)
+			return false
+		case contEnded:
+			deps.logf("agent-bridge: not continuing %s: %s", req.ID, why)
+			return true
+		}
+	}
+	if rt.hub().busyWith(req.TargetSessionID) {
+		// A task delivered through the channel is still open there: one kind of task per window at a time.
+		rt.noteTypedBlock(req.ID, "the previous message to this session is still being worked on")
 		return false
 	}
 	z := rt.paneDriver()
@@ -66,21 +97,15 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if err != nil {
 		return false
 	}
-	judged := before // the screen as read; `before` may be blanked below when it only holds a suggestion
+	busy := windowBusy(before) // as the sweep reads it: a queued owner prompt makes the window busy too
+	judged := before           // the screen as read; `before` may be blanked below when it only holds a suggestion
 	suggestion := false
 	var stash setAside // the owner's stale draft, set aside just before the paste and typed back after
 	staleText := ""
-	if turnRunning(before) {
-		// Never typed while a turn runs, even when forced (owner, 2026-12-22). Claude would queue it behind the
-		// running turn and give its prompt hook that turn's id, so the owner's Stop could end the hop's guard
-		// and it would then run unguarded. It is typed once the turn has ended.
-		rt.noteTypedBlock(req.ID, "a turn is running in that window; it is typed as soon as that turn ends")
-		return false
-	}
-	if !safeClaudeInput(before) && rt.suggestionCandidate(req.TargetSessionID, before) {
+	if !pasteableInput(before) && rt.suggestionCandidate(req.TargetSessionID, before) {
 		before = "" // Claude's ghost-text suggestion, not anyone's draft: typing replaces it
 		suggestion = true
-	} else if st := parseClaudeScreen(before); !safeClaudeInput(before) && !st.InputEmpty {
+	} else if st := parseClaudeScreen(before); !pasteableInput(before) && claudeUIReady(before) && !st.Dialog && !st.InputEmpty {
 		// The owner's unsent text. Delivered anyway once it has stayed the same for
 		// draftStaleAfter (owner, 2026-11-30); the draft is kept safe and put back.
 		draft, stale := rt.staleDraft(req.TargetSessionID, before)
@@ -92,7 +117,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 			return false
 		}
 		staleText = draft // saved to its file only once every check has passed, just before the input is cleared
-	} else if !safeClaudeInput(before) {
+	} else if !pasteableInput(before) {
 		rt.noteTypedBlock(req.ID, typedBlockReason(before))
 		return false
 	}
@@ -100,30 +125,11 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if cr, ok := runner.(ClaudeRunner); ok {
 		strict = cr.Strict
 	}
-	result, aborted, accepted := rt.hub().beginTypedForProcess(req.TargetSessionID, ChannelDelivery{RequestID: req.ID, From: req.SenderDeviceID, Strict: strict}, session.PID)
-	if !accepted && force {
-		// Force send takes the window over: an earlier hop still open there is closed first.
-		for _, id := range rt.hub().abandonAllTyped(req.TargetSessionID) {
-			_ = EndTypedGuard(req.TargetSessionID, id)
-		}
-		result, aborted, accepted = rt.hub().beginTypedForProcess(req.TargetSessionID, ChannelDelivery{RequestID: req.ID, From: req.SenderDeviceID, Strict: strict}, session.PID)
-	}
-	if !accepted {
-		// One hop is guarded per window at a time: the next is typed as soon as it finishes.
-		rt.noteTypedBlock(req.ID, "the previous message to this session is still being worked on")
-		return false
-	}
-	if err := beginTypedGuard(req.TargetSessionID, req.ID, session.PID, false); err != nil {
-		rt.hub().withdraw(req.TargetSessionID, req.ID)
-		return false // no persistent fail-closed marker: type nothing
-	}
 	// Recorded as started before a typed-delivery slot is taken: a start that cannot be recorded must not use up the
 	// hourly limit on every retry.
 	newly, err := rt.hopStarting(deps, req)
 	if err != nil {
 		// Perhaps still listed as waiting: typing it now could run it twice after a restart.
-		rt.hub().withdraw(req.TargetSessionID, req.ID)
-		_ = EndTypedGuard(req.TargetSessionID, req.ID)
 		rt.hopNotStarted(deps, req, newly)
 		if rt.pausedLog.allow(req.TargetSessionID+"|start-record", time.Now()) {
 			deps.logf("agent-bridge: not typing %s: could not record that it started: %v (repeats are not logged for %s)", req.ID, err, pausedLogEvery)
@@ -136,8 +142,6 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		limitReason = "" // the owner asked for this one
 	}
 	if limitErr != nil || limitReason != "" {
-		rt.hub().withdraw(req.TargetSessionID, req.ID)
-		_ = EndTypedGuard(req.TargetSessionID, req.ID)
 		rt.hopNotStarted(deps, req, newly) // nothing was typed
 		if rt.pausedLog.allow(req.TargetSessionID+"|"+limitReason, time.Now()) {
 			deps.logf("agent-bridge: typed delivery paused for %s: %s %v (repeats are not logged for %s)", req.TargetSessionID, limitReason, limitErr, pausedLogEvery)
@@ -147,18 +151,21 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		}
 		return false
 	}
-	visible := typedPromptText(req, senderName, prompt)
-	if visible, safe = safeTerminalText(visible); !safe {
-		rt.hub().withdraw(req.TargetSessionID, req.ID)
-		_ = EndTypedGuard(req.TargetSessionID, req.ID)
+	// notTyped gives back what this attempt took: nothing was typed, so it waits again.
+	notTyped := func(reason string) bool {
+		if reserved {
+			rt.refundTypedDelivery(req.TargetSessionID) // nothing was typed: it must not count
+		}
+		rt.noteTypedBlock(req.ID, reason)
 		rt.hopNotStarted(deps, req, newly)
 		return false
 	}
+	visible := typedPromptText(req, senderName, prompt)
+	if visible, safe = safeTerminalText(visible); !safe {
+		return notTyped("")
+	}
 	if cancelledBySender(ctx, client, req.ID) {
-		rt.hub().withdraw(req.TargetSessionID, req.ID)
-		_ = EndTypedGuard(req.TargetSessionID, req.ID)
-		rt.hopNotStarted(deps, req, newly)
-		return false // the hold path sees the cancel and drops it
+		return notTyped("") // the hold path sees the cancel and drops it
 	}
 	// Every check says type now: only at this point is the pane scrolled to its live screen (a scrolled-up pane
 	// shows frozen rows), so a prompt held back by any check does not pull the owner's view down on every poll.
@@ -167,90 +174,252 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	// The suggestion probe types a key and reads the screen, so it too runs only now that every refusal check
 	// has passed. A draft (not a suggestion) is left alone this time and handled as a draft from the next poll.
 	if suggestion && !rt.probeSuggestion(ctx, z, pane, req.TargetSessionID, judged) {
-		if reserved {
-			rt.refundTypedDelivery(req.TargetSessionID) // nothing was typed: it must not count
-		}
-		rt.hub().withdraw(req.TargetSessionID, req.ID)
-		_ = EndTypedGuard(req.TargetSessionID, req.ID)
-		rt.noteTypedBlock(req.ID, typedBlockReason(judged))
-		rt.hopNotStarted(deps, req, newly)
-		return false
+		return notTyped(typedBlockReason(judged))
 	}
-	if !liveScreenAgrees(ctx, z, pane, judged, suggestion) {
-		if reserved {
-			rt.refundTypedDelivery(req.TargetSessionID)
-		}
-		rt.hub().withdraw(req.TargetSessionID, req.ID)
-		_ = EndTypedGuard(req.TargetSessionID, req.ID)
-		rt.noteTypedBlock(req.ID, "the window changed while it was checked")
-		rt.hopNotStarted(deps, req, newly)
-		return false
+	if !liveScreenAgreesFor(ctx, z, pane, judged, suggestion, true) {
+		return notTyped("the window changed while it was checked")
 	}
 	if staleText != "" {
 		// Only now, with every other check passed, is the owner's draft saved and taken out of the input. (Saved
 		// earlier, every refused poll would leave another file behind.)
 		kept, err := saveDraftStash(req.TargetSessionID, staleText)
 		if err != nil {
-			if reserved {
-				rt.refundTypedDelivery(req.TargetSessionID)
-			}
-			rt.hub().withdraw(req.TargetSessionID, req.ID)
-			_ = EndTypedGuard(req.TargetSessionID, req.ID)
-			rt.noteTypedBlock(req.ID, typedBlockReason(judged))
-			rt.hopNotStarted(deps, req, newly)
-			return false
+			return notTyped(typedBlockReason(judged))
 		}
 		stash = kept
 		if !clearClaudeInput(ctx, z, pane) {
 			rt.putBackDraft(ctx, z, pane, req, stash)
-			rt.hub().withdraw(req.TargetSessionID, req.ID)
-			_ = EndTypedGuard(req.TargetSessionID, req.ID)
-			rt.noteTypedBlock(req.ID, "its input holds unsent text that could not be set aside")
-			rt.hopNotStarted(deps, req, newly) // nothing was typed: it waits again
-			return false
+			return notTyped("its input holds unsent text that could not be set aside") // it waits again
 		}
 	}
-	if err := z.Paste(ctx, pane.Session, pane.Pane, visible); err != nil {
-		// An error does not mean nothing was typed: every zellij action gives up after 1 s and exits non-zero
-		// while the queued paste still lands (zellij v0.46.1 route.rs ACTION_COMPLETION_TIMEOUT). Pasting again
-		// or typing the draft back now could double the prompt or merge it with the draft, so the hop is
-		// watched like an unconfirmed paste: Enter only if the input holds exactly this prompt, and back to
-		// the wait if it stays empty (the draft typed back) or the pane is shown gone on two reads in a row.
+	current := func() (resolvedZellijPane, error) {
+		return resolveZellijPaneWith(ctx, z, binding, session, processPane)
+	}
+	d := &leaseDelivery{req: req, client: client, logf: deps.logf, shown: shown, waited: waited,
+		deadline: requestDeadline(req), strict: strict, project: binding.Project, continuation: cont, visible: visible}
+	if reserved {
+		var once sync.Once
+		d.refund = func() { once.Do(func() { rt.refundTypedDelivery(req.TargetSessionID) }) }
+	}
+	d.paste = func(ctx context.Context, deferred bool) pasteOutcome {
+		if !deferred {
+			out := rt.pasteTask(ctx, z, pane, current, client, deps, req, visible, stash, force, count, busy)
+			d.queuedEnter = busy && out == pasteConfirmed
+			return out
+		}
+		// Pumped later than this delivery's checks: the window is checked again, as for a new delivery, starting
+		// with the session's binding as it is now. An owner draft that has stayed the same for draftStaleAfter is set
+		// aside and put back after, as on the immediate path; a fresher one holds the task back until a later try.
+		fresh, why, ok := currentTypedBinding(req.TargetSessionID)
+		if why != "" {
+			d.refused = why // turned off, or no longer bound: it can never be typed
+			return pasteRefused
+		}
+		if !ok || !TerminalTypedReady(req.TargetSessionID, session.PID) {
+			return pasteNotTyped // the bindings could not be read, or the window's hook proof is missing: later
+		}
+		current := func() (resolvedZellijPane, error) {
+			return resolveZellijPaneWith(ctx, z, fresh, session, processPane)
+		}
+		now, err := current()
+		if err != nil {
+			return pasteNotTyped
+		}
+		screen, err := z.Dump(ctx, now.Session, now.Pane)
+		if err != nil {
+			return pasteNotTyped
+		}
+		staleText := ""
+		suggestion := false
+		if st := parseClaudeScreen(screen); !pasteableInput(screen) && claudeUIReady(screen) && !st.Dialog && !st.InputEmpty {
+			// Text in the input: Claude's own ghost suggestion (the paste replaces it; it is never set aside or typed
+			// back as real text), or the owner's draft. Only a draft proven by the probe is ever set aside.
+			if rt.inputIsSuggestion(ctx, z, now, req.TargetSessionID, screen, false, false) {
+				suggestion = true // already known to be a suggestion (the sweep probed it)
+			} else {
+				draft, stale := rt.staleDraft(req.TargetSessionID, screen)
+				if !stale {
+					return pasteNotTyped
+				}
+				if !rt.draftProven(req.TargetSessionID, draft) {
+					// Stable for draftStaleAfter but never probed: it may be a suggestion. One key typed and removed
+					// tells (a draft is left exactly as it was and recorded as one).
+					if rt.probeSuggestion(ctx, z, now, req.TargetSessionID, screen) {
+						suggestion = true
+					} else if !rt.draftProven(req.TargetSessionID, draft) {
+						return pasteNotTyped // the probe could not tell: later
+					}
+				}
+				if !suggestion {
+					staleText = draft
+				}
+			}
+		} else if !pasteableInput(screen) {
+			return pasteNotTyped
+		}
+		if !liveScreenAgreesFor(ctx, z, now, screen, suggestion, true) {
+			return pasteNotTyped
+		}
+		var later setAside
+		if staleText != "" {
+			kept, err := saveDraftStash(req.TargetSessionID, staleText)
+			if err != nil {
+				return pasteNotTyped
+			}
+			later = kept
+			if !clearClaudeInput(ctx, z, now) {
+				rt.putBackDraft(ctx, z, now, req, later)
+				return pasteNotTyped
+			}
+		}
+		queued := windowBusy(screen)
+		out := rt.pasteTask(ctx, z, now, current, client, deps, req, visible, later, force, count, queued)
+		d.queuedEnter = queued && out == pasteConfirmed
+		return out
+	}
+	switch rt.leases().deliver(ctx, d, session.PID, busy) {
+	case deliverQueued:
+		// The lease owns it but its paste waits its turn: nothing is typed now, so the owner's draft goes back.
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
+	case deliverDropped:
+		// Nothing was typed and nothing will be: the request ended here recently, or another process's lease holds
+		// it. Give back what this attempt took; there is nothing to wait for.
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
+		notTyped("")
+		deps.logf("agent-bridge: not typing %s: it already ended here, or another window's task holds it", req.ID)
+		return true
+	case deliverEnded:
+		// It ended here before (its final went out again): nothing typed now. The draft and the slot go back; the
+		// start record stays, since the request did start here.
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
+		if reserved {
+			rt.refundTypedDelivery(req.TargetSessionID)
+		}
+		deps.logf("agent-bridge: not typing %s: it already ended here", req.ID)
+		return true
+	case deliverAlready:
+		// A lease already owns it (typed or queued by another attempt): this one typed nothing. The draft and the
+		// slot go back; the start record stays, since that lease's task did start.
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
+		if reserved {
+			rt.refundTypedDelivery(req.TargetSessionID)
+		}
+		deps.logf("agent-bridge: not typing %s: its lease already owns it", req.ID)
+		return true
+	case deliverBusy:
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
+		return notTyped("another task is being typed into that window")
+	case deliverLater:
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
+		return notTyped("the task it continues is still open in that window")
+	case deliverRefused:
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
+		return notTyped("") // no persistent fail-closed marker: type nothing
+	}
+	deps.logf("agent-bridge: typed inject %s into open session %s", req.ID, req.TargetSessionID)
+	return true
+}
+
+// pasteableInput: Claude's own input UI shows an empty input and no dialog. A running turn is fine (owner
+// 2026-12-30): Claude queues the task behind it or hands it into it.
+func pasteableInput(screen string) bool {
+	s := parseClaudeScreen(screen)
+	return claudeUIReady(screen) && !s.Dialog && s.InputEmpty
+}
+
+// pasteTask types a lease's task (the lease's Paste effect, row 3/4). It pastes once and never again. It presses
+// Enter only when the input holds exactly the task and the pane is still the same Claude; otherwise the paste is
+// unconfirmed (the text may have landed) and the lease manager takes it from there. A paste that reports an error
+// may still land (zellij v0.46.1 gives up on every action after 1 s while the queued paste still arrives), so the
+// input is re-read for a short while before it is called unconfirmed. Bounded well inside lease.PasteTimeout.
+//
+// queued: the window's turn is running (or prompts are queued behind it), so Enter queues the task rather than starting
+// it. No "running" claim is made then: the sender may still cancel it while it waits, and the lease claims "running"
+// when its turn starts (lease.ReasonTurnStarted). Only a cancel already made stops it before Enter.
+func (rt *Runtime) pasteTask(ctx context.Context, z zellijDriver, pane resolvedZellijPane, current func() (resolvedZellijPane, error),
+	client AgentClient, deps Deps, req clicore.AgentRequest, visible string, stash setAside, force bool, count int, queued bool) pasteOutcome {
+	keepDraft := func() {
+		if stash.text != "" {
+			rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and was not put back. It is saved in "+stash.file+".")
+		}
+	}
+	err := z.Paste(ctx, pane.Session, pane.Pane, visible)
+	if err != nil {
 		deps.logf("agent-bridge: paste for %s reported an error (it may still have landed): %v", req.ID, err)
-		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
-			unverifiedPaste{visible: visible, allowEnter: true, draft: stash, pasteErr: true, current: func() (resolvedZellijPane, error) {
-				return resolveZellijPaneWith(ctx, z, binding, session, processPane)
-			}})
-		return true
+	} else {
+		rt.notify("Share2Us", fmt.Sprintf("A prompt reached your open %s input (%d/%d typed deliveries this hour)", req.Tool, count, typedDeliveryCap))
 	}
-	rt.notify("Share2Us", fmt.Sprintf("A prompt reached your open %s input (%d/%d typed deliveries this hour)", req.Tool, count, typedDeliveryCap))
-	if !waitForPastedClaudeInput(ctx, z, pane, visible) {
-		// Something changed after the empty-input check. Never press Enter and
-		// keep the guard active: the pasted remote text may still be submitted
-		// manually, and it must not run with the window's unrestricted policy.
-		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
-			unverifiedPaste{visible: visible, allowEnter: true, draft: stash, current: func() (resolvedZellijPane, error) {
-				return resolveZellijPaneWith(ctx, z, binding, session, processPane)
-			}})
-		return true
+	// An errored paste may still land late (zellij queues it; Claude draws a bracketed paste late): it is watched for
+	// up to pasteErrSettle (inside pasteTaskMax, itself inside the lease machine's PasteTimeout). Only reads of the
+	// live screen across all of it can show that it never landed.
+	var settle time.Duration
+	var watch *landWatch
+	if err != nil {
+		settle = pasteErrSettle // the whole of it: a paste is retyped only after it provably never landed
+		watch = &landWatch{}
 	}
-	// The owner may exit Claude between the initial pane check and Enter. A
-	// shell can display the same prompt marker, so revalidate both process and
-	// pane identity immediately before sending the key.
-	current, err := resolveZellijPaneWith(ctx, z, binding, session, processPane)
-	if err != nil || current != pane {
-		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
-			unverifiedPaste{visible: visible, allowEnter: true, draft: stash, current: func() (resolvedZellijPane, error) {
-				return resolveZellijPaneWith(ctx, z, binding, session, processPane)
-			}})
-		return true
+	started := time.Now()
+	if (err != nil || !waitForPastedClaudeInput(ctx, z, pane, visible)) && !recheckOurInput(ctx, z, pane, visible, settle, watch) {
+		if err != nil && pasteNeverLanded(ctx, z, pane, current, watch, started) {
+			// The paste errored and, after the whole settle time, the same Claude pane is idle with a provably empty
+			// input: nothing landed, so nothing was typed. The owner's draft goes back and the lease may type the
+			// task again later. Text that may have landed stays unconfirmed (never typed twice).
+			deps.logf("agent-bridge: paste for %s errored and never landed; it will be typed again", req.ID)
+			if stash.text != "" {
+				rt.putBackDraft(ctx, z, pane, req, stash)
+			}
+			return pasteNotTyped
+		}
+		keepDraft()
+		return pasteUnconfirmed
 	}
-	// Claim "running" BEFORE Enter: the server refuses it once the sender cancelled, and
-	// refuses a cancel once it is running, so the two can never both win.
-	running := typedDeliveredMsg(req.Tool)
-	if isCancelledErr(client.AgentReportResult(ctx, req.ID, "running", running)) {
-		rt.dropCancelledPaste(req, deps)
-		return true
+	// The owner may exit Claude between the initial pane check and Enter. A shell can display the same prompt
+	// marker, so revalidate both process and pane identity immediately before sending the key. zellij too busy to
+	// list its sessions is not a gone pane: that lookup is retried for the settle time plus the recheck schedule.
+	lookup := settle
+	for _, w := range unverifiedRecheck {
+		lookup += w
+	}
+	cur, cerr := current()
+	for cerr != nil && !paneShownGone(cerr) && time.Since(started) < lookup && ctx.Err() == nil {
+		time.Sleep(recheckEvery())
+		cur, cerr = current()
+	}
+	if cerr != nil || cur != pane {
+		keepDraft()
+		return pasteUnconfirmed
+	}
+	if ctx.Err() != nil {
+		// Out of time (pasteTaskMax): the text may be in the input, but nothing more is done for it here.
+		keepDraft()
+		return pasteUnconfirmed
+	}
+	// Into an idle window: claim "running" BEFORE Enter: the server refuses it once the sender cancelled, and refuses a
+	// cancel once it is running, so the two can never both win. Into a busy one the task only queues: it stays
+	// "waiting" (cancellable) until its turn starts, so only a cancel already made is checked.
+	if queued && cancelledBySender(ctx, client, req.ID) {
+		deps.logf("agent-bridge: inject %s cancelled by its sender before submission", req.ID)
+		keepDraft()
+		return pasteCancelled
+	}
+	if !queued && isCancelledErr(client.AgentReportResult(ctx, req.ID, "running", typedDeliveredMsg(req.Tool))) {
+		deps.logf("agent-bridge: inject %s cancelled by its sender before submission", req.ID)
+		keepDraft()
+		return pasteCancelled
 	}
 	err = z.Enter(ctx, pane.Session, pane.Pane)
 	if err == nil && force {
@@ -260,18 +429,131 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		}
 	}
 	if err != nil {
-		// send-keys may have reached zellij even when its client reports an
-		// error. Retrying could run the same hop twice, so enter the same guarded
-		// uncertain state and never paste this request again (nor press Enter again).
-		rt.watchUnverifiedPaste(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, pane, result, aborted, waited,
-			unverifiedPaste{visible: visible, draft: stash})
-		return true
+		// send-keys may have reached zellij even when its client reports an error. Pressing again could run the
+		// same task twice, so it is unconfirmed (never pasted or entered again).
+		keepDraft()
+		return pasteUnconfirmed
 	}
 	if stash.text != "" {
 		rt.putBackDraft(ctx, z, pane, req, stash)
 	}
-	rt.finishTypedInject(ctx, client, deps, req, shown, result, aborted, waited, pane)
-	return true
+	return pasteConfirmed
+}
+
+// landWatch records, for an errored paste, what every recheck read of the live screen showed: whether each one was
+// the idle Claude with an empty input, how many there were, and when the last one ran.
+type landWatch struct {
+	reads    int
+	notEmpty bool // some read showed text, a turn, a queued prompt or a dialog (or could not be read)
+	last     time.Time
+}
+
+func (w *landWatch) see(screen string, err error) {
+	if w == nil {
+		return
+	}
+	w.reads++
+	w.last = time.Now()
+	if err != nil || !idleEmpty(screen) {
+		w.notEmpty = true
+	}
+}
+
+// idleEmpty: Claude's input is empty, with no dialog, no running turn and no queued prompt.
+func idleEmpty(screen string) bool {
+	return pasteableInput(screen) && !windowBusy(screen)
+}
+
+// landWatchMinReads is how many live-screen reads must all show an idle, empty input before an errored paste counts
+// as never landed (one read is never proof).
+const landWatchMinReads = 3
+
+// pasteNeverLanded: an errored paste provably did not land and no one submitted it. Every live-screen read across
+// the whole pasteErrSettle since the paste (at least landWatchMinReads of them) showed the same Claude pane idle with
+// an empty input, and a last read now says the same. Anything less (fewer reads, a shorter watch cut by the paste's
+// budget, one read with text) leaves it unconfirmed: never typed twice.
+func pasteNeverLanded(ctx context.Context, z zellijDriver, pane resolvedZellijPane, current func() (resolvedZellijPane, error), w *landWatch, pasted time.Time) bool {
+	if ctx.Err() != nil || w == nil || w.notEmpty || w.reads < landWatchMinReads || w.last.Sub(pasted) < pasteErrSettle {
+		return false
+	}
+	if cur, err := current(); err != nil || cur != pane {
+		return false
+	}
+	toLiveScreen(ctx, z, pane)
+	screen, err := z.Dump(ctx, pane.Session, pane.Pane)
+	return err == nil && idleEmpty(screen)
+}
+
+// recheckOurInput re-reads the input a few times after a paste that could not be confirmed at once (Claude can take a
+// moment to fold a long paste into its [Pasted text] marker; an errored paste may land late): true once it holds
+// exactly the text Share2Us typed. It follows unverifiedRecheck, then recheckEvery, for at least settle, all cut to the
+// paste's budget (recheckEnd): a recheck that would fall past the end runs AT the end instead, so the last one always
+// runs.
+//
+// watch, when set (an errored paste), scrolls to the live screen before each read and records what each read showed
+// (pasteNeverLanded).
+func recheckOurInput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, visible string, settle time.Duration, watch *landWatch) bool {
+	start := time.Now()
+	end := recheckEnd(ctx, start, settle)
+	at := start
+	for i := 0; ; i++ {
+		wait := recheckEvery()
+		if i < len(unverifiedRecheck) {
+			wait = unverifiedRecheck[i]
+		}
+		at = at.Add(wait)
+		last := !at.Before(end)
+		if last {
+			at = end
+		}
+		timer := time.NewTimer(max(time.Until(at), 0))
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		}
+		if watch != nil {
+			toLiveScreen(ctx, z, pane)
+		}
+		screen, err := z.Dump(ctx, pane.Session, pane.Pane)
+		watch.see(screen, err)
+		if err == nil && ourInputExactly(screen, visible, true) {
+			return true
+		}
+		if last {
+			return false
+		}
+	}
+}
+
+// recheckReserveMax bounds the part of a paste's budget kept after its last recheck (the pane lookup, the "running"
+// claim and Enter, or the never-landed check): a quarter of what is left when the rechecks start, at most this.
+var recheckReserveMax = 2 * time.Second
+
+// recheckEnd is when the last recheck runs: after the whole schedule (or settle, if longer), but never so late that
+// what follows it does not fit before ctx's deadline (pasteTaskMax).
+func recheckEnd(ctx context.Context, start time.Time, settle time.Duration) time.Time {
+	var sched time.Duration
+	for _, w := range unverifiedRecheck {
+		sched += w
+	}
+	end := start.Add(max(settle, sched))
+	if dl, ok := ctx.Deadline(); ok {
+		reserve := min(recheckReserveMax, max(dl.Sub(start), 0)/4)
+		if cut := dl.Add(-reserve); cut.Before(end) {
+			end = cut
+		}
+	}
+	return end
+}
+
+// recheckEvery is the pause between the extra input checks after the scheduled ones (the last scheduled pause).
+func recheckEvery() time.Duration {
+	if n := len(unverifiedRecheck); n > 0 {
+		return unverifiedRecheck[n-1]
+	}
+	return 250 * time.Millisecond
 }
 
 // putBackDraft types the owner's set-aside draft back into the input. If that can't be done
@@ -318,7 +600,8 @@ func waitForPastedClaudeInput(ctx context.Context, z zellijDriver, pane resolved
 		state := parseClaudeScreen(after)
 		got := withoutWhitespace(state.Input)
 		transitioning := state.InputEmpty || (got != "" && strings.HasPrefix(want, got))
-		if state.Busy || state.Dialog || !transitioning || !time.Now().Before(deadline) {
+		// A running turn is fine: a task may be typed into a busy window (owner 2026-12-30).
+		if state.Dialog || !transitioning || !time.Now().Before(deadline) {
 			return false
 		}
 		timer := time.NewTimer(pasteVerifyPoll)
@@ -333,406 +616,17 @@ func waitForPastedClaudeInput(ctx context.Context, z zellijDriver, pane resolved
 	}
 }
 
-func (rt *Runtime) finishTypedInject(ctx context.Context, client AgentClient, deps Deps, req clicore.AgentRequest, shown string, result <-chan string, aborted <-chan struct{}, waited time.Duration, pane resolvedZellijPane) {
-	rt.holding.Add(1)
-	poll := approvalPoll
-	go func() {
-		defer rt.holding.Add(-1)
-		deps.logf("agent-bridge: typed inject %s into open session %s", req.ID, req.TargetSessionID)
-		hop := HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
-			Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "typed", Prompt: shown}
-		if waited > 0 {
-			hop.Waited = waited.Round(time.Second).String()
-		}
-		deadline := time.NewTimer(time.Until(requestDeadline(req)))
-		defer deadline.Stop()
-		ticker := time.NewTicker(poll)
-		defer ticker.Stop()
-		approvals := approvalWatch{}
-		stuck := typedStuckWatch{}
-		var out string
-		keepGuard := false
-	wait:
-		for {
-			select {
-			case out = <-result:
-				break wait
-			case <-aborted:
-				msg := rt.hub().takeEndReason(req.ID)
-				if msg == "" {
-					msg = "The typed turn was interrupted by a later owner turn."
-				}
-				_ = EndTypedGuard(req.TargetSessionID, req.ID)
-				hop.Status = "failed"
-				_ = AppendHop(hop)
-				_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
-				return
-			case <-deadline.C:
-				if answer, ok := pendingResult(result); ok {
-					out = answer
-					break wait
-				}
-				if reported, ok := rt.hub().takeTypedReport(req.ID); ok {
-					// The turn may still be running: the answer goes out, but the typed-guard marker stays (as it
-					// did for a timed-out hop) until the turn's end or the orphan sweep removes it.
-					out, keepGuard = reported, true
-					break wait
-				}
-				rt.hub().withdraw(req.TargetSessionID, req.ID)
-				if answer, ok := pendingResult(result); ok {
-					out = answer // the turn ended between the checks above; after withdraw nothing more can arrive
-					break wait
-				}
-				hop.Status = "failed"
-				_ = AppendHop(hop)
-				_ = client.AgentReportResult(ctx, req.ID, "failed", "The typed agent turn did not finish within "+injectHoldMax.String()+".")
-				return
-			case <-ticker.C:
-				if answer, ok := pendingResult(result); ok {
-					// The hub handed over an answer in the same round the timer fired: it wins over anything below.
-					out = answer
-					break wait
-				}
-				if cancelledBySender(ctx, client, req.ID) {
-					deps.logf("agent-bridge: typed inject %s cancelled while running", req.ID)
-					rt.hub().withdraw(req.TargetSessionID, req.ID)
-					hop.Status = "cancelled"
-					_ = AppendHop(hop)
-					rt.interruptTypedTurn(ctx, deps, req.TargetSessionID, req.ID, pane.Session, pane.Pane)
-					return
-				}
-				approvals.check(ctx, rt, client, req, pane)
-				if reason := rt.typedStuck(&stuck, req.ID, req.TargetSessionID, approvals.screen, approvals.screenOK); reason != "" {
-					if reported, ok := rt.hub().takeTypedReport(req.ID); ok {
-						// The agent answered it, but its turn end never reached the daemon (a failed hook call, or a
-						// window that is gone or unreadable). Send the answer, not a failure. An Esc on a bound turn is
-						// not detected here yet: that is the guard-lease manager's job (guard-lease.md, slice 2).
-						deps.logf("agent-bridge: typed inject %s ended with its report (%s)", req.ID, reason)
-						out = reported
-						break wait
-					}
-					rt.hub().withdraw(req.TargetSessionID, req.ID)
-					if answer, ok := pendingResult(result); ok {
-						out = answer // as at the deadline: the turn ended in between
-						break wait
-					}
-					deps.logf("agent-bridge: typed inject %s given up: %s", req.ID, reason)
-					_ = EndTypedGuard(req.TargetSessionID, req.ID)
-					hop.Status = "failed"
-					_ = AppendHop(hop)
-					_ = client.AgentReportResult(ctx, req.ID, "failed", reason)
-					return
-				}
-			case <-ctx.Done():
-				return
-			}
-		}
-		hop.Status = "done"
-		_ = AppendHop(hop)
-		if strings.TrimSpace(out) == "" {
-			out = noReportResult
-		}
-		out = approvals.annotate(out)
-		if len(out) > maxReportedResult {
-			out = capReply(out)
-		}
-		_ = client.AgentReportResult(ctx, req.ID, "done", out)
-		if !keepGuard {
-			_ = EndTypedGuard(req.TargetSessionID, req.ID)
-		}
-	}()
-}
-
-// approvalPoll is how often a running typed turn's window is checked for Claude's
-// approval dialog (todo ZT item 3: a turn blocked on approvals must not read as done).
-var approvalPoll = 5 * time.Second
-
-// approvalWatch tracks Claude's "Do you want to ...?" dialog during a typed turn.
-type approvalWatch struct {
-	showing, seen bool
-	// The screen this tick read, shared with the stuck-hop watch so a tick dumps the window once.
-	screen   string
-	screenOK bool
-}
-
-func (w *approvalWatch) check(ctx context.Context, rt *Runtime, client AgentClient, req clicore.AgentRequest, pane resolvedZellijPane) {
-	screen, err := rt.paneDriver().Dump(ctx, pane.Session, pane.Pane)
-	w.screen, w.screenOK = screen, err == nil
-	if err != nil {
-		return
-	}
-	dialog := parseClaudeScreen(screen).Dialog
-	switch {
-	case dialog && !w.showing:
-		w.showing, w.seen = true, true
-		// "running", not "waiting": the turn has started, so it must not look cancellable.
-		_ = client.AgentReportResult(ctx, req.ID, "running", "Waiting on approval: the "+req.Tool+" session is asking its owner to approve a step. The request continues once they answer.")
-	case !dialog && w.showing:
-		w.showing = false
-		_ = client.AgentReportResult(ctx, req.ID, "running", typedDeliveredMsg(req.Tool))
-	}
-}
-
-// annotate tells the sender that the turn needed approvals, so a turn that was blocked
-// or partly refused doesn't read as a plain success.
-func (w *approvalWatch) annotate(out string) string {
-	if !w.seen {
-		return out
-	}
-	return out + "\n\n(Note: the session asked its owner to approve steps during this turn; some may have been declined.)"
-}
-
-// noReportResult is the result of a turn that ended without a channel report and without
-// a final agent message in the transcript (it should be rare: the Stop hook passes the
-// last reply along).
+// noReportResult is the result of a turn that ended without a report and without a final agent message (it should be
+// rare: the Stop hook passes the last reply along).
 const noReportResult = "Done, but no report: the agent ended its turn without a reply. Its work is in the session."
 
-// unverifiedRecheck is how soon the input is re-read after an unconfirmed paste (Claude
-// can take a moment to fold a long paste into its [Pasted text] marker), before falling
-// back to the ordinary hold poll.
+// unverifiedRecheck is how soon the input is re-read after a paste that could not be confirmed at once (Claude can
+// take a moment to fold a long paste into its [Pasted text] marker). It is cut to the paste's budget (pasteTaskMax,
+// inside lease.PasteTimeout) by recheckEnd, with the last recheck moved to the end of that budget so it always runs.
 var unverifiedRecheck = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
 
-// stuckAfterChecks: re-reads that found someone else's text in the input before the
-// sender is told the delivery is stuck.
-const stuckAfterChecks = 4
-
-// unverifiedPaste is what watchUnverifiedPaste needs to finish a delivery safely.
-type unverifiedPaste struct {
-	// visible is the exact text Share2Us typed.
-	visible string
-	// allowEnter is false once an Enter may already have reached the pane (send-keys
-	// reported an error): pressing again could run the request twice.
-	allowEnter bool
-	// current re-resolves the pane right before Enter (the owner may have quit Claude).
-	current func() (resolvedZellijPane, error)
-	// draft is the owner's text set aside for this prompt ("" when none). It is typed back once the input is
-	// empty again (after our Enter, or when the text never arrived); if the hop ends another way it stays in
-	// its stash file and the owner is told where.
-	draft setAside
-	// pasteErr: zellij reported an error for the paste, so whether it arrived is unknown. An empty input then
-	// only counts as "never arrived" once the live screen shows it on pasteErrEmptyReads reads spanning at
-	// least pasteErrSettle (Claude draws a bracketed paste late; a scrolled pane shows frozen rows), and a
-	// pane that is gone sends the hop back to the wait instead of watching it until it expires.
-	pasteErr bool
-}
-
-// pasteErrEmptyReads and pasteErrSettle: how sure an empty input must be before a paste that reported an
-// error is taken as never arrived and the prompt goes back to the wait.
-var (
-	pasteErrEmptyReads = 3
-	pasteErrSettle     = 30 * time.Second
-)
-
-// watchUnverifiedPaste owns a hop after Paste succeeded but safe submission could not be
-// proved yet. It never pastes again and never submits anyone else's text. It re-reads the
-// input with a short backoff and presses Enter once, only when the input holds exactly
-// the text Share2Us typed and the pane is still the same Claude. Text that differs is
-// left alone; after a few checks the sender is told the delivery is stuck. The guard
-// stays active until the turn ends, the owner clears the input, or the request expires.
-func (rt *Runtime) watchUnverifiedPaste(ctx context.Context, client AgentClient, runner AgentRunner, deps Deps, req clicore.AgentRequest, shown, prompt, senderName, cwd string, pane resolvedZellijPane, result <-chan string, aborted <-chan struct{}, waited time.Duration, u unverifiedPaste) {
-	rt.holding.Add(1)
-	if u.allowEnter {
-		_ = client.AgentReportResult(ctx, req.ID, "waiting", "Waiting: the text reached the Claude input but could not be confirmed yet. Share2Us presses Enter only if the input holds exactly this request.")
-	} else {
-		// Enter may already have reached the window, so this may be running: never offer
-		// it as cancellable ("waiting" is).
-		_ = client.AgentReportResult(ctx, req.ID, "running", "Typed into the open "+req.Tool+" window; Share2Us could not confirm the Enter key, so it will not press it again.")
-	}
-	recheck, holdPoll := append([]time.Duration(nil), unverifiedRecheck...), injectHoldPoll
-	go func() {
-		defer rt.holding.Add(-1)
-		deadline := requestDeadline(req)
-		// entered: Enter can no longer be pressed by us. pressed: WE pressed it here (a
-		// cleared input then means the turn ran, not that the owner discarded our text).
-		checks, unclean, entered, pressed, stuckReported := 0, 0, !u.allowEnter, false, false
-		approvals := approvalWatch{}
-		draft := u.draft
-		started, emptyReads, goneReads := time.Now(), 0, 0
-		// finishDone sends the hop's answer: its turn ended (submitted by Share2Us below, or by the owner), or the
-		// agent had already reported it when the attempt was about to be given up.
-		finishDone := func(out string, keepGuard bool) {
-			hop := HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
-				Target: req.TargetSessionID, RanIn: req.TargetSessionID, Mode: "typed", Status: "done", Prompt: shown}
-			if waited > 0 {
-				hop.Waited = waited.Round(time.Second).String()
-			}
-			_ = AppendHop(hop)
-			if strings.TrimSpace(out) == "" {
-				out = noReportResult
-			}
-			out = approvals.annotate(out)
-			if len(out) > maxReportedResult {
-				out = capReply(out)
-			}
-			_ = client.AgentReportResult(ctx, req.ID, "done", out)
-			if !keepGuard {
-				_ = EndTypedGuard(req.TargetSessionID, req.ID)
-			}
-		}
-		// backToWait releases this attempt and returns the prompt to the ordinary wait/retry path. A hop the agent
-		// already reported ran: it ends with that report instead (typing it again would run the task twice).
-		backToWait := func(putBack bool) {
-			if out, ok := rt.hub().takeTypedReport(req.ID); ok {
-				if putBack && draft.text != "" && u.allowEnter {
-					rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft) // the input is the owner's again
-					draft = setAside{}
-				}
-				finishDone(out, false)
-				return
-			}
-			rt.hub().withdraw(req.TargetSessionID, req.ID)
-			if out, ok := pendingResult(result); ok {
-				finishDone(out, false) // the turn ended in between: typing it again would run it twice
-				return
-			}
-			_ = EndTypedGuard(req.TargetSessionID, req.ID)
-			if putBack && draft.text != "" && u.allowEnter {
-				// Our text never arrived (or was cleared): the input is the owner's again.
-				rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft)
-				draft = setAside{}
-			}
-			rt.holdInject(ctx, client, runner, deps, req, shown, prompt, senderName, cwd)
-		}
-		// keepDraft: the hop ends with the draft still set aside; it stays in its stash file.
-		keepDraft := func() {
-			if draft.text != "" {
-				rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and was not put back. It is saved in "+draft.file+".")
-				draft = setAside{}
-			}
-		}
-		defer keepDraft()
-		next := func() time.Duration {
-			if checks < len(recheck) {
-				return recheck[checks]
-			}
-			return holdPoll
-		}
-		timer := time.NewTimer(next())
-		defer timer.Stop()
-		for {
-			select {
-			case <-aborted:
-				// As on the verified path: the daemon may have ended it (a release, a dead session) with its own
-				// reason, and the typed-guard marker must go with it, or every later tool call stays blocked.
-				msg := rt.hub().takeEndReason(req.ID)
-				if msg == "" {
-					msg = "The typed turn was interrupted by a later owner turn."
-				}
-				_ = EndTypedGuard(req.TargetSessionID, req.ID)
-				_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
-					Target: req.TargetSessionID, Mode: "typed", Status: "failed", Prompt: shown})
-				_ = client.AgentReportResult(ctx, req.ID, "failed", msg)
-				return
-			case out := <-result:
-				// The turn ended (submitted by Share2Us below, or by the owner).
-				finishDone(out, false)
-				return
-			case <-timer.C:
-				if len(result) > 0 {
-					continue // an answer is waiting (handed over in the same round): the next pass takes it
-				}
-				checks++
-				if entered {
-					approvals.check(ctx, rt, client, req, pane)
-				}
-				if !entered && cancelledBySender(ctx, client, req.ID) {
-					rt.dropCancelledPaste(req, deps)
-					return
-				}
-				if u.pasteErr && !entered && u.current != nil {
-					if cur, cerr := u.current(); paneMovedOrGone(pane, cur, cerr) {
-						if goneReads++; goneReads >= 2 {
-							backToWait(false) // the pane is gone: the draft cannot go back there (keepDraft tells the owner)
-							return
-						}
-					} else {
-						goneReads = 0
-					}
-				}
-				screen, err := rt.paneDriver().Dump(ctx, pane.Session, pane.Pane)
-				if err == nil {
-					state := parseClaudeScreen(screen)
-					holdEmpty := false // an empty input not yet trusted after a paste error
-					if u.pasteErr && !entered && !state.Busy && state.InputEmpty {
-						// Judge "never arrived" on the live screen only, and only when it holds.
-						if liveScreenAgrees(ctx, rt.paneDriver(), pane, screen, false) {
-							emptyReads++
-						} else {
-							emptyReads = 0
-						}
-						holdEmpty = emptyReads < pasteErrEmptyReads || time.Since(started) < pasteErrSettle
-					} else {
-						emptyReads = 0
-					}
-					switch {
-					case !entered && u.visible != "" && ourInputExactly(screen, u.visible, checks <= len(recheck) || (u.pasteErr && time.Since(started) < pasteErrSettle)):
-						// Exactly our text and nothing else: safe to submit, once.
-						if u.current != nil {
-							if cur, cerr := u.current(); cerr != nil || cur != pane {
-								break // a different process or pane now: never press Enter there
-							}
-						}
-						entered = true
-						if isCancelledErr(client.AgentReportResult(ctx, req.ID, "running", typedDeliveredMsg(req.Tool))) {
-							rt.dropCancelledPaste(req, deps)
-							return
-						}
-						if rt.paneDriver().Enter(ctx, pane.Session, pane.Pane) == nil {
-							pressed = true
-							deps.logf("agent-bridge: typed inject %s submitted after re-check", req.ID)
-							if draft.text != "" {
-								rt.putBackDraft(ctx, rt.paneDriver(), pane, req, draft) // as on the verified path
-								draft = setAside{}
-							}
-						}
-					case !pressed && !state.Busy && state.InputEmpty && !holdEmpty:
-						// The owner cleared the unsubmitted text (or, after an uncertain
-						// Enter, nothing is pending). Release the guard and return to the
-						// ordinary wait/retry path.
-						backToWait(true)
-						return
-					case !entered && !state.Busy && !state.InputEmpty:
-						unclean++
-						if unclean >= stuckAfterChecks && !stuckReported {
-							stuckReported = true
-							_ = client.AgentReportResult(ctx, req.ID, "waiting", "Stuck: input not clean. The Claude input holds other text, so Share2Us will not submit it. Clear it or submit it in that window.")
-						}
-					}
-				}
-				if time.Now().After(deadline) {
-					if out, ok := rt.hub().takeTypedReport(req.ID); ok {
-						finishDone(out, true) // the turn may still run: the marker stays, as for a timed-out hop
-						return
-					}
-					rt.hub().withdraw(req.TargetSessionID, req.ID)
-					if out, ok := pendingResult(result); ok {
-						finishDone(out, false)
-						return
-					}
-					_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
-						Target: req.TargetSessionID, Mode: "expired", Status: "failed", Prompt: shown})
-					_ = client.AgentReportResult(ctx, req.ID, "failed", "The Claude input was not submitted or cleared within "+injectHoldMax.String()+".")
-					return
-				}
-				timer.Reset(next())
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-}
-
-// dropCancelledPaste ends a typed hop the sender cancelled before Enter was pressed. The
-// pasted text stays in the input (clearing someone's input box is not ours to do); the
-// owner is told it was not submitted.
-func (rt *Runtime) dropCancelledPaste(req clicore.AgentRequest, deps Deps) {
-	rt.hub().withdraw(req.TargetSessionID, req.ID)
-	_ = EndTypedGuard(req.TargetSessionID, req.ID)
-	deps.logf("agent-bridge: inject %s cancelled by its sender before submission", req.ID)
-	rt.notify("Share2Us", "A prompt in your "+req.Tool+" input was cancelled by its sender and was NOT submitted. You can clear it.")
-	_ = AppendHop(HopRecord{Time: time.Now().UTC(), RequestID: req.ID, Tool: req.Tool, From: req.SenderDeviceID,
-		Target: req.TargetSessionID, Mode: "typed", Status: "cancelled"})
-}
+// pasteErrSettle: how long an owner-approved run waits for a paste that reported an error to land (run_request.go).
+var pasteErrSettle = 30 * time.Second
 
 // suggestionCandidate: the input holds one-row text that has stayed the same since the last look and is not
 // already known to be the owner's draft, so it may be Claude's Tab-to-accept suggestion. They look the same in a
@@ -777,12 +671,79 @@ func (rt *Runtime) probeSuggestion(ctx context.Context, z zellijDriver, pane res
 		return true
 	}
 	rt.typedBlockMu.Lock()
+	if rt.draftKnown == nil {
+		rt.draftKnown = map[string]string{}
+	}
 	rt.draftKnown[session] = text
 	rt.typedBlockMu.Unlock()
 	return false
 }
 
 var suggestionProbeWait = 300 * time.Millisecond
+
+// draftProven: the probe showed that text in the session's input is the owner's draft, not a suggestion.
+func (rt *Runtime) draftProven(session, text string) bool {
+	rt.typedBlockMu.Lock()
+	defer rt.typedBlockMu.Unlock()
+	return text != "" && rt.draftKnown[session] == text
+}
+
+// currentTypedBinding reloads a session's binding for a deferred paste. why is set when typed delivery can never
+// happen for it (turned off, or the binding is gone); ok is false when the bindings could not be read (try later).
+func currentTypedBinding(session string) (b Binding, why string, ok bool) {
+	list, err := LoadBindings()
+	if err != nil {
+		return Binding{}, "", false
+	}
+	b, found := BindingForSession(list, session)
+	switch {
+	case !found:
+		return b, "the session is no longer bound to Share2Us, so the task was never typed", true
+	case b.TypedDeliveryDisabled || b.Zellij == nil:
+		return b, "typed delivery was turned off for the session, so the task was never typed", true
+	}
+	return b, "", true
+}
+
+// inputIsSuggestion: the text in Claude's input is its own ghost suggestion, not anyone's draft (zellij's dump drops
+// the dim colour that tells them apart). A stable text that is not a known draft is probed (one key typed and
+// removed) only when probe is set. The answer is remembered for that text only while the input keeps it: a changed or
+// empty input forgets it (forgetSuggestion). fresh ignores the remembered answer and probes again (right before a
+// reminder is typed: the owner may have accepted the same suggestion with Tab, which leaves a real draft with the
+// same text).
+func (rt *Runtime) inputIsSuggestion(ctx context.Context, z zellijDriver, pane resolvedZellijPane, session, screen string, probe, fresh bool) bool {
+	text := strings.TrimSpace(parseClaudeScreen(screen).Input)
+	if text == "" {
+		rt.forgetSuggestion(session)
+		return false
+	}
+	rt.typedBlockMu.Lock()
+	known := rt.suggestionKnown[session]
+	if known != text || fresh {
+		delete(rt.suggestionKnown, session) // the input changed (or is judged again): the old answer is void
+	}
+	rt.typedBlockMu.Unlock()
+	if known == text && !fresh {
+		return true
+	}
+	if !probe || !rt.suggestionCandidate(session, screen) || !rt.probeSuggestion(ctx, z, pane, session, screen) {
+		return false
+	}
+	rt.typedBlockMu.Lock()
+	if rt.suggestionKnown == nil {
+		rt.suggestionKnown = map[string]string{}
+	}
+	rt.suggestionKnown[session] = text
+	rt.typedBlockMu.Unlock()
+	return true
+}
+
+// forgetSuggestion drops the remembered suggestion of a session (its input is empty or holds something else now).
+func (rt *Runtime) forgetSuggestion(session string) {
+	rt.typedBlockMu.Lock()
+	delete(rt.suggestionKnown, session)
+	rt.typedBlockMu.Unlock()
+}
 
 func (rt *Runtime) noteTypedBlock(id, reason string) {
 	if reason == "" {
@@ -819,7 +780,7 @@ var foldedPasteLines = regexp.MustCompile(`^\[Pasted text[^]]*\+(\d+) lines\]$`)
 // later paste by the owner folds into the same kind of marker.
 func ourInputExactly(screen, visible string, early bool) bool {
 	s := parseClaudeScreen(screen)
-	if !claudeUIReady(screen) || s.Busy || s.Dialog || s.Input == "" {
+	if !claudeUIReady(screen) || s.Dialog || s.Input == "" { // a running turn is fine (owner 2026-12-30)
 		return false
 	}
 	if withoutWhitespace(s.Input) == withoutWhitespace(visible) {

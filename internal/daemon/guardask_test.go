@@ -143,7 +143,7 @@ func TestFailedAskIsRetriedUntilFiled(t *testing.T) {
 	h := runtime.hub()
 	h.deliver("win-1", ChannelDelivery{RequestID: "c1"})
 	h.poll("win-1", 111)
-	h.turnEndedForCaller("win-1", "", true, 111, "")
+	h.turnEndedForCaller("win-1", 111)
 	now := time.Now().Add(15 * time.Minute)
 	logged := 0
 	logf := func(string, ...any) { logged++ }

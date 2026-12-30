@@ -101,3 +101,19 @@ func TestAskOwnerAsksAgainAfterAWithdrawnJoin(t *testing.T) {
 		t.Fatalf("withdrawn twice: ok=%v %q", ok, why)
 	}
 }
+
+// The guard hook's ask names its turn (the hook's prompt id), so the daemon files it for the typed task that owns
+// that turn, and for no other (PR #223 review round 10).
+func TestAskOwnerPassesItsPromptID(t *testing.T) {
+	in := hookInput{SessionID: "s", PromptID: "p-7", ToolName: "Bash", ToolInput: map[string]any{"command": "ip -4 addr"}}
+	var got map[string]string
+	call := func(req daemonctl.Request) (daemonctl.Response, bool) {
+		if req.Op == "approval-check" {
+			got = req.Args
+		}
+		return (&fakeApprovalDaemon{decision: "allow"}).call(req)
+	}
+	if ok, _, _ := askOwner(in, "guard", time.Millisecond, call, func(time.Duration) {}); !ok || got["prompt_id"] != "p-7" {
+		t.Fatalf("approval-check args %v", got)
+	}
+}

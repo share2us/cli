@@ -225,14 +225,20 @@ type paneScroller interface {
 // running, no dialog, and the same input. An empty input must still be empty. suggestion: `judged` held only
 // Claude's ghost suggestion (already probed), which may since have gone or been redrawn as empty.
 func liveScreenAgrees(ctx context.Context, z zellijDriver, pane resolvedZellijPane, judged string, suggestion bool) bool {
+	return liveScreenAgreesFor(ctx, z, pane, judged, suggestion, false)
+}
+
+// liveScreenAgreesFor is liveScreenAgrees; busyOK accepts a running turn (a typed task may be typed into a busy
+// window, owner 2026-12-30; an owner-approved run may not).
+func liveScreenAgreesFor(ctx context.Context, z zellijDriver, pane resolvedZellijPane, judged string, suggestion, busyOK bool) bool {
 	toLiveScreen(ctx, z, pane)
 	now, err := z.Dump(ctx, pane.Session, pane.Pane)
-	if err != nil || turnRunning(now) || !claudeUIReady(now) {
+	if err != nil || (!busyOK && turnRunning(now)) || !claudeUIReady(now) {
 		return false
 	}
 	a, b := parseClaudeScreen(judged), parseClaudeScreen(now)
 	switch {
-	case b.Busy || b.Dialog:
+	case (b.Busy && !busyOK) || b.Dialog:
 		return false
 	case b.InputEmpty:
 		return a.InputEmpty || suggestion

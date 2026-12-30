@@ -33,7 +33,7 @@ func typedRuntime(t *testing.T, screens ...string) (*Runtime, *fakeZellij, strin
 	runtime.processPane = func(int) *ZellijPane { return &ZellijPane{Session: "stale-name", Pane: "4"} }
 	// A delivery's hold goroutine can outlive its test (the test cancels it but does not wait): wait for it, so it
 	// never reads a setting the next test changes (a data race under -race).
-	t.Cleanup(func() { waitIdle(t, runtime) })
+	t.Cleanup(func() { waitIdle(t, runtime); runtime.leases().flush() }) // the leases are saved off the reply path
 	if err := ProveTerminalHook("win-1", 123, pane); err != nil {
 		t.Fatal(err)
 	}
@@ -66,6 +66,7 @@ func TestLiveS2UClaudeHopIsTypedAndReported(t *testing.T) {
 	runtime.handleInject(context.Background(), c, r, deps,
 		signedReq(t, clicore.AgentRequest{ID: "req-typed", Tool: "claude", TargetSessionID: "win-1",
 			SealedPrompt: `{"prompt":"inspect the file","file_name":"note.txt","sender_device_name":"jarvis"}`, SealedFileKey: "sealed-key", HasFile: true}))
+	runtime.leases().flush()
 	if len(z.pasted) != 1 || !strings.Contains(z.pasted[0], `[Share2Us] from device "jarvis" (`+bridgeSender.id+`), request req-typed:`) || !strings.Contains(z.pasted[0], "inspect the file") {
 		t.Fatalf("pasted = %q", z.pasted)
 	}
@@ -79,21 +80,20 @@ func TestLiveS2UClaudeHopIsTypedAndReported(t *testing.T) {
 	if got, err := os.ReadFile(filePath); err != nil || string(got) != "file contents" || !strings.Contains(z.pasted[0], filePath) {
 		t.Fatalf("inbox file=%q err=%v prompt=%q", got, err, z.pasted[0])
 	}
-	if active, _ := runtime.hub().guarded("win-1"); !active {
+	if active, _, _ := runtime.leases().guarded("win-1"); !active {
 		t.Fatal("hook guard was not active after submission")
 	}
 	if got := TypedGuardRequest("win-1"); got != "req-typed" {
 		t.Fatalf("persistent guard marker = %q", got)
 	}
-	runtime.hub().report("req-typed", "finished safely")
-	if active, _ := runtime.hub().guarded("win-1"); !active {
+	runtime.leases().userPrompt(leaseWin("win-1", 123), "p1", z.pasted[0]) // the task's own turn
+	runtime.leases().report("req-typed", "finished safely")
+	runtime.leases().flush()
+	if active, _, _ := runtime.leases().guarded("win-1"); !active {
 		t.Fatal("report dropped the guard before Stop")
 	}
-	runtime.hub().turnEnded("win-1")
-	deadline := time.Now().Add(5 * time.Second)
-	for runtime.holding.Load() != 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	runtime.leases().stop(leaseWin("win-1", 123), "p1", "")
+	runtime.leases().flush()
 	if len(c.reports) != 2 || c.reports[0][0] != "running" || c.reports[1] != [2]string{"done", "finished safely"} {
 		t.Fatalf("reports = %v", c.reports)
 	}
@@ -119,30 +119,6 @@ func TestDaemonShutdownDuringTypedHopKeepsFailClosedMarker(t *testing.T) {
 	}
 	if got := TypedGuardRequest("win-1"); got != "req-shutdown" {
 		t.Fatalf("daemon shutdown lost fail-closed marker: %q", got)
-	}
-}
-
-func TestInterruptedTypedHopReportsFailureNotCompletion(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	runtime, _, dir := typedRuntime(t, "│ ❯  │", "│ ❯ [Pasted text +3 lines] │")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	client := &fakeAgentClient{}
-	runtime.handleInject(ctx, client, typedRunner(dir), keyedDeps(),
-		signedReq(t, clicore.AgentRequest{ID: "req-interrupted", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "safe text"}))
-	if !runtime.hub().abandonTyped("win-1", "req-interrupted") {
-		t.Fatal("could not abandon typed turn")
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for runtime.holding.Load() != 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if runtime.holding.Load() != 0 || len(client.reports) != 2 || client.reports[1][0] != "failed" {
-		t.Fatalf("abandoned turn was not reported failed: holding=%d reports=%v", runtime.holding.Load(), client.reports)
-	}
-	hops, _ := LoadHops(0)
-	if len(hops) != 1 || hops[0].Status != "failed" || hops[0].Mode != "typed" {
-		t.Fatalf("abandoned hop history = %+v", hops)
 	}
 }
 
@@ -185,6 +161,7 @@ func TestZellijFallbackUsesHookPaneWhenServiceCannotReadProcessEnvironment(t *te
 	defer cancel()
 	runtime.handleInject(ctx, &fakeAgentClient{}, typedRunner(dir), keyedDeps(),
 		signedReq(t, clicore.AgentRequest{ID: "req-hook-pane", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "safe text"}))
+	runtime.leases().flush()
 	if len(z.pasted) != 1 || z.enters() != 1 {
 		t.Fatalf("hook-proven pane: paste=%q enter=%d", z.pasted, z.enters())
 	}
@@ -231,6 +208,7 @@ func TestClaudeExitAfterPasteNeverPressesEnter(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	runtime.handleInject(ctx, &fakeAgentClient{}, typedRunner(dir), keyedDeps(),
 		signedReq(t, clicore.AgentRequest{ID: "req-exit", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "safe text"}))
+	runtime.leases().flush()
 	cancel()
 	if len(z.pasted) != 1 || z.enters() != 0 {
 		t.Fatalf("Claude exit race: paste=%q enter=%d", z.pasted, z.enters())
@@ -239,15 +217,20 @@ func TestClaudeExitAfterPasteNeverPressesEnter(t *testing.T) {
 
 func TestOwnerInputRaceNeverPressesEnterAndKeepsGuard(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	old := unverifiedRecheck
+	unverifiedRecheck = []time.Duration{time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { unverifiedRecheck = old })
 	runtime, z, dir := typedRuntime(t, "│ ❯  │", "│ ❯ owner text [Pasted text +3 lines] │")
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &fakeAgentClient{}
 	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
 		signedReq(t, clicore.AgentRequest{ID: "req-race", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "remote text"}))
+	runtime.leases().flush()
 	if len(z.pasted) != 1 || z.enters() != 0 {
 		t.Fatalf("paste=%q enter=%d", z.pasted, z.enters())
 	}
-	if active, _ := runtime.hub().guarded("win-1"); !active {
+	runtime.leases().flush()
+	if active, _, _ := runtime.leases().guarded("win-1"); !active || !TypedGuardOpen("win-1", "req-race") {
 		t.Fatal("guard was dropped while remote text remained in the input")
 	}
 	if len(c.reports) != 1 || c.reports[0][0] != "waiting" {

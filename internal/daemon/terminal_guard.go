@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -178,6 +179,15 @@ func EndTerminalSession(session string, pid int) {
 	for _, e := range typedGuardEntries(session) {
 		_ = removeGuardFileIf(e.path, session, owned)
 	}
+}
+
+// EndTerminalProof clears only the hook proof of the Claude process that exited; its typed tasks' markers stay
+// until the daemon ends their leases.
+func EndTerminalProof(session string, pid int) {
+	if pid <= 1 {
+		return
+	}
+	_ = removeGuardIf(session, "proof", func(r terminalGuardRecord) bool { return r.PID == pid })
 }
 
 // removeGuardIf removes a guard record only while owns(record) holds. On Windows a remove can fail while another
@@ -493,15 +503,6 @@ func TypedGuardOpen(session, request string) bool {
 	return ok
 }
 
-// TypedHopNotStarted: the typed hop was queued behind the owner's turn and Claude hasn't
-// submitted it yet (no prompt id bound, and its header isn't in the transcript). The turn
-// running now is the owner's: the hop's restrictions and turn-end checks don't apply yet.
-// An unreadable transcript counts as started (fail closed).
-func TypedHopNotStarted(session, request, transcriptPath string) bool {
-	e, ok := typedGuardEntryFor(session, request)
-	return ok && recordNotStarted(e.record, transcriptPath)
-}
-
 func recordNotStarted(record terminalGuardRecord, transcriptPath string) bool {
 	if !record.Queued || record.PromptID != "" || record.Request == "" || transcriptPath == "" {
 		return false
@@ -577,209 +578,6 @@ func EndTypedGuard(session, request string) error {
 	return errors.Join(errNew, errLegacy)
 }
 
-// TranscriptRequestState distinguishes the delivered turn from a later owner
-// turn. An unreadable transcript is unknown and must never release the guard.
-func TranscriptRequestState(path, request string) (matches, known bool) {
-	if path == "" || request == "" {
-		return false, false
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return false, false
-	}
-	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 8<<20)
-	last := ""
-	for scanner.Scan() {
-		var entry struct {
-			Type             string `json:"type"`
-			IsMeta           bool   `json:"isMeta"`
-			IsCompactSummary bool   `json:"isCompactSummary"`
-			Message          struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(scanner.Bytes(), &entry) != nil || entry.Type != "user" || entry.Message.Role != "user" || entry.IsMeta || entry.IsCompactSummary {
-			continue
-		}
-		var content string
-		if json.Unmarshal(entry.Message.Content, &content) == nil {
-			last, known = content, true
-			continue
-		}
-		var blocks []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		}
-		if json.Unmarshal(entry.Message.Content, &blocks) == nil {
-			parts := make([]string, 0, len(blocks))
-			human := false
-			for _, block := range blocks {
-				if block.Type == "tool_result" {
-					continue
-				}
-				human = true
-				parts = append(parts, block.Text)
-			}
-			if human {
-				last, known = strings.Join(parts, "\n"), true
-			}
-		}
-	}
-	if scanner.Err() != nil || !known {
-		return false, false
-	}
-	return strings.Contains(last, "[Share2Us] from device ") && strings.Contains(last, ", request "+request+":"), true
-}
-
-func TranscriptHasLastUserRequest(path, request string) bool {
-	matches, _ := TranscriptRequestState(path, request)
-	return matches
-}
-
-// TranscriptToolIsLaterOwnerTurn is deliberately stricter than comparing the
-// newest user-role entry. Compaction, meta context, and a prompt queued while
-// Claude is busy can all appear after the delivered prompt. Only release when
-// the *current tool call* is a descendant of a different human prompt, not of
-// the delivered one. The transcript is asynchronous, so missing ids fail closed.
-func TranscriptToolIsLaterOwnerTurn(path, request, toolUseID string) bool {
-	if path == "" || request == "" || toolUseID == "" {
-		return false
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	type node struct {
-		parent string
-		human  bool
-		index  int
-	}
-	nodes := map[string]node{}
-	remote, toolNode, remoteIndex := "", "", 0
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 8<<20)
-	for index := 1; scanner.Scan(); index++ {
-		var entry struct {
-			Type             string `json:"type"`
-			UUID             string `json:"uuid"`
-			ParentUUID       string `json:"parentUuid"`
-			IsMeta           bool   `json:"isMeta"`
-			IsCompactSummary bool   `json:"isCompactSummary"`
-			Message          struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(scanner.Bytes(), &entry) != nil {
-			return false
-		}
-		if entry.UUID == "" {
-			continue
-		}
-		n := node{parent: entry.ParentUUID, index: index}
-		if entry.Type == "user" && entry.Message.Role == "user" && !entry.IsMeta && !entry.IsCompactSummary {
-			var content string
-			if json.Unmarshal(entry.Message.Content, &content) == nil {
-				n.human = true
-				if strings.Contains(content, "[Share2Us] from device ") && strings.Contains(content, ", request "+request+":") {
-					remote = entry.UUID
-					remoteIndex = index
-				}
-			} else {
-				var blocks []struct {
-					Type string `json:"type"`
-				}
-				if json.Unmarshal(entry.Message.Content, &blocks) == nil {
-					for _, block := range blocks {
-						if block.Type != "tool_result" {
-							n.human = true
-							break
-						}
-					}
-				}
-			}
-		}
-		if entry.Type == "assistant" {
-			var blocks []struct {
-				Type string `json:"type"`
-				ID   string `json:"id"`
-			}
-			if json.Unmarshal(entry.Message.Content, &blocks) == nil {
-				for _, block := range blocks {
-					if block.Type == "tool_use" && block.ID == toolUseID {
-						toolNode = entry.UUID
-					}
-				}
-			}
-		}
-		nodes[entry.UUID] = n
-	}
-	if scanner.Err() != nil || remote == "" || toolNode == "" {
-		return false
-	}
-	for id, steps := toolNode, 0; id != "" && steps <= len(nodes); steps++ {
-		if id == remote {
-			return false
-		}
-		n, ok := nodes[id]
-		if !ok {
-			return false
-		}
-		if n.human {
-			return n.index > remoteIndex
-		}
-		id = n.parent
-	}
-	return false
-}
-
-// TranscriptLastReply returns the agent's last text reply after the delivered request's
-// prompt, so a typed turn that ended without a channel report still sends the sender
-// the agent's answer. Empty when the request's prompt or a reply after it isn't found.
-func TranscriptLastReply(path, request string) string {
-	if path == "" || request == "" {
-		return ""
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	marker := ", request " + request + ":"
-	seen, reply := false, ""
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 8<<20)
-	for scanner.Scan() {
-		var entry struct {
-			Type    string `json:"type"`
-			IsMeta  bool   `json:"isMeta"`
-			Message struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(scanner.Bytes(), &entry) != nil || entry.IsMeta {
-			continue
-		}
-		text := transcriptText(entry.Message.Content)
-		switch {
-		case entry.Type == "user" && entry.Message.Role == "user":
-			if strings.Contains(text, "[Share2Us] from device ") && strings.Contains(text, marker) {
-				seen, reply = true, "" // the delivered prompt: replies start after it
-			} else if seen && strings.TrimSpace(text) != "" && !strings.Contains(string(entry.Message.Content), `"tool_result"`) {
-				return reply // a later human prompt: the delivered turn is over (replyForSender scans, then caps)
-			}
-		case seen && entry.Type == "assistant" && strings.TrimSpace(text) != "":
-			reply = strings.TrimSpace(text)
-		}
-	}
-	return reply
-}
-
 // capReply keeps a reply within what a result may carry, cut on a character boundary: a split multi-byte character
 // would leave invalid UTF-8, which the secret scanner refuses to read (and replyForSender then withholds).
 func capReply(s string) string {
@@ -798,8 +596,63 @@ func capTo(s string, n int) string {
 	return s[:cut]
 }
 
-// transcriptText joins the text blocks of a transcript message (a plain string or an
-// array of content blocks; tool calls and results are skipped).
+// transcriptTailMax bounds how much of a transcript TranscriptTurnLastReply reads (its tail).
+const transcriptTailMax = 4 << 20
+
+// TranscriptTurnLastReply returns the agent's last text reply in the transcript's latest turn (after the last prompt a
+// person or Share2Us typed; tool results do not count as prompts). Only the transcript's last transcriptTailMax bytes
+// are read. Empty when there is none.
+func TranscriptTurnLastReply(path string) string {
+	if path == "" {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var r io.Reader = f
+	skipFirst := false
+	if info, err := f.Stat(); err == nil && info.Size() > transcriptTailMax {
+		if _, err := f.Seek(info.Size()-transcriptTailMax, io.SeekStart); err != nil {
+			return ""
+		}
+		skipFirst = true // starts mid-line
+	}
+	reply := ""
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 8<<20)
+	for scanner.Scan() {
+		if skipFirst {
+			skipFirst = false
+			continue
+		}
+		var entry struct {
+			Type    string `json:"type"`
+			IsMeta  bool   `json:"isMeta"`
+			Message struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &entry) != nil || entry.IsMeta {
+			continue
+		}
+		text := transcriptText(entry.Message.Content)
+		switch {
+		case entry.Type == "user" && entry.Message.Role == "user":
+			if strings.TrimSpace(text) != "" && !strings.Contains(string(entry.Message.Content), `"tool_result"`) {
+				reply = "" // a new prompt: the turn's replies start after it
+			}
+		case entry.Type == "assistant" && strings.TrimSpace(text) != "":
+			reply = strings.TrimSpace(text)
+		}
+	}
+	return reply
+}
+
+// transcriptText joins the text blocks of a transcript message (a plain string or an array of content blocks; tool
+// calls and results are skipped).
 func transcriptText(raw json.RawMessage) string {
 	var s string
 	if json.Unmarshal(raw, &s) == nil {

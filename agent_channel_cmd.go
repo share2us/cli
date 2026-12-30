@@ -57,39 +57,6 @@ type hookInput struct {
 	LastAssistantMessage string `json:"last_assistant_message"`
 }
 
-// stopHookReply is a typed request's reply for its sender. Claude can run the Stop hook
-// before the final message reaches the transcript file: reading too early returned "no
-// report", or an EARLIER progress line as the answer (2026-11-26). So the hook's own
-// last-message field wins when Claude passes it; otherwise the transcript is re-read
-// until its last reply stops changing.
-func stopHookReply(in hookInput, request string) string {
-	if request == "" {
-		return ""
-	}
-	if r := strings.TrimSpace(in.LastAssistantMessage); r != "" {
-		return r
-	}
-	last, stable := "", 0
-	for i := 0; i < stopReplyTries; i++ {
-		r := daemon.TranscriptLastReply(in.TranscriptPath, request)
-		if r != "" && r == last {
-			if stable++; stable >= 2 {
-				return r
-			}
-		} else {
-			stable = 0
-		}
-		last = r
-		time.Sleep(stopReplyWait)
-	}
-	return last
-}
-
-var (
-	stopReplyTries = 12
-	stopReplyWait  = 250 * time.Millisecond
-)
-
 // agentHook is `s2u agent hook <event>`, run by Claude in an `s2u claude`
 // session. SessionStart proves the guard settings loaded; PreToolUse applies a
 // delivered hop's guardrails; Stop verifies the request before ending the hop.
@@ -160,50 +127,26 @@ func (a app) agentHook(args []string) int {
 		if in.PromptID != "" {
 			a.proveTerminalPromptHook(in.SessionID)
 		}
-		_ = daemon.BindTypedPromptID(in.SessionID, in.Prompt, in.PromptID)
+		leaseHook("user-prompt-submit", in, daemonctl.Call)
 	case "pre-tool-use", daemon.PreToolUseHookV2:
-		// Every open typed-guard record in the window counts (one per lease): the window stays guarded while any
-		// of them is open.
-		guards := daemon.TypedGuards(in.SessionID)
-		var open []string
-		notStarted := 0
-		for _, g := range guards {
-			if g.Placeholder {
-				// Its record is unknown: it still denies, but is never abandoned or released here.
-				open = append(open, g.Request)
-				continue
-			}
-			if daemon.TypedHopNotStarted(in.SessionID, g.Request, in.TranscriptPath) {
-				notStarted++ // queued behind the owner's turn and not submitted yet: it doesn't apply to this turn
-				continue
-			}
-			if g.PromptID != "" && in.PromptID == "" {
-				fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guarded turn has no prompt identity; tool use is blocked."))
-				return 0
-			}
-			if g.PromptID != "" && in.PromptID != g.PromptID &&
-				daemon.TranscriptToolIsLaterOwnerTurn(in.TranscriptPath, g.Request, in.ToolUseID) {
-				a.abandonTypedTurn(in.SessionID, g.Request)
-				continue // a different turn; still check the other records and an active channel hop
-			}
-			open = append(open, g.Request)
-		}
-		if len(guards) > 0 && notStarted == len(guards) {
-			return 0 // the owner's own turn; the queued hop hasn't been submitted yet
-		}
-		resp, ok := daemonctl.Call(daemonctl.Request{Op: "channel-guarded", Args: map[string]string{"session": in.SessionID}})
+		// A window with tasks typed into it is guarded while any of them is open, the owner's own turns included
+		// (guard lease, slice 2). The daemon owns the leases; each task's on-disk marker is the fail-closed fallback
+		// when it does not answer.
+		resp, ok := daemonctl.Call(daemonctl.Request{Op: "channel-guarded", Args: map[string]string{
+			"session": in.SessionID, "prompt_id": in.PromptID}})
 		if !ok || !resp.OK {
-			// The daemon answered "nothing guards this session" (or is down). A record that outlives that is an
-			// orphan: clear it instead of blocking every tool call for hours. Each record is judged on its own, and
-			// the tool call is denied while any record is left.
+			// The daemon answered "nothing guards this session" (or is down). A marker that outlives that is an
+			// orphan: the daemon has no open task in this window. Each marker is cleared once old enough, and the
+			// tool call is denied while any is left. A placeholder (a marker whose record is unknown) goes through the
+			// same rule: one that does not parse is removed once old enough; one that cannot be read at all stays.
 			age := daemon.OrphanGuardAgeDaemonDown
 			if ok {
 				age = daemon.OrphanGuardAgeDaemonUp
 			}
 			var left []string
-			for _, request := range open {
-				if !daemon.ClearOrphanTypedGuard(in.SessionID, request, age) {
-					left = append(left, request)
+			for _, g := range daemon.TypedGuards(in.SessionID) {
+				if !daemon.ClearOrphanTypedGuard(in.SessionID, g.Request, age) {
+					left = append(left, g.Request)
 				}
 			}
 			if len(left) > 0 {
@@ -225,43 +168,22 @@ func (a app) agentHook(args []string) int {
 			// The sender must learn its request hit a wall, not just read a vague "done" — and,
 			// when the owner is still deciding, that it continues by itself if allowed.
 			_, _ = daemonctl.Call(daemonctl.Request{Op: "channel-denied", Args: map[string]string{
-				"session": in.SessionID, "what": daemon.DescribeToolUse(in.ToolName, in.ToolInput), "approval": awaiting}})
+				"session": in.SessionID, "prompt_id": in.PromptID, "what": daemon.DescribeToolUse(in.ToolName, in.ToolInput), "approval": awaiting}})
 		})
 	case "stop":
 		a.proveTerminalHook(in.SessionID)
-		// The turn that ended is at most one record's (its bound prompt id, or the transcript's last prompt); the
-		// later-turn checks run per record. Replaced by the lease manager in slice 2c.
-		request := ""
-		for _, g := range daemon.TypedGuards(in.SessionID) {
-			if g.Placeholder {
-				continue // an unknown record is never completed or abandoned; it clears as an orphan
-			}
-			if g.PromptID != "" {
-				if in.PromptID == g.PromptID {
-					if request == "" {
-						request = g.Request
-					}
-				} else if in.PromptID != "" {
-					a.abandonTypedTurn(in.SessionID, g.Request)
-				}
-				continue
-			}
-			if daemon.TypedHopNotStarted(in.SessionID, g.Request, in.TranscriptPath) {
-				continue // the owner's turn ended; the queued hop runs next
-			}
-			matches, known := daemon.TranscriptRequestState(in.TranscriptPath, g.Request)
-			if known && !matches {
-				a.abandonTypedTurn(in.SessionID, g.Request)
-			}
-			if matches && request == "" {
-				request = g.Request
-			}
+		// Channel requests the agent reported complete at the end of their turn; typed tasks are leases, ended by the
+		// daemon from their own report (this Stop and its last message are one of its signals).
+		completeHookTurn(in.SessionID, daemonctl.Call)
+		if strings.TrimSpace(in.LastAssistantMessage) == "" && len(daemon.TypedGuardRequests(in.SessionID)) > 0 {
+			// Claude can run Stop before its last message is in the hook's input: a typed task's window falls back
+			// to the transcript's last reply in this turn. The daemon scans it like any text for a sender.
+			in.LastAssistantMessage = stopHookReply(in)
 		}
-		completeHookTurn(in.SessionID, request, stopHookReply(in, request), daemonctl.Call)
+		leaseHook("stop", in, stopLeaseCall)
 	case daemon.InterruptHook:
-		// An Esc ended a turn (Claude runs no Stop for it). Installed now so windows started from this release already
-		// carry the hook; what an interrupt ends is decided by the guard-lease manager (design: guard-lease.md), not
-		// here: an Esc can put the prompt back into the input, so ending a typed hop on it alone is not safe.
+		// An Esc ended a turn (Claude runs no Stop for it): a signal for the typed tasks' leases.
+		leaseHook("interrupt", in, daemonctl.Call)
 	case "session-end":
 		a.endTerminalSession(in.SessionID)
 	}
@@ -392,40 +314,52 @@ func ensureChannelGuardReady(session string, call daemon.ChannelCaller) bool {
 	return markChannelGuardReady(session, call, nil)
 }
 
-// The local typed marker is the fail-closed fallback if the daemon vanishes
-// or refuses the Stop control. Clearing it before an acknowledgement would
-// leave the daemon's request active while the hook stops enforcing it.
-//
-// reply is the agent's last message from the transcript: the typed turn's result when the
-// agent didn't report through the channel.
-func completeHookTurn(session, request, reply string, call daemon.ChannelCaller) bool {
-	args := map[string]string{"session": session, "request_id": request}
-	if request != "" && reply != "" {
-		args["reply"] = reply
-	}
-	resp, ok := call(daemonctl.Request{Op: "channel-turn-ended", Args: args})
-	if !ok || !resp.OK {
-		return false
-	}
-	if request != "" {
-		_ = daemon.EndTypedGuard(session, request)
-	}
-	return true
+// completeHookTurn tells the daemon a turn ended in session (channel requests).
+func completeHookTurn(session string, call daemon.ChannelCaller) bool {
+	resp, ok := call(daemonctl.Request{Op: "channel-turn-ended", Args: map[string]string{"session": session}})
+	return ok && resp.OK
 }
 
-// A distinct Claude prompt_id means the typed turn is no longer the turn
-// executing tools. Only an acknowledged daemon cancellation clears the marker;
-// without the daemon, the later turn bypasses that stale marker by prompt id.
-// abandonTypedCall is the daemon call abandonTypedTurn makes (a test seam).
-var abandonTypedCall = daemonctl.Call
-
-func (a app) abandonTypedTurn(session, request string) {
-	resp, ok := abandonTypedCall(daemonctl.Request{Op: "channel-abandon-typed", Args: map[string]string{
-		"session": session, "request_id": request,
-	}})
-	if ok && resp.OK {
-		_ = daemon.EndTypedGuard(session, request)
+// stopHookReply is the turn's last reply from the transcript, for a Stop whose last_assistant_message is empty (the
+// final message can reach the transcript just after the hook starts). It waits for the reply to stay the same over
+// two reads, at most stopReplyTries reads. The transcript is read from its tail only (bounded).
+func stopHookReply(in hookInput) string {
+	last, stable := "", 0
+	for i := 0; i < stopReplyTries; i++ {
+		r := daemon.TranscriptTurnLastReply(in.TranscriptPath)
+		if r != "" && r == last {
+			if stable++; stable >= 2 {
+				return r
+			}
+		} else {
+			stable = 0
+		}
+		last = r
+		time.Sleep(stopReplyWait)
 	}
+	return last
+}
+
+var (
+	stopReplyTries = 12
+	stopReplyWait  = 250 * time.Millisecond
+	// stopLeaseCall sends the Stop hook's lease event (a test records it).
+	stopLeaseCall daemon.ChannelCaller = daemonctl.Call
+)
+
+// leaseHook hands a window hook to the daemon's typed-lease manager (guard lease, slice 2). The Stop hook's last
+// message goes along (from the transcript when the hook's own field is empty): the daemon scans it before it can
+// reach a sender.
+func leaseHook(event string, in hookInput, call daemon.ChannelCaller) bool {
+	args := map[string]string{"event": event, "session": in.SessionID, "prompt_id": in.PromptID}
+	switch event {
+	case "user-prompt-submit":
+		args["prompt"] = in.Prompt
+	case "stop":
+		args["last_message"] = in.LastAssistantMessage
+	}
+	resp, ok := call(daemonctl.Request{Op: "lease-hook", Args: args})
+	return ok && resp.OK
 }
 
 func (a app) proveTerminalHook(sessionID string) {
@@ -461,7 +395,7 @@ func askOwnerOnce(in hookInput, reason string, hold time.Duration, call func(dae
 	ownerReason := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(reason, "Share2Us: "), " Run it yourself if you want it."))
 	ownerReason = strings.ReplaceAll(ownerReason, ", or ask with s2u agent suggest-run.", ".")
 	resp, ok := call(daemonctl.Request{Op: "approval-check", Args: map[string]string{
-		"session": in.SessionID, "tool": in.ToolName, "text": text, "reason": ownerReason}})
+		"session": in.SessionID, "prompt_id": in.PromptID, "tool": in.ToolName, "text": text, "reason": ownerReason}})
 	var check struct {
 		Decision, ID, URL, Display, Error string
 	}
@@ -548,11 +482,26 @@ func (a app) proveTerminalPromptHook(sessionID string) {
 	}
 }
 
+// endTerminalSession: SessionEnd. The daemon checks whether the window's process is gone and ends its tasks' leases
+// (and their markers) then; until it says so, the markers stay.
 func (a app) endTerminalSession(sessionID string) {
 	s, err := daemon.FindOwnSession(context.Background())
-	if err == nil && s.Tool == "claude" && s.SessionID == sessionID {
-		daemon.EndTerminalSession(sessionID, s.PID)
+	if err != nil || s.Tool != "claude" || s.SessionID != sessionID {
+		return
 	}
+	endTerminalSessionWith(sessionID, s.PID, daemonctl.Call)
+}
+
+// endTerminalSessionWith: the exiting process's markers are removed only when the daemon ANSWERED that it holds no
+// typed task in the session (nothing else would ever clear them). A call that fails or times out keeps them (fail
+// closed: the orphan clearing lifts them later), and so does any answer while the daemon holds leases there.
+func endTerminalSessionWith(sessionID string, pid int, call daemon.ChannelCaller) {
+	resp, answered := call(daemonctl.Request{Op: "lease-hook", Args: map[string]string{"event": "session-end", "session": sessionID}})
+	if answered && !resp.OK && resp.Err == "" {
+		daemon.EndTerminalSession(sessionID, pid)
+		return
+	}
+	daemon.EndTerminalProof(sessionID, pid)
 }
 
 // codexPreToolUse guards a headless Codex run the daemon started: the rules of a delivered

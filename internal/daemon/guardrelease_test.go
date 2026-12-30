@@ -93,25 +93,6 @@ func TestReleaseEndsAStuckChannelRequestAndTellsTheSender(t *testing.T) {
 	}
 }
 
-func TestReleaseOfATypedHopClosesItsAbortChannel(t *testing.T) {
-	h := newChannelHub()
-	_, abort, ok := h.beginTyped("s1", ChannelDelivery{RequestID: "t1"})
-	if !ok {
-		t.Fatal("typed hop refused")
-	}
-	if list := h.Guards(); len(list) != 1 || list[0].Channel {
-		t.Fatalf("guards = %+v", list)
-	}
-	if !h.Release("t1") {
-		t.Fatal("release refused")
-	}
-	select {
-	case <-abort:
-	default:
-		t.Fatal("the typed turn was not told to stop waiting")
-	}
-}
-
 func TestChannelGuardedOpNamesTheHolderAndDropsStaleOwners(t *testing.T) {
 	alive111 := true
 	t.Cleanup(setProcHooks(func(pid int) bool { return pid != 111 || alive111 }, func(int) (uint64, bool) { return 0, false }))

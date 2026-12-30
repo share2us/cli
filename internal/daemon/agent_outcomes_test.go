@@ -20,38 +20,6 @@ func waitIdle(t *testing.T, rt *Runtime) {
 	}
 }
 
-// A typed turn that shows Claude's approval dialog tells the sender it is waiting on an
-// approval, and the final result says approvals were involved (never a plain "done").
-func TestTypedTurnBlockedOnApprovalIsReported(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	old := approvalPoll
-	approvalPoll = 5 * time.Millisecond
-	t.Cleanup(func() { approvalPoll = old })
-	runtime, _, dir := typedRuntime(t, "│ ❯  │", "│ ❯ [Pasted text #1 +3 lines] │",
-		"Do you want to run this command?\n│ ❯ 1. Yes │") // the approval dialog during the turn
-	c := &fakeAgentClient{reportNotify: make(chan struct{}, 8)}
-	runtime.handleInject(context.Background(), c, typedRunner(dir), keyedDeps(),
-		signedReq(t, clicore.AgentRequest{ID: "req-approve", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "delete the build dir"}))
-	waitForReport(t, c, "running", "approve a step")
-	runtime.hub().report("req-approve", "Removed build/.")
-	runtime.hub().turnEnded("win-1")
-	waitIdle(t, runtime)
-	waitForReport(t, c, "done", "asked its owner to approve")
-}
-
-// A typed turn with no channel report returns the agent's reply passed in by the Stop
-// hook, not "finished without a report".
-func TestTypedTurnReplyFromTranscriptBecomesTheResult(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	runtime, _, dir := typedRuntime(t, "│ ❯  │", "│ ❯ [Pasted text #1 +3 lines] │")
-	c := &fakeAgentClient{reportNotify: make(chan struct{}, 8)}
-	runtime.handleInject(context.Background(), c, typedRunner(dir), keyedDeps(),
-		signedReq(t, clicore.AgentRequest{ID: "req-reply", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "what is 2+2"}))
-	runtime.hub().turnEndedForCaller("win-1", "req-reply", false, 0, "It is 4.")
-	waitIdle(t, runtime)
-	waitForReport(t, c, "done", "It is 4.")
-}
-
 type cancellingClient struct {
 	fakeAgentClient
 }
@@ -205,20 +173,6 @@ func TestSentRequestNudgesTheResultWatcher(t *testing.T) {
 	if !runtime.fastResultsUntil().After(time.Now()) {
 		t.Fatal("fast window not opened")
 	}
-}
-
-// A turn the target's guard blocked tells its sender so, before the reply.
-func TestGuardDenialsAreReportedToTheSender(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	runtime, _, dir := typedRuntime(t, "│ ❯  │", "│ ❯ [Pasted text #1 +3 lines] │")
-	c := &fakeAgentClient{reportNotify: make(chan struct{}, 8)}
-	runtime.handleInject(context.Background(), c, typedRunner(dir), keyedDeps(),
-		signedReq(t, clicore.AgentRequest{ID: "req-blocked", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "run agent hops"}))
-	runtime.hub().recordDenied("win-1", DescribeToolUse("Bash", map[string]any{"command": "share2us   agent hops"}), "")
-	runtime.hub().turnEndedForCaller("win-1", "req-blocked", false, 0, "I couldn't run it.")
-	waitIdle(t, runtime)
-	waitForReport(t, c, "done", "Blocked on the target: its Share2Us guard refused `share2us agent hops`")
-	waitForReport(t, c, "done", "I couldn't run it.")
 }
 
 // A refusal the owner is still deciding tells the sender it continues by itself if allowed.

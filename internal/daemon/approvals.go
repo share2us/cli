@@ -617,6 +617,9 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 		requestID = explicit
 	} else {
 		requestID = rt.hub().activeRequest(session)
+		if requestID == "" {
+			requestID = rt.leases().turnOwner(session, args["prompt_id"]) // a typed task's turn
+		}
 		s.mu.Lock()
 		if requestID == "" {
 			requestID = s.headless[session]
@@ -807,6 +810,24 @@ func (rt *Runtime) checkParked(ctx context.Context, p parkedApproval) {
 	}
 }
 
+// approvalContinuationSender labels a continuation after an owner's approval (continueAfterApproval) in its records.
+// It only labels: a continuation is recognised by its context (withContinuation), and a request that arrives from the
+// server with this sender is refused (handleInject).
+const approvalContinuationSender = "share2us-approval"
+
+type continuationKey struct{}
+
+// withContinuation marks ctx as carrying an owner-approved continuation (never set from anything on the wire).
+func withContinuation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, continuationKey{}, true)
+}
+
+// isContinuation: ctx carries a continuation (withContinuation).
+func isContinuation(ctx context.Context) bool {
+	v, _ := ctx.Value(continuationKey{}).(bool)
+	return v
+}
+
 // continueAfterApproval delivers a local continuation into the session that was blocked, as
 // part of the same request, so its answer goes back to the original sender.
 func (rt *Runtime) continueAfterApproval(ctx context.Context, client AgentClient, session, requestID string, st clicore.ApprovalState) {
@@ -829,8 +850,12 @@ func (rt *Runtime) continueAfterApproval(ctx context.Context, client AgentClient
 	if note := strings.TrimSpace(st.Note); note != "" {
 		text += " Your owner's note: " + note
 	}
-	req := clicore.AgentRequest{ID: requestID, Tool: b.Tool, TargetSessionID: session, SenderDeviceID: "share2us-approval"}
-	rt.holdInject(ctx, client, runner, deps, req, text, text, "Share2Us (owner approval)", b.Project)
+	if st, why := rt.leases().continuationState(requestID, session); st == contEnded {
+		deps.logf("agent-bridge: not continuing %s after the owner's approval: %s", requestID, why)
+		return // nothing to wait for, and no status for a request that cannot continue here
+	}
+	req := clicore.AgentRequest{ID: requestID, Tool: b.Tool, TargetSessionID: session, SenderDeviceID: approvalContinuationSender}
+	rt.holdInject(withContinuation(ctx), client, runner, deps, req, text, text, "Share2Us (owner approval)", b.Project)
 }
 
 // runningHeadless notes the request a headless run serves, so an approval its hook files is
