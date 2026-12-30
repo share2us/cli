@@ -934,6 +934,11 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 		return false
 	}
 	prog := grantProgram(pattern)
+	gitSub := ""
+	if prog == "git" {
+		pw, _ := grantWords(pattern, true)
+		gitSub = gitSubcommand(append(pw, words...))
+	}
 	for _, w := range words {
 		if dotDotSegment.MatchString(w) {
 			return false
@@ -947,6 +952,15 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 				return false
 			}
 			if re := shortWriteFlag[prog]; re != nil && re.MatchString(tok) {
+				return false
+			}
+			// go build flags whose value names a program, linker or file to compile with (`-ldflags=-extld=/tmp/x`).
+			if prog == "go" && blockedOption(tok, goBuildOptions) {
+				return false
+			}
+			// git short options that run a program: `git grep -O<pager>` (any subcommand: elsewhere -O only names an
+			// order file), and -u (--upload-pack) on the subcommands that fetch.
+			if prog == "git" && (gitShortPager.MatchString(tok) || gitFetching[gitSub] && gitShortUpload.MatchString(tok)) {
 				return false
 			}
 		}
@@ -1102,6 +1116,38 @@ var shortWriteFlag = map[string]*regexp.Regexp{
 	"fdfind": regexp.MustCompile(`^-[A-Za-z]*[xX]`),
 }
 
+// goBuildOptions: go command flags (and the linker flags nested in -ldflags) that name a program, linker, compiler or
+// file that changes what is compiled and run.
+var goBuildOptions = []string{
+	"ldflags", "gcflags", "asmflags", "gccgoflags", "overlay", "compiler", "pgo", "toolexec", "extld", "extldflags",
+}
+
+var (
+	gitShortPager  = regexp.MustCompile(`^-[A-Za-z0-9]*O`)
+	gitShortUpload = regexp.MustCompile(`^-[A-Za-z0-9]*u`)
+	// gitFetching: subcommands whose -u is --upload-pack (or that fetch, where a -u is refused to be safe).
+	gitFetching = map[string]bool{"clone": true, "fetch": true, "pull": true, "ls-remote": true, "archive": true}
+	// gitGlobalWithValue: git's global options that take the next word as their value.
+	gitGlobalWithValue = map[string]bool{"-C": true, "-c": true, "--git-dir": true, "--work-tree": true, "--namespace": true,
+		"--config-env": true, "--super-prefix": true, "--list-cmds": true, "--attr-source": true, "--exec-path": true}
+)
+
+// gitSubcommand: the subcommand in a git command's words (the first is git itself), after its global options.
+func gitSubcommand(words []string) string {
+	for i := 1; i < len(words); i++ {
+		w := words[i]
+		if gitGlobalWithValue[w] {
+			i++
+			continue
+		}
+		if strings.HasPrefix(w, "-") {
+			continue
+		}
+		return w
+	}
+	return ""
+}
+
 // gitProgramOptions: git long options whose value is a program to run or that move the repository git trusts
 // (`-c` and its short forms are checked separately).
 var gitProgramOptions = []string{
@@ -1168,6 +1214,10 @@ var broadSubcommands = map[string]map[string]bool{
 // `node --eval=...`; only `python -m module` is let through); `git` with `-c`, `--config-env` or `--exec-path` before
 // its subcommand (they run programs named in their value). Name the exact command instead.
 func BroadGrantPrefix(prefix string) string {
+	// `$HOME/` or `` `id`/ `` expands to anything: the prefix would cover whatever it expands to.
+	if strings.ContainsAny(prefix, "$`") {
+		return "`" + strings.TrimSpace(prefix) + "` holds `$` or a backquote, which the shell expands; name the command as it is"
+	}
 	words := strings.Fields(prefix)
 	assigned := false
 	for len(words) > 0 && strings.Contains(words[0], "=") && !strings.HasPrefix(words[0], "-") {

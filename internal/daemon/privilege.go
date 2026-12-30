@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -238,6 +239,13 @@ func ReadPolicyProject(dir string) string {
 	if best == "" {
 		return dir
 	}
+	// A repository root (a .git folder, or a .git file for a worktree or submodule) between dir and the bound project
+	// is a separate repo: it does not inherit the project's read folders.
+	for d := dir; d != best && insideDirLexical(d, best); d = filepath.Dir(d) {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			return dir
+		}
+	}
 	return best
 }
 
@@ -273,6 +281,9 @@ func ReadPathRefused(dir string) string {
 	return ""
 }
 
+// windowsProfileFolder: a drive (`c:`, `/mnt/c`), its Users folder or a profile directly in it, lower-cased, `/`-separated.
+var windowsProfileFolder = regexp.MustCompile(`^([a-z]:|/mnt/[a-z])(/users(/[^/]+)?)?$`)
+
 // pathsIgnoreCase: the platform's file systems ignore case (a variable so tests can check the folding anywhere).
 var pathsIgnoreCase = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
 
@@ -288,10 +299,20 @@ func readPathRefused(clean string) string {
 	if clean == filepath.VolumeName(clean)+string(filepath.Separator) {
 		return "the whole disk is too broad; name the folders, for example /etc or /var/log"
 	}
+	// Windows profiles, also as WSL sees them, in any case: a drive, its Users folder or a profile in it.
+	if windowsProfileFolder.MatchString(strings.TrimRight(strings.ToLower(strings.ReplaceAll(clean, `\`, "/")), "/")) {
+		return "that folder is a drive, its Users folder or a user's profile (keys and tokens); name a folder inside a profile"
+	}
 	folded := foldCase(clean)
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		if h := foldCase(filepath.Clean(home)); folded == h || insideDirLexical(h, folded) {
 			return "that folder holds your home folder (keys and tokens); name a folder inside it"
+		}
+	}
+	if profile := os.Getenv("USERPROFILE"); profile != "" {
+		low := func(p string) string { return strings.ToLower(filepath.Clean(p)) }
+		if p := low(profile); low(clean) == p || insideDirLexical(p, low(clean)) {
+			return "that folder holds your Windows profile (keys and tokens); name a folder inside it"
 		}
 	}
 	for _, homes := range []string{"/home", "/Users", "/root"} {

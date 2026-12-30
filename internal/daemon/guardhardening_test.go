@@ -318,3 +318,49 @@ func TestBroadGrantPrefixRefusesDotDotFolders(t *testing.T) {
 		t.Errorf("./scripts/ refused: %s", why)
 	}
 }
+
+// Review round 5: a prefix that expands, go build flags that name programs, git short options that run programs.
+func TestGrantPrefixRoundFive(t *testing.T) {
+	for _, p := range []string{"$HOME/", "$HOME/bin/tool ", "ls $X", "`id`/", "cat `x` "} {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("BroadGrantPrefix(%q) allowed a prefix that expands", p)
+		}
+	}
+	if grantPrefixCovers("Bash", "$HOME/", "$HOME/.local/bin/python3 -c x") {
+		t.Error("a $HOME/ grant covered a command after it")
+	}
+	cases := []struct {
+		pattern, text string
+		want          bool
+	}{
+		{"go test ", `go test "-ldflags=-linkmode=external -extld=/tmp/x" ./...`, false},
+		{"go test ", `go test -ldflags "-X a=b" ./...`, false},
+		{"go test ", "go test --gcflags=all=-N ./...", false},
+		{"go test ", "go test -asmflags x ./...", false},
+		{"go test ", "go test -gccgoflags=x ./...", false},
+		{"go test ", "go test -overlay /tmp/o.json ./...", false},
+		{"go test ", "go test -compiler gccgo ./...", false},
+		{"go test ", "go test -pgo=/tmp/p ./...", false},
+		{"go build ", "go build -toolexec /tmp/x .", false},
+		{"go vet ", "go vet -extldflags=x ./...", false},
+		{"go test ", "go test -run TestLdflags -count=1 ./...", true},
+		{"git ", "git grep -O/tmp/evil foo", false},
+		{"git grep ", "git grep -O /tmp/evil foo", false},
+		{"git grep ", "git grep -nO/tmp/evil foo", false},
+		{"git -C repo ", "git -C repo --no-pager grep -O/tmp/evil foo", false},
+		{"git clone ", "git clone -u /tmp/evil repo", false},
+		{"git clone ", "git clone -qu/tmp/evil repo", false},
+		{"git ls-remote ", "git ls-remote -u /tmp/evil origin", false},
+		{"git -C repo ", "git -C repo fetch -u /tmp/evil", false},
+		{"git -C repo ", "git -C repo --namespace x log -u -3", true},
+		{"git -C repo ", "git -C repo -p grep -n foo", true},
+		{"git grep ", "git grep -n foo", true},
+		{"git log ", "git log -u -3", true},
+		{"git diff ", "git diff -u HEAD~1", true},
+	}
+	for _, c := range cases {
+		if got := grantPrefixCovers("Bash", c.pattern, c.text); got != c.want {
+			t.Errorf("%q covers %q = %v, want %v", c.pattern, c.text, got, c.want)
+		}
+	}
+}

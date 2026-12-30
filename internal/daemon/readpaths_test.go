@@ -69,6 +69,8 @@ func TestSensitiveReadPath(t *testing.T) {
 		"/etc/postfix/sasl_passwd.db": true, "/var/lib/samba/private/secrets.tdb": true, "/etc/openvpn/client.conf": true,
 		"/var/lib/jenkins/.config/gh/hosts.yml": true, "/var/lib/jenkins/.bash_history": true, "/srv/app/.git/config": true,
 		"/opt/svc/.cache/x": true, "/var/lib/jenkins/jobs/x/log": false, "/etc/postfix/main.cf": false,
+		// review round 5
+		"/mnt/c/Users/alice/AppData/Roaming/x.json": true, "/srv/win/appdata/local/x": true,
 	} {
 		if got := sensitiveReadPath(p); got != want {
 			t.Errorf("sensitiveReadPath(%q) = %v, want %v", p, got, want)
@@ -282,5 +284,61 @@ func TestReadFoldersInDeliveredPrompts(t *testing.T) {
 	}
 	if got := EnforcedReadPaths(project); len(got) != 1 || got[0] != outside {
 		t.Fatalf("read folders after a privilege change = %v", got)
+	}
+}
+
+// Windows profiles: C:\Users, a profile in it, the same seen from WSL (/mnt/c/Users), and the daemon user's own
+// profile and its parents, in any case. A folder inside a profile is fine.
+func TestReadPathRefusedWindowsProfiles(t *testing.T) {
+	t.Setenv("USERPROFILE", "/srv/winprofiles/me")
+	for dir, refused := range map[string]bool{
+		`C:\Users`: true, `C:\Users\alice`: true, `c:\users\Alice`: true, "C:/Users/alice": true, `D:\`: true,
+		"/mnt/c/Users/alice": true, "/mnt/C/USERS": true, "/mnt/d/users/bob": true, "/mnt/c": true,
+		"/srv/winprofiles/me": true, "/srv/winprofiles": true, "/SRV/WinProfiles/Me": true,
+		`C:\Users\alice\logs`: false, "/mnt/c/Users/alice/logs": false, "/srv/winprofiles/me/logs": false, "/mnt/data/logs": false,
+	} {
+		if got := readPathRefused(dir) != ""; got != refused {
+			t.Errorf("readPathRefused(%q) refused=%v, want %v", dir, got, refused)
+		}
+	}
+}
+
+// A separate repository nested inside a bound project does not inherit the project's read folders; a plain
+// subfolder does.
+func TestNestedRepoDoesNotInheritReadFolders(t *testing.T) {
+	cfg := t.TempDir()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return cfg, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	project := t.TempDir()
+	nested := filepath.Join(project, "vendor", "other")
+	deeper := filepath.Join(nested, "src")
+	plain := filepath.Join(project, "src", "pkg")
+	for _, d := range []string{filepath.Join(nested, ".git"), deeper, plain, filepath.Join(project, ".git")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := saveBindings([]Binding{{Project: project, Tool: "claude", SessionID: "s-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadPolicyProject(plain); got != project {
+		t.Errorf("plain subfolder: ReadPolicyProject = %q, want the project %q", got, project)
+	}
+	for _, d := range []string{nested, deeper} {
+		if got := ReadPolicyProject(d); got != filepath.Clean(d) {
+			t.Errorf("nested repo %q: ReadPolicyProject = %q, want itself", d, got)
+		}
+	}
+	// a .git FILE (a worktree or submodule) marks a repository root too
+	sub := filepath.Join(project, "mod")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, ".git"), []byte("gitdir: x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadPolicyProject(sub); got != sub {
+		t.Errorf("submodule: ReadPolicyProject = %q, want itself", got)
 	}
 }

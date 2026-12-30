@@ -36,6 +36,7 @@ func readableBy(cwd string, readDirs []string, path string) bool {
 var sensitiveDirs = map[string]bool{
 	".ssh": true, ".gnupg": true, ".aws": true, ".azure": true, ".kube": true, ".docker": true, ".password-store": true,
 	"gcloud": true, "share2us": true, ".terraform.d": true, "keyrings": true, "credentials": true, "secrets": true,
+	"appdata": true, // Windows: app tokens and browser profiles
 }
 
 // sensitiveFiles: file names that hold secrets wherever they are.
