@@ -246,8 +246,11 @@ func TestOwnerPromptRegistersGuardOnlyWhenMissing(t *testing.T) {
 // A marker that does not parse is an "unreadable:" placeholder: it still denies tool use, but the hooks never abandon,
 // complete or bind it (the daemon must never be sent an "unreadable:" request id).
 func TestPlaceholderMarkerIsNeverAbandoned(t *testing.T) {
-	config := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", config)
+	setConfigHome(t, t.TempDir())
+	config, err := os.UserConfigDir() // the root the daemon package uses on every OS (setConfigHome points it here)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sum := func(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
 	dir := filepath.Join(config, "share2us", "agents", "terminal-guards")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
