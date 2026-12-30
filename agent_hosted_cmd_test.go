@@ -182,3 +182,36 @@ func TestTheHostedCheckInIsRetried(t *testing.T) {
 		t.Fatalf("gave up after %d attempts", attempts)
 	}
 }
+
+// Review round 18: a guarded turn's read check uses the bound project as the root and the hook's cwd only as the
+// folder the command runs in, so after a `cd /etc` nothing there counts as inside the project.
+func TestGuardedToolUseJudgesFromTheBoundProject(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(project, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := daemon.BindSessionInPane(project, "claude", "", "sess-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	run := func(cwd, cmd string) string {
+		var buf bytes.Buffer
+		f := &fakeApprovalDaemon{decision: "deny"}
+		(app{stdout: &buf}).guardedToolUse(hookInput{SessionID: "sess-1", CWD: cwd, ToolName: "Bash",
+			ToolInput: map[string]any{"command": cmd}}, false, "req-1", withGuardHolder, 0, f.call, false, nil)
+		return buf.String()
+	}
+	for _, cmd := range []string{"cat secret.txt", "ls", "grep -r x"} {
+		if out := run(outside, cmd); !strings.Contains(out, `"permissionDecision":"deny"`) {
+			t.Errorf("%q after a cd to %s was allowed as a read inside the project: %q", cmd, outside, out)
+		}
+	}
+	for _, c := range []struct{ cwd, cmd string }{{project, "ls"}, {filepath.Join(project, "src"), "ls"}, {project, "cat src/a.go"}} {
+		if out := run(c.cwd, c.cmd); strings.Contains(out, `"permissionDecision":"deny"`) {
+			t.Errorf("%q in %s (inside the project) was refused: %q", c.cmd, c.cwd, out)
+		}
+	}
+}

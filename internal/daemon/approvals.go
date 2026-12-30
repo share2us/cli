@@ -898,6 +898,15 @@ func placeAllowsBash(place grantPlace, text string) bool {
 		return false
 	}
 	for i, part := range parts {
+		// A wrapper (`timeout 5 git ...`, `env rg ...`, `( git log )`) hides the real program from the checks below:
+		// a wrapped command is not covered by an exact grant.
+		words := strings.Fields(part)
+		for len(words) > 0 && assignmentWord.MatchString(words[0]) {
+			words = words[1:]
+		}
+		if len(words) == 0 || strings.ContainsAny(words[0][:1], "({!") || commandRunners[programName(words[0])] {
+			return false
+		}
 		if !simpleCommandPlaceAllowed(place, part) {
 			return false
 		}
@@ -940,6 +949,15 @@ func simpleCommandPlaceAllowed(place grantPlace, text string) bool {
 	return true
 }
 
+// commandRunners: programs that run another program named in their arguments.
+var commandRunners = map[string]bool{"env": true, "xargs": true, "sudo": true, "doas": true, "eval": true, "exec": true,
+	"nohup": true, "time": true, "timeout": true, "nice": true, "command": true, "builtin": true, "watch": true,
+	"setsid": true, "flock": true, "strace": true, "ltrace": true, "script": true, "su": true, "runuser": true,
+	"chroot": true, "unshare": true, "nsenter": true, "stdbuf": true, "taskset": true, "ionice": true, "rlwrap": true,
+	"xvfb-run": true, "dbus-launch": true, "parallel": true, "caffeinate": true, "chrt": true, "prlimit": true,
+	"systemd-run": true, "firejail": true, "bwrap": true, "unbuffer": true, "faketime": true, "torsocks": true,
+	"proxychains": true, "proxychains4": true, "catchsegv": true, "valgrind": true, "busybox": true}
+
 // exactPathStays: does the file an exact grant names still lead where it did? A link put in its place
 // (`notes.txt -> ~/.ssh/id_ed25519`) is judged as its target: it must stay in the folder that holds the file and not
 // be a secret, and a link elsewhere on the way must not make a private path of a plain one.
@@ -965,9 +983,28 @@ func exactPathStays(place grantPlace, p string) bool {
 	if err != nil {
 		return false
 	}
-	// A link on a folder above the file (`sub -> ~` under `Write /proj/sub/.bashrc`) moves it elsewhere: the folder
-	// must resolve to itself, whatever the file is called. macOS's /tmp and /var -> /private/... is the same place.
-	if lexDir := filepath.Dir(lex); rDir != lexDir && rDir != filepath.Join("/private", lexDir) {
+	// A link on a folder below the project root (`sub -> ~` under `Write /proj/sub/.bashrc`) moves the file
+	// elsewhere, whatever it is called: refused. Links above the root (a linked /home or ~/Projects, macOS's /private)
+	// are the machine's layout. Outside the project, the file's own folder is the root.
+	anchor := filepath.Dir(lex)
+	if place.project != "" {
+		roots := []string{filepath.Clean(place.project)}
+		if r, err := filepath.EvalSymlinks(place.project); err == nil {
+			roots = append(roots, r)
+		}
+		for _, root := range roots {
+			if insideDirLexical(lex, root) {
+				anchor = root
+				break
+			}
+		}
+	}
+	rA, err := resolvedOrParent(anchor)
+	if err != nil {
+		return false
+	}
+	relDir, err := filepath.Rel(anchor, filepath.Dir(lex))
+	if err != nil || rDir != filepath.Join(rA, relDir) {
 		return false
 	}
 	if rt == filepath.Join(rDir, filepath.Base(lex)) {
@@ -1624,6 +1661,21 @@ func gitRunsInProject(place grantPlace, words []string) bool {
 	if err != nil {
 		return false
 	}
+	// No .git at the root: git looks at the root itself and then its parents. A bare repository layout there, before
+	// a real .git, is not the project's own repository (an agent could have written one).
+	if _, err := os.Lstat(filepath.Join(root, ".git")); err != nil {
+		for d := root; ; d = filepath.Dir(d) {
+			if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+				break
+			}
+			if bareRepoLayout(d) || filepath.Base(d) == ".git" {
+				return false
+			}
+			if filepath.Dir(d) == d {
+				break
+			}
+		}
+	}
 	usedC := false
 	for i := 1; i < len(words); i++ {
 		w := words[i]
@@ -1663,7 +1715,7 @@ func gitRunsInProject(place grantPlace, words []string) bool {
 		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
 			return false
 		}
-		if isFile(filepath.Join(d, "HEAD")) && isDirectory(filepath.Join(d, "objects")) && isDirectory(filepath.Join(d, "refs")) {
+		if bareRepoLayout(d) {
 			return false
 		}
 		if filepath.Base(d) == ".git" {
@@ -1671,6 +1723,11 @@ func gitRunsInProject(place grantPlace, words []string) bool {
 		}
 	}
 	return true
+}
+
+// bareRepoLayout: a folder git takes for a bare repository (HEAD, objects/, refs/).
+func bareRepoLayout(d string) bool {
+	return isFile(filepath.Join(d, "HEAD")) && isDirectory(filepath.Join(d, "objects")) && isDirectory(filepath.Join(d, "refs"))
 }
 
 func isFile(p string) bool {

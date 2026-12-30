@@ -1304,3 +1304,70 @@ func TestSecretStoreFoldersRefuseWhateverTheGrant(t *testing.T) {
 		}
 	}
 }
+
+// Review round 18.
+func TestGrantPrefixRoundEighteen(t *testing.T) {
+	// 1. Links above the project (a linked /home or ~/Projects) are the machine's layout: exact grants still cover;
+	// a link below the project still refuses.
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(real, "proj", "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(base, "link")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	proj := filepath.Join(base, "link", "proj")
+	at := grantPlace{project: proj, cwd: proj}
+	for _, c := range []struct {
+		text string
+		want bool
+	}{
+		{"Write " + filepath.Join(proj, "src", "a.go"), true},
+		{"Write " + filepath.Join(proj, ".bashrc"), true},
+		{"Read " + filepath.Join(base, "link", "notes.txt"), true},
+	} {
+		tool := strings.Fields(c.text)[0]
+		if got := grantPrefixCovers(at, tool, c.text, c.text); got != c.want {
+			t.Errorf("the exact grant %q covered itself = %v, want %v", c.text, got, c.want)
+		}
+	}
+	// 2. A wrapper hides the real program from the git and search checks: a wrapped exact command is not covered.
+	for _, text := range []string{"timeout 5 git -C /tmp log", "env rg password /", "nice -n 5 git log", "( git log )",
+		"{ git log; }", "command git log", "nohup git log", "stdbuf -oL rg foo /etc", "time git log", "ionice -c3 du -sh /"} {
+		if grantPrefixCovers(testAt, "Bash", text, text) {
+			t.Errorf("the wrapped exact command %q covered itself", text)
+		}
+	}
+	// 3. A project root with no .git that is itself a bare repository layout, or below one: git is not covered.
+	bare := t.TempDir()
+	for _, d := range []string{"objects", "refs"} {
+		if err := os.MkdirAll(filepath.Join(bare, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(bare, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inBare := filepath.Join(bare, "work")
+	if err := os.MkdirAll(inBare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{bare, inBare} {
+		if grantPrefixCovers(grantPlace{project: p, cwd: p}, "Bash", "git log ", "git log -5") {
+			t.Errorf("git log covered in project %s (a bare repository layout at or above its root)", p)
+		}
+	}
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{repo, filepath.Join(repo, "sub")} {
+		if !grantPrefixCovers(grantPlace{project: p, cwd: p}, "Bash", "git log ", "git log -5") {
+			t.Errorf("git log no longer covered in project %s", p)
+		}
+	}
+}

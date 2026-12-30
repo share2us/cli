@@ -254,13 +254,21 @@ func (a app) agentHook(args []string) int {
 // permission prompt. A hosted session needs that: it runs with no terminal, so nobody could answer that prompt.
 func (a app) guardedToolUse(in hookInput, strict bool, request string, holder func(reason, request string) string, hold time.Duration,
 	call func(daemonctl.Request) (daemonctl.Response, bool), grantAllow bool, denied func(awaiting string)) {
-	deny, reason := daemon.HookDecision(in.CWD, in.ToolName, in.ToolInput, strict)
+	// The bound project is the root; the hook's cwd is only the folder the command runs in (after a `cd /etc`,
+	// nothing there is inside the project). An unbound session keeps its cwd as the root.
+	root := in.CWD
+	if list, err := daemon.LoadBindings(); err == nil {
+		if b, ok := daemon.BindingForSession(list, in.SessionID); ok && b.Project != "" {
+			root = b.Project
+		}
+	}
+	deny, reason := daemon.HookDecisionFrom(root, in.CWD, in.ToolName, in.ToolInput, strict)
 	if !deny {
 		return
 	}
 	reason = holder(reason, request)
 	awaiting := ""
-	if !daemon.SelfProtected(in.CWD, in.ToolName, in.ToolInput) {
+	if !daemon.SelfProtected(root, in.ToolName, in.ToolInput) {
 		allowed, why, url := askOwner(in, reason, hold, call, time.Sleep)
 		if allowed {
 			out := map[string]any{}
