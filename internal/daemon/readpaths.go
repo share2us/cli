@@ -44,7 +44,8 @@ var sensitiveFiles = map[string]bool{
 	".git-credentials": true, ".pgpass": true, ".my.cnf": true, "credentials": true, "credentials.json": true,
 	"id_rsa": true, "id_ecdsa": true, "id_ed25519": true, "id_dsa": true, "master.key": true, "secrets.yaml": true,
 	"secrets.yml": true, "secrets.json": true, "token": true, ".npmrc": true, ".pypirc": true, "debian.cnf": true,
-	"opasswd": true, "chap-secrets": true, "pap-secrets": true, "tailscaled.state": true,
+	"opasswd": true, "chap-secrets": true, "pap-secrets": true, "tailscaled.state": true, ".htpasswd": true, "htpasswd": true,
+	"sasl_passwd": true, "sasl_passwd.db": true,
 }
 
 // sensitiveReadPath refuses secret-shaped paths: the folders and files above, .env files, private keys and
@@ -62,7 +63,7 @@ func sensitiveReadPath(p string) bool {
 		"/etc/wireguard", "/etc/NetworkManager/system-connections", "/var/lib/docker", "/var/lib/containers", "/etc/ipsec.d",
 		"/etc/letsencrypt", "/etc/kubernetes", "/etc/rancher", "/var/lib/rancher", "/var/lib/kubelet", "/var/backups",
 		"/etc/docker", "/var/lib/postgresql", "/var/lib/mysql", "/var/lib/tailscale", "/etc/pki", "/etc/cloudflared",
-		"/var/lib/acme", "/etc/ppp", "/dev"} {
+		"/var/lib/acme", "/etc/ppp", "/dev", "/var/lib/samba/private", "/etc/openvpn"} {
 		prefix = strings.ToLower(prefix)
 		for _, cand := range []string{slash, trimmed} {
 			if cand == prefix || strings.HasPrefix(cand, prefix+"/") {
@@ -70,25 +71,12 @@ func sensitiveReadPath(p string) bool {
 			}
 		}
 	}
-	// Inside any home folder, dotfiles and dot-folders hold shell history, tokens and app credentials (~/.config/gh,
-	// ~/.bash_history): refused, for every user, not only the one running the daemon.
-	homes := []string{"/home/", "/users/"}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		homes = append(homes, strings.ToLower(filepath.ToSlash(filepath.Clean(home)))+"/")
-	}
-	for _, h := range homes {
-		rest, ok := strings.CutPrefix(trimmed, h)
-		if !ok {
-			continue
-		}
-		parts := strings.Split(rest, "/")
-		if h == "/home/" || h == "/users/" {
-			parts = parts[1:] // the user's own folder name
-		}
-		for _, part := range parts {
-			if strings.HasPrefix(part, ".") {
-				return true
-			}
+	// Dotfiles and dot-folders hold shell history, tokens and app credentials (~/.config/gh, ~/.bash_history), in
+	// every user's home and in service users' homes elsewhere (/var/lib/jenkins/.config/gh): refused anywhere outside
+	// the project. The project's own dot-folders never reach here (readableBy allows the project first).
+	for _, part := range strings.Split(trimmed, "/") {
+		if strings.HasPrefix(part, ".") && part != "." && part != ".." {
+			return true
 		}
 	}
 	parts := strings.Split(strings.ToLower(slash), "/")

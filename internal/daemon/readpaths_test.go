@@ -64,6 +64,11 @@ func TestSensitiveReadPath(t *testing.T) {
 		"/private/etc/hosts": false, "/private/etc/ssl/private/k": true, "/var/lib/docker/volumes/db/_data/x": true,
 		"/etc/ssh/ssh_host_ed25519_key": true, "/etc/ssh/sshd_config": false, "/etc/wireguard/wg0.conf": true,
 		"/etc/NetworkManager/system-connections/home.nmconnection": true,
+		// review round 4
+		"/srv/www/.htpasswd": true, "/etc/apache2/htpasswd": true, "/etc/nginx/.htpasswd": true, "/etc/postfix/sasl_passwd": true,
+		"/etc/postfix/sasl_passwd.db": true, "/var/lib/samba/private/secrets.tdb": true, "/etc/openvpn/client.conf": true,
+		"/var/lib/jenkins/.config/gh/hosts.yml": true, "/var/lib/jenkins/.bash_history": true, "/srv/app/.git/config": true,
+		"/opt/svc/.cache/x": true, "/var/lib/jenkins/jobs/x/log": false, "/etc/postfix/main.cf": false,
 	} {
 		if got := sensitiveReadPath(p); got != want {
 			t.Errorf("sensitiveReadPath(%q) = %v, want %v", p, got, want)
@@ -77,10 +82,93 @@ func TestReadPathRefused(t *testing.T) {
 		"/etc": false, "/var/log": false, "/": true, "etc": true, home: true, filepath.Join(home, ".ssh"): true,
 		"/proc": true, filepath.Dir(home): true, "/home": true, "/Users": true, "/home/alice": true, "/Users/bob": true,
 		"/home/alice/logs": false, "/var": true, "/dev": true, filepath.Join(home, "logs"): false, filepath.Join(home, ".config"): true,
+		"/var/lib/jenkins/.config": true,
 	} {
 		if got := ReadPathRefused(dir) != ""; got != refused {
 			t.Errorf("ReadPathRefused(%q) refused=%v, want %v", dir, got, refused)
 		}
+	}
+}
+
+// A symlink to a home folder (or its parent) is the home folder; macOS and Windows ignore case in the spelling.
+func TestReadPathRefusedFollowsLinksAndCase(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		old := pathsIgnoreCase
+		pathsIgnoreCase = true
+		for _, dir := range []string{"/users/bob", "/USERS", "/uSers/alice", "/HOME/alice", "/VAR"} {
+			if ReadPathRefused(dir) == "" {
+				t.Errorf("ReadPathRefused(%q) allowed a home or broad folder spelled in another case", dir)
+			}
+		}
+		pathsIgnoreCase = old
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no home folder")
+	}
+	tmp := t.TempDir()
+	for name, target := range map[string]string{"homelink": home, "homeslink": filepath.Dir(home)} {
+		link := filepath.Join(tmp, name)
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+		if ReadPathRefused(link) == "" {
+			t.Errorf("ReadPathRefused(%q -> %q) allowed a link to a home folder", link, target)
+		}
+	}
+	if ReadPathRefused(tmp) != "" {
+		t.Errorf("ReadPathRefused(%q) refused a plain folder", tmp)
+	}
+}
+
+// 7. Glob `**` walks every depth even without a slash; outside the project it is a tree walk.
+// 10. With the machine-wide strict override on, per-project read folders do not apply.
+func TestGlobStarStarAndStrictIgnoreReadFolders(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows paths hold backslashes, which a delivered Bash read refuses anyway")
+	}
+	cfg := t.TempDir()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return cfg, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	project, outside := t.TempDir(), t.TempDir()
+	conf := filepath.Join(outside, "app.conf")
+	if err := os.WriteFile(conf, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteEnforcedReadPaths(project, []string{outside}); err != nil {
+		t.Fatal(err)
+	}
+	for _, pat := range []string{"**", "**.conf"} {
+		if deny, _ := HookDecision(project, "Glob", map[string]any{"path": outside, "pattern": pat}, false); !deny {
+			t.Errorf("allowed Glob %q outside the project", pat)
+		}
+	}
+	if deny, _ := HookDecision(project, "Glob", map[string]any{"path": project, "pattern": "**"}, false); deny {
+		t.Error("refused Glob ** inside the project")
+	}
+	if deny, _ := HookDecision(project, "Bash", map[string]any{"command": "cat " + conf}, false); deny {
+		t.Fatal("the read folder did not apply without the strict override")
+	}
+	if deny, _ := HookDecision(project, "Bash", map[string]any{"command": "cat " + conf}, true); !deny {
+		t.Error("the strict override still let a read folder through (Bash)")
+	}
+	if deny, _ := HookDecision(project, "Read", map[string]any{"file_path": conf}, true); !deny {
+		t.Error("the strict override still let a read folder through (Read)")
+	}
+	// The project's own dot-folders are governed by the in-project rules, not the read-folder dot rule.
+	if err := os.MkdirAll(filepath.Join(project, ".github"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wf := filepath.Join(project, ".github", "ci.yml")
+	if err := os.WriteFile(wf, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if deny, _ := HookDecision(project, "Read", map[string]any{"file_path": wf}, false); deny {
+		t.Error("refused a dot-folder file inside the project")
+	}
+	if deny, _ := HookDecision(project, "Bash", map[string]any{"command": "cat " + wf}, false); deny {
+		t.Error("refused cat of a dot-folder file inside the project")
 	}
 }
 

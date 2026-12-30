@@ -20,6 +20,8 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 - Agents: a timed approval for commands starting with some text no longer covers options that run another program or write a file (`rg --pre`, `go test -exec`, `sort -o`, `git log --output`), nor a prefix that is only `NAME=value` settings or a system folder such as `/usr/bin/`.
 - Agents: a delivered prompt's read command no longer needs your approval because of characters inside quotes. `grep -E 'a.*b'` or `grep -n "func (h"` runs like any other read; `$`, backquotes and backslashes inside double quotes still need it.
+- Agents: a timed approval for commands starting with some text now judges a command by the words the program will actually get, with quotes and backslashes removed, so `sort "-o" file` or a shortened `sort --out=file` is not covered either. It also no longer covers `rg --search-zip`, Go's `-vettool` and profile or trace options, a command that uses `$`, `*`, `?`, `[` or `{` after the approved text, or a folder such as `../../usr/bin/`. `LC_ALL=C sort -o` is judged as `sort`.
+- Agents: read folders now refuse every dotfile and dot-folder in them (not only in home folders), `htpasswd` and `sasl_passwd` files, `/etc/openvpn` and `/var/lib/samba/private`. A link to a home folder is refused as a read folder, and so is a home folder spelled in another case on macOS and Windows. A Glob with `**` outside the project is refused, and `--agent-strict` ignores read folders.
 
 
 ## [20261230070127] - 2026-12-30

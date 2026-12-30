@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -256,30 +257,54 @@ func EnforcedReadPaths(dir string) []string {
 	return out
 }
 
-// ReadPathRefused says why dir may not be added as a read folder ("" when it may).
+// ReadPathRefused says why dir may not be added as a read folder ("" when it may). The folder is judged as spelled and,
+// when it exists, as resolved (a link to /home/alice is /home/alice); macOS and Windows ignore case (/users/bob).
 func ReadPathRefused(dir string) string {
 	if !filepath.IsAbs(dir) {
 		return "use an absolute path"
 	}
 	clean := filepath.Clean(dir)
+	if why := readPathRefused(clean); why != "" {
+		return why
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != clean {
+		return readPathRefused(filepath.Clean(resolved))
+	}
+	return ""
+}
+
+// pathsIgnoreCase: the platform's file systems ignore case (a variable so tests can check the folding anywhere).
+var pathsIgnoreCase = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+
+// foldCase lower-cases a path where the file system ignores case, so a check cannot be dodged by spelling.
+func foldCase(p string) string {
+	if pathsIgnoreCase {
+		return strings.ToLower(p)
+	}
+	return p
+}
+
+func readPathRefused(clean string) string {
 	if clean == filepath.VolumeName(clean)+string(filepath.Separator) {
 		return "the whole disk is too broad; name the folders, for example /etc or /var/log"
 	}
+	folded := foldCase(clean)
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if h := filepath.Clean(home); clean == h || insideDirLexical(h, clean) {
+		if h := foldCase(filepath.Clean(home)); folded == h || insideDirLexical(h, folded) {
 			return "that folder holds your home folder (keys and tokens); name a folder inside it"
 		}
 	}
 	for _, homes := range []string{"/home", "/Users", "/root"} {
-		if clean == homes || insideDirLexical(homes, clean) {
+		homes = foldCase(homes)
+		if folded == homes || insideDirLexical(homes, folded) {
 			return "that folder holds users' home folders; name a folder inside one"
 		}
-		if homes != "/root" && filepath.Dir(clean) == homes {
+		if homes != "/root" && filepath.Dir(folded) == homes {
 			return "that is a whole home folder (it holds keys and tokens); name a folder inside it"
 		}
 	}
 	for _, broad := range []string{"/var", "/usr", "/opt", "/srv", "/mnt", "/media", "/private", "/private/var", "/run"} {
-		if clean == broad {
+		if folded == foldCase(broad) {
 			return "that folder is too broad; name the folder you need inside it (for example /var/log)"
 		}
 	}

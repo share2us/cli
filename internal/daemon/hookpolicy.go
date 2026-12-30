@@ -101,7 +101,7 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 			allowed = hopReadOnly
 		}
 		cmd, _ := input["command"].(string)
-		readDirs := EnforcedReadPaths(cwd)
+		readDirs := readDirsFor(cwd, forceRestricted)
 		if unsafeReadShell(cmd) {
 			return true, "Share2Us: delivered prompts may run only plain read commands without shell expansion, substitution, backgrounding or redirection."
 		}
@@ -122,8 +122,10 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 		}
 		// Grep searches a whole folder: outside the project it may name a file only (see readCommandInside).
 		globPat, _ := input["pattern"].(string)
-		searchesTree := !insideDir(cwd, path) && (tool == "Grep" && isDirectory(path) || tool == "Glob" && strings.ContainsAny(globPat, "/\\"))
-		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || searchesTree || !readableBy(cwd, EnforcedReadPaths(cwd), path) {
+		// `**` walks every depth even without a slash.
+		searchesTree := !insideDir(cwd, path) && (tool == "Grep" && isDirectory(path) ||
+			tool == "Glob" && (strings.ContainsAny(globPat, "/\\") || strings.Contains(globPat, "**")))
+		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || searchesTree || !readableBy(cwd, readDirsFor(cwd, forceRestricted), path) {
 			return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ") and the folders its owner allowed (s2u agent policy reads)."
 		}
 		// Glob's pattern is matched from its path, but an absolute, home or `..` pattern reaches past it
@@ -546,4 +548,13 @@ func describeRule(rule string) string {
 func bashCommand(input map[string]any) string {
 	cmd, _ := input["command"].(string)
 	return cmd
+}
+
+// readDirsFor: the owner's read folders for cwd, or none when the machine-wide strict override (--agent-strict) is on,
+// which keeps every delivered prompt inside its project whatever a project's policy lists.
+func readDirsFor(cwd string, forceRestricted bool) []string {
+	if forceRestricted {
+		return nil
+	}
+	return EnforcedReadPaths(cwd)
 }
