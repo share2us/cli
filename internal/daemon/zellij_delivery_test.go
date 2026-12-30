@@ -85,13 +85,13 @@ func TestLiveS2UClaudeHopIsTypedAndReported(t *testing.T) {
 	if got := TypedGuardRequest("win-1"); got != "req-typed" {
 		t.Fatalf("persistent guard marker = %q", got)
 	}
-	runtime.leases().userPrompt("win-1", "p1", z.pasted[0]) // the task's own turn
+	runtime.leases().userPrompt(leaseWin("win-1", 123), "p1", z.pasted[0]) // the task's own turn
 	runtime.leases().report("req-typed", "finished safely")
 	runtime.leases().flush()
 	if active, _, _ := runtime.leases().guarded("win-1"); !active {
 		t.Fatal("report dropped the guard before Stop")
 	}
-	runtime.leases().stop("win-1", "p1", "")
+	runtime.leases().stop(leaseWin("win-1", 123), "p1", "")
 	runtime.leases().flush()
 	if len(c.reports) != 2 || c.reports[0][0] != "running" || c.reports[1] != [2]string{"done", "finished safely"} {
 		t.Fatalf("reports = %v", c.reports)

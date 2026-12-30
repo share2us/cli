@@ -58,11 +58,15 @@ type fakeZellij struct {
 // liveInput is a tiny model of Claude's input box for tests that depend on what the daemon
 // types (clearing, pasting, restoring): one row of text, and whether a turn is running.
 type liveInput struct {
-	text string
-	busy bool
+	text   string
+	busy   bool
+	dialog bool // Claude's approval dialog shows instead of the input
 }
 
 func (l *liveInput) screen() string {
+	if l.dialog {
+		return claudeFixture("Do you want to proceed?\n│ ❯ 1. Yes │\n  2. No\nEsc to cancel")
+	}
 	s := "│ ❯ " + l.text + " │"
 	if l.busy {
 		s += "\nesc to interrupt"

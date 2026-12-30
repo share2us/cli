@@ -25,6 +25,9 @@ const (
 // PasteTimeout: an in-flight paste with no PasteResult this long counts as unconfirmed.
 const PasteTimeout = 30 * time.Second
 
+// PasteRetryAfter: a paste the caller could not start (PasteSkipped) waits this long before it is pumped again.
+const PasteRetryAfter = 2 * time.Second
+
 // Default timings (design "Checks used by the table"; staleGuardAfter in internal/daemon/guardrelease.go).
 const (
 	DefaultQuietAfter = 5 * time.Second
@@ -56,6 +59,7 @@ type Delivery struct {
 	ProcStart                int64
 	Busy                     bool // the screen shows a running turn
 	Dialog                   bool // a dialog shows: the paste waits (Force send skips this)
+	Strict                   bool // the read-only guard applies (persisted with the lease)
 }
 
 // window is the per-window runtime view. None of it is persisted: a restored window starts with no running turn
@@ -349,7 +353,7 @@ func (m *Manager) pump(win string, effs []Effect) []Effect {
 	}
 	open := m.inWindow(win)
 	for _, l := range open {
-		if l.State != Pending || l.PasteSent {
+		if l.State != Pending || l.PasteSent || l.Detached || m.now().Before(l.notBefore) {
 			continue
 		}
 		if w.dialog && !l.force {
@@ -429,7 +433,7 @@ func (m *Manager) Deliver(d Delivery) []Effect {
 	m.seq++
 	l := &Lease{
 		Request: d.Request, Session: d.Session, Window: d.Window, Agent: d.Agent,
-		PID: d.PID, ProcStart: d.ProcStart, State: Pending, Opened: m.now(), Seq: m.seq,
+		PID: d.PID, ProcStart: d.ProcStart, State: Pending, Opened: m.now(), Seq: m.seq, Strict: d.Strict,
 	}
 	if l.Agent == "" {
 		l.Agent = Claude
@@ -745,6 +749,7 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 				effs = m.end(l, effs)
 				break
 			}
+			l.RemindFrom = l.State
 			l.State = Reminded
 			l.Reminded = true
 			l.eligible = false
@@ -986,6 +991,72 @@ func (m *Manager) Stale() []Effect {
 		}
 	}
 	return effs
+}
+
+// Turn is the prompt id of the turn running in the window now ("" when none is known).
+func (m *Manager) Turn(win string) string { return m.win(win).turn }
+
+// Detach marks a pending, never-pasted lease as having no text the caller can type (its delivery was lost over a
+// restart): it is not pasted until Attach, and its deadline ends it as not started (never as unconfirmed).
+func (m *Manager) Detach(req string) []Effect {
+	l, ok := m.leases[req]
+	if !ok || l.State != Pending || l.PasteSent {
+		return nil
+	}
+	l.Detached = true
+	return nil
+}
+
+// Attach gives a detached lease its text again (the server handed the request over once more): it is pasted like
+// any pending lease.
+func (m *Manager) Attach(req string) []Effect {
+	l, ok := m.leases[req]
+	if !ok || l.State != Pending || !l.Detached {
+		return nil
+	}
+	l.Detached = false
+	return m.pump(l.Window, nil)
+}
+
+// PasteSkipped: the caller did not start a Paste (its checks failed, or another paste runs in the pane), so nothing
+// was typed. The lease is pending again, unsent, and is pumped again after PasteRetryAfter; the paste lock clears.
+//
+// A lease that went final while its paste was handed off (cancelled or past its deadline, now lingering) has nothing
+// that can run, so it ends; one that already ended just frees the lock.
+func (m *Manager) PasteSkipped(req string) []Effect {
+	l, ok := m.leases[req]
+	if !ok || !l.PasteInFlight {
+		return nil
+	}
+	l.PasteInFlight = false
+	l.PasteSent = false
+	switch l.State {
+	case Pending:
+		l.notBefore = m.now().Add(PasteRetryAfter)
+		return m.pump(l.Window, nil)
+	case Lingering:
+		return m.endLingering(l, nil)
+	}
+	return m.pump(l.Window, nil)
+}
+
+// ReminderFailed: the caller could not type the reminder TypeText asked for (row 17), so nothing was typed. The
+// lease goes back to the state it was reminded from and may be reminded at a later idle; the window's idle clock
+// restarts.
+func (m *Manager) ReminderFailed(req string) []Effect {
+	l, ok := m.leases[req]
+	if !ok || l.State != Reminded {
+		return nil
+	}
+	from := l.RemindFrom
+	if from == "" {
+		from = Typed
+	}
+	l.State = from
+	l.Reminded = false
+	l.RemindFrom = ""
+	m.touch(l.Window)
+	return nil
 }
 
 // Restore loads leases saved by a previous daemon (rows 26 to 28): pending becomes typed + unverified (the crash

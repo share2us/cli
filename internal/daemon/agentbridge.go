@@ -539,7 +539,7 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 	}
 	// The server handed over a hop this daemon is still holding for its window (only a restart should make it do
 	// that, and then nothing is held yet): it is the same task, not a new one.
-	if rt.leases().known(req.ID) {
+	if rt.leases().holds(req.ID) {
 		// A task typed into a window before a restart: its lease (restored from disk) owns it. Never typed twice.
 		deps.logf("agent-bridge: request %s is already typed into its window here; ignoring a second hand-over", req.ID)
 		return

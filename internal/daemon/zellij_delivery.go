@@ -14,8 +14,6 @@ import (
 	"unicode"
 
 	clicore "github.com/share2us/cli-core"
-
-	"github.com/share2us/cli/internal/daemon/lease"
 )
 
 const (
@@ -55,8 +53,8 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if binding.TypedDeliveryDisabled || binding.Zellij == nil || !TerminalTypedReady(req.TargetSessionID, session.PID) {
 		return false
 	}
-	if rt.leases().known(req.ID) {
-		return true // already typed here (its lease owns it): never typed twice
+	if rt.leases().holds(req.ID) {
+		return true // already typed here, or waiting its turn to be (its lease owns it): never typed twice
 	}
 	if rt.hub().busyWith(req.TargetSessionID) {
 		// A task delivered through the channel is still open there: one kind of task per window at a time.
@@ -179,10 +177,29 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	}
 	d := &leaseDelivery{req: req, client: client, logf: deps.logf, shown: shown, waited: waited,
 		deadline: requestDeadline(req), strict: strict}
-	d.paste = func(ctx context.Context) pasteOutcome {
-		return rt.pasteTask(ctx, z, pane, current, client, deps, req, visible, stash, force, count)
+	d.paste = func(ctx context.Context, deferred bool) pasteOutcome {
+		if !deferred {
+			return rt.pasteTask(ctx, z, pane, current, client, deps, req, visible, stash, force, count)
+		}
+		// Pumped later than this delivery's checks: the window is checked again, as for a new delivery, and the task
+		// is typed only into an empty input of the same Claude pane (no draft is set aside now: one typed by the owner
+		// since then holds it back until a later try).
+		now, err := current()
+		if err != nil {
+			return pasteNotTyped
+		}
+		screen, err := z.Dump(ctx, now.Session, now.Pane)
+		if err != nil || !pasteableInput(screen) || !liveScreenAgreesFor(ctx, z, now, screen, false, true) {
+			return pasteNotTyped
+		}
+		return rt.pasteTask(ctx, z, now, current, client, deps, req, visible, setAside{}, force, count)
 	}
 	switch rt.leases().deliver(ctx, d, session.PID, busy) {
+	case deliverQueued:
+		// The lease owns it but its paste waits its turn: nothing is typed now, so the owner's draft goes back.
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
 	case deliverBusy:
 		if stash.text != "" {
 			rt.putBackDraft(ctx, z, pane, req, stash)
@@ -227,7 +244,7 @@ func (rt *Runtime) pasteTask(ctx context.Context, z zellijDriver, pane resolvedZ
 	// up to pasteErrSettle, kept well inside the lease machine's PasteTimeout.
 	var settle time.Duration
 	if err != nil {
-		settle = min(pasteErrSettle, lease.PasteTimeout/2)
+		settle = min(pasteErrSettle, pasteTaskMax/2)
 	}
 	started := time.Now()
 	if (err != nil || !waitForPastedClaudeInput(ctx, z, pane, visible)) && !recheckOurInput(ctx, z, pane, visible, settle) {
@@ -247,6 +264,11 @@ func (rt *Runtime) pasteTask(ctx context.Context, z zellijDriver, pane resolvedZ
 		cur, cerr = current()
 	}
 	if cerr != nil || cur != pane {
+		keepDraft()
+		return pasteUnconfirmed
+	}
+	if ctx.Err() != nil {
+		// Out of time (pasteTaskMax): the text may be in the input, but nothing more is done for it here.
 		keepDraft()
 		return pasteUnconfirmed
 	}

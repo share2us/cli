@@ -90,8 +90,16 @@ type Lease struct {
 	// OwnStopped: owned, unreported, and its own Stop arrived (row 13); it ends done with LastMessage at the next
 	// quiet or idle, or at once if it is ended some other way first. Persisted with LastMessage so a restart in the
 	// quiet period does not send a finished task down the reminder path.
-	OwnStopped    bool      `json:"own_stopped,omitempty"`
-	LastMessage   string    `json:"last_message,omitempty"`    // Stop's last_assistant_message, already scanned by the caller, capped
+	OwnStopped  bool   `json:"own_stopped,omitempty"`
+	LastMessage string `json:"last_message,omitempty"` // Stop's last_assistant_message, already scanned by the caller, capped
+	// Strict: the task runs under the read-only (--agent-strict) guard. Persisted so a restart never weakens it.
+	Strict bool `json:"strict,omitempty"`
+	// Detached: pending, and the caller has no text to type for it (restored after a restart that lost it). Never
+	// pasted until Attach; its deadline ends it as not started.
+	Detached bool `json:"detached,omitempty"`
+	// RemindFrom: the state a reminded lease came from, so a reminder that could not be typed (ReminderFailed)
+	// puts it back.
+	RemindFrom    State     `json:"remind_from,omitempty"`
 	PasteSent     bool      `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
 	PasteInFlight bool      `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
 	Opened        time.Time `json:"opened"`
@@ -100,13 +108,14 @@ type Lease struct {
 
 	// Runtime only (not persisted; a restore starts these from zero).
 	pastedAt    time.Time
-	eligible    bool   // pasted into an idle window with no other open lease: may become owned
-	candidate   string // new prompt id seen before PasteResult confirmed the paste
-	candStopped bool   // the candidate's Stop also came before PasteResult (applied when it becomes owned)
-	candCut     bool   // an Interrupt cut the candidate's turn before PasteResult: the confirmed paste is interrupted
-	candLastMsg string // runtime only on purpose: a restored in-flight paste becomes typed + unverified, never owned
-	turnEnded   bool   // reported, and a turn end was seen since with no new turn after it
-	force       bool   // Force send: skip the dialog wait
+	eligible    bool      // pasted into an idle window with no other open lease: may become owned
+	candidate   string    // new prompt id seen before PasteResult confirmed the paste
+	candStopped bool      // the candidate's Stop also came before PasteResult (applied when it becomes owned)
+	candCut     bool      // an Interrupt cut the candidate's turn before PasteResult: the confirmed paste is interrupted
+	candLastMsg string    // runtime only on purpose: a restored in-flight paste becomes typed + unverified, never owned
+	turnEnded   bool      // reported, and a turn end was seen since with no new turn after it
+	force       bool      // Force send: skip the dialog wait
+	notBefore   time.Time // a paste the caller could not start (PasteSkipped) is not pumped again before this
 }
 
 // open reports whether the lease still holds its window's guard.

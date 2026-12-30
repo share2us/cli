@@ -167,7 +167,7 @@ func (a app) agentHook(args []string) int {
 			// The sender must learn its request hit a wall, not just read a vague "done" — and,
 			// when the owner is still deciding, that it continues by itself if allowed.
 			_, _ = daemonctl.Call(daemonctl.Request{Op: "channel-denied", Args: map[string]string{
-				"session": in.SessionID, "what": daemon.DescribeToolUse(in.ToolName, in.ToolInput), "approval": awaiting}})
+				"session": in.SessionID, "prompt_id": in.PromptID, "what": daemon.DescribeToolUse(in.ToolName, in.ToolInput), "approval": awaiting}})
 		})
 	case "stop":
 		a.proveTerminalHook(in.SessionID)
