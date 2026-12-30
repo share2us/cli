@@ -410,6 +410,85 @@ func hasSecret(s string) bool {
 	return err != nil || res.Skipped || res.Truncated || len(res.Findings) > 0
 }
 
+// protectedProjectPath: p (absolute, or relative to cwd) is a file no approval may change: a selfProtection Edit glob
+// or the Share2Us config folder, matched against the path as spelled, made absolute and where it leads (a link in the
+// project to `.claude/settings.json` is that file).
+func protectedProjectPath(cwd, p string) bool {
+	if p == "" {
+		return false
+	}
+	cands := []string{p}
+	abs := p
+	if !filepath.IsAbs(abs) && cwd != "" {
+		abs = filepath.Join(cwd, abs)
+	}
+	if filepath.IsAbs(abs) {
+		cands = append(cands, abs, resolveForMatch(abs))
+		// A link whose target does not exist yet is not resolved above, but writing through it creates that target
+		// (`cp x notes` with notes -> .claude/settings.json): follow the link text itself, a few hops.
+		cur := abs
+		for i := 0; i < 8; i++ {
+			fi, err := os.Lstat(cur)
+			if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+				break
+			}
+			target, err := os.Readlink(cur)
+			if err != nil {
+				break
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			cur = filepath.Clean(target)
+			cands = append(cands, cur, resolveForMatch(cur))
+		}
+	}
+	for _, rule := range selfProtection {
+		spec, ok := strings.CutPrefix(rule, "Edit(")
+		if !ok {
+			continue
+		}
+		spec = strings.TrimSuffix(spec, ")")
+		for _, c := range cands {
+			if globMatch(spec, c) {
+				return true
+			}
+		}
+	}
+	if cfg, err := userConfigDir(); err == nil && cfg != "" && inConfigDir(filepath.Join(cfg, "share2us"), cwd, p) {
+		return true
+	}
+	return false
+}
+
+// readOnlyPrograms: programs that only read the files they name, so a protected file (protectedProjectPath) among
+// their words is read, not changed. git counts with a reading subcommand only (readOnlyGitSubs).
+var readOnlyPrograms = map[string]bool{"cat": true, "head": true, "tail": true, "less": true, "more": true, "wc": true,
+	"stat": true, "file": true, "ls": true, "tree": true, "grep": true, "egrep": true, "fgrep": true, "rg": true,
+	"ag": true, "ack": true, "diff": true, "cmp": true, "md5sum": true, "sha1sum": true, "sha256sum": true,
+	"bat": true, "jq": true, "du": true}
+
+var readOnlyGitSubs = map[string]bool{"log": true, "show": true, "diff": true, "ls-files": true, "grep": true,
+	"shortlog": true}
+
+// writesProtected: a command's word could change a protected file: the program is not a reader and the word, or a
+// file directly inside it (`cp x .claude`, `mv a .github/workflows`), is protected.
+func writesProtected(place grantPlace, prog, gitSub, w string) bool {
+	if readOnlyPrograms[prog] || prog == "git" && readOnlyGitSubs[gitSub] {
+		return false
+	}
+	cwd := place.cwd
+	if cwd == "" {
+		cwd = place.project // unknown folder: judged from the project, as privatePathWord does
+	}
+	for _, tok := range optionTokens(w) {
+		if protectedProjectPath(cwd, tok) || protectedProjectPath(cwd, filepath.Join(tok, "x")) {
+			return true
+		}
+	}
+	return false
+}
+
 // SelfProtected: refusals no approval can lift (the guard protecting itself and Git).
 func SelfProtected(cwd, tool string, input map[string]any) bool {
 	for _, rule := range selfProtection {
@@ -423,7 +502,7 @@ func SelfProtected(cwd, tool string, input map[string]any) bool {
 	if fileEditTools[tool] {
 		cfg, cfgErr := userConfigDir()
 		for _, p := range editPaths(input) {
-			if insideGitMetadata(cwd, p) {
+			if insideGitMetadata(cwd, p) || protectedProjectPath(cwd, p) {
 				return true
 			}
 			// The bindings, agent policies and guard files, wherever this platform keeps them (the glob rule only
@@ -890,7 +969,7 @@ func exactActionAllowed(place grantPlace, tool, text string) bool {
 		return true // a whole-input action (MCP tools): the input itself is what was approved
 	}
 	p = strings.TrimSpace(contentSuffix.ReplaceAllString(p, ""))
-	return exactPathStays(place, filepath.FromSlash(p))
+	return exactPathStays(place, filepath.FromSlash(p), fileEditTools[tool])
 }
 
 // exactSearchStays: an exact Grep, Glob or LS grant. Its path, when relative or missing, is where the session is now:
@@ -1017,12 +1096,19 @@ func simpleCommandPlaceAllowed(place grantPlace, text string) bool {
 		return false
 	}
 	pats := searchPatternWords(prog, all[at+1:])
+	exactGitSub := ""
+	if prog == "git" {
+		exactGitSub = gitSubcommand(all[at:])
+	}
 	for i, w := range all[at+1:] {
 		if pats[i] {
 			if privateWord(place, w, true) {
 				return false
 			}
 			continue
+		}
+		if writesProtected(place, prog, exactGitSub, w) {
+			return false
 		}
 		for _, tok := range optionTokens(w) {
 			if privatePathWord(place, tok) {
@@ -1101,12 +1187,16 @@ var commandRunners = map[string]bool{"env": true, "xargs": true, "sudo": true, "
 // exactPathStays: does the file an exact grant names still lead where it did? A link put in its place
 // (`notes.txt -> ~/.ssh/id_ed25519`) is judged as its target: it must stay in the folder that holds the file and not
 // be a secret, and a link elsewhere on the way must not make a private path of a plain one.
-func exactPathStays(place grantPlace, p string) bool {
+// edit: the grant changes the file, which must not be a protected one (protectedProjectPath), wherever it leads.
+func exactPathStays(place grantPlace, p string, edit bool) bool {
 	if !filepath.IsAbs(p) {
 		if place.cwd == "" {
 			return false
 		}
 		p = filepath.Join(place.cwd, p)
+	}
+	if edit && protectedProjectPath(place.cwd, p) {
+		return false
 	}
 	lex := filepath.Clean(p)
 	rt, err := resolvedOrParent(lex)
@@ -1159,7 +1249,7 @@ func exactPathStays(place grantPlace, p string) bool {
 	}
 	// Inside the project (as spelled and where it leads) only a secret-shaped target is refused, not a dotfile.
 	if inside {
-		return !projectSecretPath(rRel)
+		return !projectSecretPath(rRel) && !systemFolderRefused(rt, projectRoot(place))
 	}
 	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
 		if dotSegment(seg) || privateName(strings.ToLower(seg)) {
@@ -1223,7 +1313,7 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 			pp = path.Clean(strings.ReplaceAll(strings.TrimSpace(pp), `\`, "/"))
 			tp = path.Clean(strings.ReplaceAll(strings.TrimSpace(tp), `\`, "/"))
 			if tp == pp {
-				return tool == "WebFetch" || exactPathStays(place, filepath.FromSlash(tp))
+				return tool == "WebFetch" || exactPathStays(place, filepath.FromSlash(tp), fileEditTools[tool])
 			}
 			below, ok := strings.CutPrefix(tp, strings.TrimRight(pp, "/")+"/")
 			if !ok {
@@ -1238,6 +1328,9 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 			// `tls/server.key`); a file path grant covers only that file. Inside the project (as spelled and where it
 			// leads) a dotfile is an ordinary file (`.github/workflows/ci.yml`): only Git metadata, a credential store or a
 			// secret name below the granted folder is refused (projectFolderGrantSecret).
+			if fileEditTools[tool] && protectedProjectPath(place.cwd, filepath.FromSlash(tp)) {
+				return false // an instruction, hook or auto-run file, or the Share2Us config: never by a grant
+			}
 			if tool != "WebFetch" {
 				// Where it leads: a link in the folder (`notes -> ~/.ssh/id_ed25519`) is its target, which must stay
 				// inside the resolved folder and pass the same checks.
@@ -1251,6 +1344,7 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 					return false
 				}
 				if lRel, rRel, inside := projectRels(place, filepath.FromSlash(tp), rt); inside {
+					// (A project inside a refused system folder: grantFolderRefused refused the grant above.)
 					return !projectFolderGrantSecret(lRel, rRel, below, rbelow)
 				}
 				for _, seg := range strings.Split(below, "/") {
@@ -1337,6 +1431,10 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 	}
 	pats := searchPatternWords(prog, all[at+1:])
 	for i, w := range all[at+1:] {
+		// A command that writes may not name a protected file (`cp x .claude/settings.json`, `tee CLAUDE.md`).
+		if !pats[i] && writesProtected(place, prog, gitSub, w) {
+			return false
+		}
 		for _, tok := range optionTokens(w) {
 			// A private path as an argument or an option's value (`cat ~/.ssh/id_rsa`, `grep --file=.env`); a search's
 			// pattern is not a path, so only the secret-path rules apply to it.
@@ -1430,8 +1528,9 @@ func privateWord(place grantPlace, w string, pattern bool) bool {
 				if pattern {
 					continue
 				}
-				// Inside the project a dotfile is an ordinary file (`git add .gitignore`); a secret-shaped one is not.
-				if rel != "." && projectSecretPath(rel) {
+				// Inside the project a dotfile is an ordinary file (`git add .gitignore`); a secret-shaped one is not, nor
+				// a file in a refused system folder the project sits in.
+				if rel != "." && projectSecretPath(rel) || systemFolderRefused(r, projectRoot(place)) {
 					return true
 				}
 				continue
@@ -1482,6 +1581,14 @@ func resolvedFrom(place grantPlace, p string) (string, bool) {
 }
 
 // relInProject: resolved path r as a path from the project's resolved root, when it is inside the project.
+// projectRoot: the bound project's root with its links followed (as relInProject compares it).
+func projectRoot(place grantPlace) string {
+	if r, err := filepath.EvalSymlinks(place.project); err == nil {
+		return r
+	}
+	return filepath.Clean(place.project)
+}
+
 // projectRels: a path's place in the project, as spelled (lex) and where it leads (r, resolved); inside is false
 // when either form is outside it. Inside the project a dotfile is an ordinary file (projectSecretPath).
 func projectRels(place grantPlace, lex, r string) (lRel, rRel string, inside bool) {
@@ -1518,8 +1625,30 @@ func projectFolderGrantSecret(lRel, rRel, below, rbelow string) bool {
 	return secretNames(strings.ToLower(filepath.ToSlash(below))) || secretNames(strings.ToLower(filepath.ToSlash(rbelow)))
 }
 
+// projectRootUsable: the bound project may use the in-project rules (where a dotfile is an ordinary file). A project
+// that is the disk, /home, a home folder or an ancestor of one (readPathTooBroad), or that holds Share2Us's own state,
+// is judged by the outside rules instead.
+func projectRootUsable(project string) bool {
+	if readPathTooBroad(project) != "" {
+		return false
+	}
+	forms := []string{filepath.Clean(project)}
+	if r, err := filepath.EvalSymlinks(project); err == nil {
+		forms = append(forms, r)
+	}
+	for _, f := range forms {
+		pf := strings.TrimRight(strings.ToLower(filepath.ToSlash(f)), "/")
+		for _, d := range share2usStateDirs() {
+			if d == pf || strings.HasPrefix(d, pf+"/") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func relInProject(place grantPlace, r string) (string, bool) {
-	if place.project == "" {
+	if place.project == "" || !projectRootUsable(place.project) {
 		return "", false
 	}
 	root, err := filepath.EvalSymlinks(place.project)

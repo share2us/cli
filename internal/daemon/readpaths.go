@@ -158,24 +158,64 @@ func sensitivePathBelow(p, granted string) bool {
 	slash := strings.ToLower(filepath.ToSlash(p))
 	// macOS: /etc, /var and /tmp live under /private; a resolved path is checked as the familiar one too.
 	trimmed := strings.TrimPrefix(slash, "/private")
-	within := func(c, prefix string) bool { return c == prefix || strings.HasPrefix(c, prefix+"/") }
 	// For a folder the owner granted, the name rules look only below it, and a system-folder rule applies only when
 	// the granted folder is not itself inside that system folder (`Edit /root/infra/` for an agent running as root).
-	gSlash, gTrim, below := "", "", ""
+	below := ""
 	if granted != "" {
-		gSlash = strings.ToLower(filepath.ToSlash(filepath.Clean(granted)))
-		gTrim = strings.TrimPrefix(gSlash, "/private")
+		gSlash := strings.ToLower(filepath.ToSlash(filepath.Clean(granted)))
+		gTrim := strings.TrimPrefix(gSlash, "/private")
 		if rest, ok := strings.CutPrefix(trimmed, strings.TrimRight(gTrim, "/")+"/"); ok {
 			below = rest
 		} else if rest, ok := strings.CutPrefix(slash, strings.TrimRight(gSlash, "/")+"/"); ok {
 			below = rest
 		} else {
-			gSlash, gTrim, granted = "", "", "" // not below the grant: judged whole
+			granted = "" // not below the grant: judged whole
 		}
 	}
-	// Only a home root lets a folder granted strictly below it use its files (`Edit /root/infra/` for an agent
-	// running as root); every other system folder (/proc, /run/secrets, /dev, Share2Us's state) stays refused even
-	// when the granted folder is inside it.
+	// The system folders (systemFolderRefused): only a home root lets a folder granted strictly below it use its files.
+	if systemFolderRefused(p, granted) {
+		return true
+	}
+	// Dotfiles and dot-folders hold shell history, tokens and app credentials (~/.config/gh, ~/.bash_history), in
+	// every user's home and in service users' homes elsewhere (/var/lib/jenkins/.config/gh): refused anywhere outside
+	// the project. The project's own dot-folders never reach here (readableBy allows the project first).
+	namePart := trimmed
+	if granted != "" {
+		namePart = below
+	}
+	for _, part := range strings.Split(namePart, "/") {
+		if dotSegment(part) {
+			return true
+		}
+	}
+	// A secret store (.ssh, .aws, .gnupg, gcloud, keyrings...) anywhere in the path, above or below the granted
+	// folder: no grant opens one (`Read ~/.ssh/` never reaches known_hosts or config).
+	for _, part := range strings.Split(trimmed, "/") {
+		if secretStoreDir(part) {
+			return true
+		}
+	}
+	return secretNames(namePart)
+}
+
+// systemFolderRefused: sensitivePathBelow's folder rules, which hold whatever the names: refusedPrefixes (a home root
+// only for a folder granted strictly below it), Share2Us's own state and macOS's ~/Library. Inside the project they
+// still apply, with the project root as the granted folder (a project under /root is its owner's; one under /proc
+// is not a place to read).
+func systemFolderRefused(p, granted string) bool {
+	slash := strings.ToLower(filepath.ToSlash(p))
+	trimmed := strings.TrimPrefix(slash, "/private")
+	within := func(c, prefix string) bool { return c == prefix || strings.HasPrefix(c, prefix+"/") }
+	gSlash, gTrim := "", ""
+	if granted != "" {
+		gSlash = strings.ToLower(filepath.ToSlash(filepath.Clean(granted)))
+		gTrim = strings.TrimPrefix(gSlash, "/private")
+		_, ok1 := strings.CutPrefix(trimmed, strings.TrimRight(gTrim, "/")+"/")
+		_, ok2 := strings.CutPrefix(slash, strings.TrimRight(gSlash, "/")+"/")
+		if !ok1 && !ok2 {
+			granted, gSlash, gTrim = "", "", "" // not below the grant: judged whole
+		}
+	}
 	refused := func(prefix string) bool {
 		if !within(slash, prefix) && !within(trimmed, prefix) {
 			return false
@@ -196,18 +236,6 @@ func sensitivePathBelow(p, granted string) bool {
 			return true
 		}
 	}
-	// Dotfiles and dot-folders hold shell history, tokens and app credentials (~/.config/gh, ~/.bash_history), in
-	// every user's home and in service users' homes elsewhere (/var/lib/jenkins/.config/gh): refused anywhere outside
-	// the project. The project's own dot-folders never reach here (readableBy allows the project first).
-	namePart := trimmed
-	if granted != "" {
-		namePart = below
-	}
-	for _, part := range strings.Split(namePart, "/") {
-		if dotSegment(part) {
-			return true
-		}
-	}
 	// Share2Us's own state (bindings, policies, keys, logs), not any folder that happens to be called share2us.
 	for _, d := range share2usStateDirs() {
 		if refused(d) {
@@ -223,14 +251,7 @@ func sensitivePathBelow(p, granted string) bool {
 			return true
 		}
 	}
-	// A secret store (.ssh, .aws, .gnupg, gcloud, keyrings...) anywhere in the path, above or below the granted
-	// folder: no grant opens one (`Read ~/.ssh/` never reaches known_hosts or config).
-	for _, part := range strings.Split(trimmed, "/") {
-		if secretStoreDir(part) {
-			return true
-		}
-	}
-	return secretNames(namePart)
+	return false
 }
 
 // secretNames: a lower-case, slash-separated path holds a secret-shaped name: a private key or token name
@@ -248,6 +269,12 @@ func secretNames(namePart string) bool {
 		}
 		if !last {
 			continue
+		}
+		// Round 26: direnv, MCP, Wrangler and Terraform files that hold tokens, and Claude's local settings.
+		if part == ".envrc" || part == ".mcp.json" || part == ".dev.vars" || strings.HasSuffix(part, ".tfvars") ||
+			strings.HasSuffix(part, ".tfvars.json") || strings.HasPrefix(part, "terraform.tfstate") ||
+			part == "settings.local.json" && i > 0 && parts[i-1] == ".claude" {
+			return true
 		}
 		if sensitiveFiles[part] || sensitiveDirs[part] || part == ".env" || strings.HasPrefix(part, ".env.") ||
 			strings.HasSuffix(part, ".key") || strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".p12") ||

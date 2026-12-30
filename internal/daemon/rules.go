@@ -41,22 +41,32 @@ type Policy struct {
 // "Write(...) is not matched by file permission checks ... Edit rules cover all
 // file-editing tools"). So these MUST be Edit(...) or the self-protection is a
 // no-op.
+//
+// The Edit globs are also matched against where a path leads (protectedProjectPath), so a link in the project to one
+// of these files is refused too. The portal mirrors this list.
 var selfProtection = []string{
 	"Edit(**/.s2u.rules)",
-	"Edit(**/.claude/settings.json)",
-	"Edit(**/.claude/settings.local.json)",
+	"Edit(**/.s2u/**)",
 	"Edit(**/.git)",
 	"Edit(**/.git/**)",
-	// Files that run code or change how the agent is run (a delivered prompt could plant a hook or command that
-	// runs in a later session of the owner, or rewrite the enforced policy): never editable, approved or not.
-	"Edit(**/.claude/hooks/**)",
-	"Edit(**/.claude/commands/**)",
-	"Edit(**/.claude/agents/**)",
+	// Files that run code, instruct an agent or change how it is run (a delivered prompt could plant a hook, command,
+	// skill or instruction that acts in a later session of the owner, or rewrite the enforced policy): never editable,
+	// approved or not. Reading them is governed by the secret rules only.
+	"Edit(**/.claude/**)",
+	"Edit(**/CLAUDE.md)",
+	"Edit(**/AGENTS.md)",
+	"Edit(**/GEMINI.md)",
 	"Edit(**/.mcp.json)",
 	"Edit(**/.config/share2us/**)",
 	// Codex reads hooks and config from a project's .codex directory, and headless Codex
 	// runs hooks without the trust review (codex_hook.go).
 	"Edit(**/.codex/**)",
+	"Edit(**/.gemini/**)",
+	"Edit(**/.cursor/**)",
+	"Edit(**/.vscode/tasks.json)",
+	"Edit(**/.vscode/settings.json)",
+	"Edit(**/.husky/**)",
+	"Edit(**/.github/workflows/**)",
 	// These read-looking Git commands may run core.fsmonitor. Keep privileged
 	// Git operations available; only the unsafe unattended read exceptions go.
 	"Bash(git status:*)",

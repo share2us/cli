@@ -35,7 +35,8 @@ func TestSelfProtectionHoldsForEveryPathSpelling(t *testing.T) {
 			t.Errorf("not protected: %s", p)
 		}
 	}
-	for _, p := range []string{dir + "/src/app.go", dir + "/.claude/settings.jsonx", dir + "/CLAUDE.md", dir + "/claude/settings.json"} {
+	// Round 26: CLAUDE.md and all of .claude/ are protected now; a look-alike outside them is not.
+	for _, p := range []string{dir + "/src/app.go", dir + "/.claudex/settings.json", dir + "/CLAUDE.md.txt", dir + "/claude/settings.json"} {
 		if SelfProtected(dir, "Edit", map[string]any{"file_path": p}) {
 			t.Errorf("wrongly protected: %s", p)
 		}
@@ -1833,7 +1834,7 @@ func TestPathGrantsInsideTheProjectRound25(t *testing.T) {
 		{"Read", "Read " + project + "/", "Read " + in(".github/workflows/ci.yml")},
 		{"Read", "Read " + project + "/", "Read " + in(".gitignore")},
 		{"Read", "Read " + in("docs") + "/", "Read " + in("docs/.vitepress/config.ts")},
-		{"Edit", "Edit " + project + "/", "Edit " + in(".github/workflows/ci.yml")},
+		{"Edit", "Edit " + project + "/", "Edit " + in(".github/dependabot.yml")}, // round 26: workflows are protected
 		{"Read", "Read " + project + "/", "Read " + toCI},
 		{"Read", "Read " + toCI, "Read " + toCI},
 		// Secret names are judged below the granted folder only: the owner named `secrets/` themselves.
@@ -1869,5 +1870,171 @@ func TestPathGrantsInsideTheProjectRound25(t *testing.T) {
 	}
 	if grantPrefixCovers(place, "Read", "Read "+o, "Read "+o) || grantPrefixCovers(place, "Read", "Read "+outside+"/", "Read "+o) {
 		t.Error("a link outside the project to a dotfile is covered")
+	}
+}
+
+// Review round 26.
+func TestRoundTwentySix(t *testing.T) {
+	cfg := t.TempDir()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return cfg, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	project := t.TempDir()
+	place := grantPlace{project: project, cwd: project}
+	in := func(rel string) string { return filepath.Join(project, rel) }
+	for _, d := range []string{".claude", ".github/workflows", "src"} {
+		if err := os.MkdirAll(in(d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notes := in("notes")
+	if err := os.Symlink(in(".claude/settings.json"), notes); err != nil {
+		t.Skip(err)
+	}
+	// A link to a protected file that exists (the dangling one above is also refused because it cannot be resolved).
+	if err := os.WriteFile(in("CLAUDE.md"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(in("CLAUDE.md"), in("guide")); err != nil {
+		t.Fatal(err)
+	}
+	// A plain-named folder that is .claude: a path through it is a protected file.
+	if err := os.Symlink(in(".claude"), in("cfgdir")); err != nil {
+		t.Fatal(err)
+	}
+	edit := func(p string) map[string]any {
+		return map[string]any{"file_path": p, "old_string": "a", "new_string": "b"}
+	}
+
+	// 2. Instruction and auto-run files are never edited, whatever the grant.
+	protected := []string{"CLAUDE.md", "sub/AGENTS.md", "GEMINI.md", ".claude/skills/x/SKILL.md", ".claude/rules/a.md",
+		".claude/commands/c.md", ".claude/agents/a.md", ".claude/hooks/h.sh", ".claude/settings.json",
+		".claude/settings.local.json", ".s2u/x", ".s2u.rules", ".mcp.json", ".codex/config.toml", ".gemini/settings.json",
+		".cursor/rules/a.mdc", ".vscode/tasks.json", ".vscode/settings.json", ".husky/pre-commit", ".git/hooks/pre-push",
+		".github/workflows/ci.yml", "notes", "guide", "cfgdir/settings.json"}
+	for _, rel := range protected {
+		if !SelfProtected(project, "Edit", edit(in(rel))) {
+			t.Errorf("an edit of %s is not self-protected", rel)
+		}
+		if deny, _ := HookDecision(project, "Edit", edit(in(rel)), false); !deny {
+			t.Errorf("a delivered edit of %s is allowed", rel)
+		}
+		text := ActionText("Edit", edit(in(rel)))
+		if grantPrefixCovers(place, "Edit", "Edit "+project+"/", text) || grantPrefixCovers(place, "Edit", text, text) {
+			t.Errorf("an edit grant covers %s", rel)
+		}
+	}
+	for _, rel := range []string{"src/a.go", ".github/dependabot.yml", ".vscode/launch.json", "docs/CLAUDE.txt"} {
+		if SelfProtected(project, "Edit", edit(in(rel))) {
+			t.Errorf("an edit of %s is self-protected", rel)
+		}
+	}
+	// Reads of them stay governed by the secret rules.
+	for _, rel := range []string{"CLAUDE.md", ".github/workflows/ci.yml", ".claude/commands/c.md"} {
+		if !grantPrefixCovers(place, "Read", "Read "+project+"/", "Read "+in(rel)) {
+			t.Errorf("Read %s/ does not cover %s", project, rel)
+		}
+		if !grantPrefixCovers(place, "Bash", "cat ", "cat "+rel) {
+			t.Errorf("`cat ` does not cover reading %s", rel)
+		}
+	}
+	// 1. A shell grant cannot write one either, by name, as a folder it writes into, or through a link.
+	for _, c := range []struct{ pattern, text string }{
+		{"cp ", "cp x .claude/settings.json"}, {"cp ", "cp x .claude/hooks/x"}, {"cp ", "cp -r x .claude"},
+		{"mv ", "mv a .github/workflows"}, {"tee ", "tee .claude/hooks/x"}, {"ln -sf ", "ln -sf /tmp/x .claude/settings.json"},
+		{"cp ", "cp x CLAUDE.md"}, {"cp ", "cp x notes"}, {"cp ", "cp x guide"}, {"cp ", "cp x cfgdir/settings.json"}, {"cp ", "cp --target-directory=.husky x"}, {"sed -i ", "sed -i s/a/b/ AGENTS.md"},
+	} {
+		if grantPrefixCovers(place, "Bash", c.pattern, c.text) || grantPrefixCovers(place, "Bash", c.text, c.text) {
+			t.Errorf("%q (or the exact grant) covers %q", c.pattern, c.text)
+		}
+	}
+	for _, c := range []struct{ pattern, text string }{
+		{"cp ", "cp a.txt b.txt"}, {"git log ", "git log .github/workflows"}, {"grep ", "grep -n x .claude/commands/c.md"},
+		{"head ", "head -n 3 CLAUDE.md"},
+	} {
+		if !grantPrefixCovers(place, "Bash", c.pattern, c.text) {
+			t.Errorf("%q does not cover %q", c.pattern, c.text)
+		}
+	}
+	// 4. More secret names, inside the project too.
+	for _, rel := range []string{".envrc", ".dev.vars", "prod.tfvars", "x.tfvars.json", "terraform.tfstate",
+		"terraform.tfstate.backup", ".mcp.json", ".claude/settings.local.json", ".netrc", ".npmrc", ".pypirc"} {
+		if grantPrefixCovers(place, "Bash", "cat ", "cat "+rel) {
+			t.Errorf("`cat ` covers %s", rel)
+		}
+		if grantPrefixCovers(place, "Read", "Read "+project+"/", "Read "+in(rel)) {
+			t.Errorf("Read %s/ covers %s", project, rel)
+		}
+	}
+}
+
+// Review round 26, 3: a project that is a home folder, holds one or holds the Share2Us config is not a project for the
+// in-project rules; a project inside a refused system folder keeps that folder's rule.
+func TestRoundTwentySixProjectPlace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	// Share2Us's state elsewhere, so only the home-folder rule can tell a home from a project.
+	state := t.TempDir()
+	for _, env := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"} {
+		t.Setenv(env, filepath.Join(state, env))
+	}
+	cfgBase := filepath.Join(state, "cfg")
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return cfgBase, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	for _, project := range []string{home, filepath.Dir(home)} {
+		place := grantPlace{project: project, cwd: project}
+		rel, _ := filepath.Rel(project, filepath.Join(home, ".bashrc"))
+		if grantPrefixCovers(place, "Bash", "cat ", "cat "+rel) {
+			t.Errorf("project %s: `cat ` covers %s", project, rel)
+		}
+		if grantPrefixCovers(place, "Read", "Read "+project+"/", "Read "+filepath.Join(home, ".bashrc")) {
+			t.Errorf("project %s: a Read grant covers .bashrc", project)
+		}
+	}
+	// A project holding the config folder (not a home): the config stays refused.
+	holder := t.TempDir()
+	userConfigDir = func() (string, error) { return filepath.Join(holder, "cfg"), nil }
+	hp := grantPlace{project: holder, cwd: holder}
+	if grantPrefixCovers(hp, "Bash", "cat ", "cat cfg/share2us/bindings.json") {
+		t.Error("`cat ` covers the Share2Us config inside a project that holds it")
+	}
+	// A project that is a config root holding Share2Us's state (`~/.config`): the outside rules judge all of it.
+	cfgRoot := filepath.Join(t.TempDir(), ".config")
+	userConfigDir = func() (string, error) { return cfgRoot, nil }
+	if err := os.MkdirAll(filepath.Join(cfgRoot, "gh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if grantPrefixCovers(grantPlace{project: cfgRoot, cwd: cfgRoot}, "Bash", "cat ", "cat gh/hosts.yml") {
+		t.Error("`cat ` covers another app's config in a project that is a config folder")
+	}
+	userConfigDir = func() (string, error) { return cfgBase, nil }
+	// A project inside a refused system folder: its files stay refused; under a home root they are its own.
+	sys, root := t.TempDir(), t.TempDir()
+	oldP, oldH := refusedPrefixes, homeRootPrefixes
+	refusedPrefixes = append(append([]string{}, oldP...), sys, root)
+	homeRootPrefixes = append(append([]string{}, oldH...), root)
+	t.Cleanup(func() { refusedPrefixes, homeRootPrefixes = oldP, oldH })
+	for _, c := range []struct {
+		project string
+		want    bool
+	}{{filepath.Join(sys, "proj"), false}, {filepath.Join(root, "proj"), true}} {
+		if err := os.MkdirAll(filepath.Join(c.project, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(c.project, "src", "a.txt"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(c.project, "src", "a.txt"), filepath.Join(c.project, "l")); err != nil {
+			t.Fatal(err)
+		}
+		place := grantPlace{project: c.project, cwd: c.project}
+		if got := grantPrefixCovers(place, "Bash", "cat ", "cat src/a.txt"); got != c.want {
+			t.Errorf("project %s: `cat src/a.txt` covered %v, want %v", c.project, got, c.want)
+		}
+		l := "Read " + filepath.Join(c.project, "l")
+		if got := grantPrefixCovers(place, "Read", l, l); got != c.want {
+			t.Errorf("project %s: the exact grant %q covered %v, want %v", c.project, l, got, c.want)
+		}
 	}
 }

@@ -118,6 +118,9 @@ func hookDecision(cwd, dir string, remote bool, tool string, input map[string]an
 			if !insideDir(cwd, path) {
 				return true, "Share2Us: a delivered prompt may edit files only inside this project (" + cwd + ")."
 			}
+			if protectedProjectPath(cwd, path) {
+				return true, "Share2Us: a delivered prompt may not edit agent instructions, hooks, auto-run files or Share2Us's settings."
+			}
 			if insideGitMetadata(cwd, path) {
 				return true, "Share2Us: a delivered prompt may not edit Git metadata, which can change what allowed Git commands execute."
 			}
