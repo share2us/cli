@@ -1116,7 +1116,10 @@ func exactPathStays(place grantPlace, p string) bool {
 	if rt == lex {
 		return true
 	}
-	if sensitiveReadPath(rt) && !sensitiveReadPath(lex) {
+	// A link must not make a secret of a plain path. Inside the project (where a dotfile is not a secret) the target is
+	// judged below, whatever the link is called.
+	_, rRel, inside := projectRels(place, lex, rt)
+	if !inside && sensitiveReadPath(rt) && !sensitiveReadPath(lex) {
 		return false
 	}
 	rDir, err := resolvedOrParent(filepath.Dir(lex))
@@ -1153,6 +1156,10 @@ func exactPathStays(place grantPlace, p string) bool {
 	rel, err := filepath.Rel(rDir, rt)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return false
+	}
+	// Inside the project (as spelled and where it leads) only a secret-shaped target is refused, not a dotfile.
+	if inside {
+		return !projectSecretPath(rRel)
 	}
 	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
 		if dotSegment(seg) || privateName(strings.ToLower(seg)) {
@@ -1228,19 +1235,12 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 				return false
 			}
 			// A folder grant never reaches a dotfile, dot-folder or secret-shaped name below it (`.env`, `.git/config`,
-			// `tls/server.key`); a file path grant covers only that file.
+			// `tls/server.key`); a file path grant covers only that file. Inside the project (as spelled and where it
+			// leads) a dotfile is an ordinary file (`.github/workflows/ci.yml`): only Git metadata, a credential store or a
+			// secret name below the granted folder is refused (projectFolderGrantSecret).
 			if tool != "WebFetch" {
-				for _, seg := range strings.Split(below, "/") {
-					if dotSegment(seg) || privateName(strings.ToLower(seg)) {
-						return false
-					}
-				}
-				// ...nor a path a read folder refuses (`Read /etc/` never reaches /etc/ssh/ssh_host_ed25519_key).
-				if sensitivePathBelow(filepath.FromSlash(tp), filepath.FromSlash(pp)) {
-					return false
-				}
-				// The same for where it leads: a link in the folder (`notes -> ~/.ssh/id_ed25519`) is its target, which
-				// must stay inside the resolved folder and pass the same checks.
+				// Where it leads: a link in the folder (`notes -> ~/.ssh/id_ed25519`) is its target, which must stay
+				// inside the resolved folder and pass the same checks.
 				rt, err1 := resolvedOrParent(filepath.FromSlash(tp))
 				rp, err2 := resolvedOrParent(filepath.FromSlash(pp))
 				if err1 != nil || err2 != nil {
@@ -1248,6 +1248,18 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 				}
 				rbelow, err := filepath.Rel(rp, rt)
 				if err != nil || rbelow == ".." || strings.HasPrefix(rbelow, ".."+string(filepath.Separator)) || filepath.IsAbs(rbelow) {
+					return false
+				}
+				if lRel, rRel, inside := projectRels(place, filepath.FromSlash(tp), rt); inside {
+					return !projectFolderGrantSecret(lRel, rRel, below, rbelow)
+				}
+				for _, seg := range strings.Split(below, "/") {
+					if dotSegment(seg) || privateName(strings.ToLower(seg)) {
+						return false
+					}
+				}
+				// ...nor a path a read folder refuses (`Read /etc/` never reaches /etc/ssh/ssh_host_ed25519_key).
+				if sensitivePathBelow(filepath.FromSlash(tp), filepath.FromSlash(pp)) {
 					return false
 				}
 				for _, seg := range strings.Split(filepath.ToSlash(rbelow), "/") {
@@ -1470,6 +1482,42 @@ func resolvedFrom(place grantPlace, p string) (string, bool) {
 }
 
 // relInProject: resolved path r as a path from the project's resolved root, when it is inside the project.
+// projectRels: a path's place in the project, as spelled (lex) and where it leads (r, resolved); inside is false
+// when either form is outside it. Inside the project a dotfile is an ordinary file (projectSecretPath).
+func projectRels(place grantPlace, lex, r string) (lRel, rRel string, inside bool) {
+	rRel, ok := relInProject(place, r)
+	if !ok {
+		return "", "", false
+	}
+	roots := []string{filepath.Clean(place.project)}
+	if root, err := filepath.EvalSymlinks(place.project); err == nil {
+		roots = append(roots, root)
+	}
+	for _, root := range roots {
+		lRel, err := filepath.Rel(root, filepath.Clean(lex))
+		if err != nil || lRel == ".." || strings.HasPrefix(lRel, ".."+string(filepath.Separator)) || filepath.IsAbs(lRel) {
+			continue
+		}
+		return lRel, rRel, true
+	}
+	return "", "", false
+}
+
+// projectFolderGrantSecret: a path-tool folder grant inside the project reaches a path (lRel, rRel from the project
+// root; below and rbelow from the granted folder, as spelled and resolved) only when no form is Git metadata or in a
+// credential store, anywhere in the path, and no secret name lies below the granted folder (secretNames): the owner
+// who granted `src/secrets/` named that folder.
+func projectFolderGrantSecret(lRel, rRel, below, rbelow string) bool {
+	for _, rel := range []string{lRel, rRel} {
+		for _, part := range strings.Split(strings.ToLower(filepath.ToSlash(rel)), "/") {
+			if gitMetadataSegment(part) || secretStoreDir(part) {
+				return true
+			}
+		}
+	}
+	return secretNames(strings.ToLower(filepath.ToSlash(below))) || secretNames(strings.ToLower(filepath.ToSlash(rbelow)))
+}
+
 func relInProject(place grantPlace, r string) (string, bool) {
 	if place.project == "" {
 		return "", false

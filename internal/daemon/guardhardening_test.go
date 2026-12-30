@@ -1798,3 +1798,76 @@ func TestEveryCredentialStoreIsASensitiveDir(t *testing.T) {
 		}
 	}
 }
+
+// Review round 25: path-tool folder grants and a link's target follow the same in-project rule as shell words:
+// inside the project only a secret-shaped path is refused; outside it every dotfile still is.
+func TestPathGrantsInsideTheProjectRound25(t *testing.T) {
+	project, outside := t.TempDir(), t.TempDir()
+	place := grantPlace{project: project, cwd: project}
+	for _, d := range []string{".github", "docs"} {
+		if err := os.MkdirAll(filepath.Join(project, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{filepath.Join(project, ".github", "ci.yml"), filepath.Join(project, ".env"), filepath.Join(outside, ".x")} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(name, target string) string {
+		p := filepath.Join(project, name)
+		if err := os.Symlink(target, p); err != nil {
+			t.Skip(err)
+		}
+		return p
+	}
+	toCI := link("notes", filepath.Join(project, ".github", "ci.yml"))
+	toEnv := link("plain", filepath.Join(project, ".env"))
+	keyToDocs := link("server.key", filepath.Join(project, "docs"))
+	if err := os.MkdirAll(filepath.Join(project, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keys := link("keys", filepath.Join(project, ".ssh")) // a plain-named folder that is a credential store
+	in := func(rel string) string { return filepath.Join(project, rel) }
+	for _, c := range []struct{ tool, pattern, text string }{
+		{"Read", "Read " + project + "/", "Read " + in(".github/workflows/ci.yml")},
+		{"Read", "Read " + project + "/", "Read " + in(".gitignore")},
+		{"Read", "Read " + in("docs") + "/", "Read " + in("docs/.vitepress/config.ts")},
+		{"Edit", "Edit " + project + "/", "Edit " + in(".github/workflows/ci.yml")},
+		{"Read", "Read " + project + "/", "Read " + toCI},
+		{"Read", "Read " + toCI, "Read " + toCI},
+		// Secret names are judged below the granted folder only: the owner named `secrets/` themselves.
+		{"Read", "Read " + in("src/secrets") + "/", "Read " + in("src/secrets/a.txt")},
+		{"Read", "Read " + in("credentials") + "/", "Read " + in("credentials/b.txt")},
+	} {
+		if !grantPrefixCovers(place, c.tool, c.pattern, c.text) {
+			t.Errorf("%q does not cover %q", c.pattern, c.text)
+		}
+	}
+	for _, c := range []struct{ tool, pattern, text string }{
+		{"Read", "Read " + project + "/", "Read " + in(".env")}, {"Read", "Read " + project + "/", "Read " + in(".git/config")},
+		{"Read", "Read " + project + "/", "Read " + in(".ssh/x")}, {"Read", "Read " + project + "/", "Read " + in("secrets/x")},
+		{"Read", "Read " + project + "/", "Read " + in("deploy/server.key")}, {"Edit", "Edit " + project + "/", "Edit " + in(".git/hooks/pre-commit")},
+		{"Read", "Read " + project + "/", "Read " + toEnv}, {"Read", "Read " + toEnv, "Read " + toEnv},
+		{"Read", "Read " + project + "/", "Read " + filepath.Join(keyToDocs, "a")},
+		// Git metadata and credential stores, on the whole path: a grant on them covers nothing.
+		{"Read", "Read " + in(".git") + "/", "Read " + in(".git/config")}, {"Read", "Read " + in(".git") + "/", "Read " + in(".git/HEAD")},
+		{"Read", "Read " + in(".ssh") + "/", "Read " + in(".ssh/config")}, {"Read", "Read " + in("x/.aws") + "/", "Read " + in("x/.aws/y")},
+		{"Read", "Read " + project + "/", "Read " + in(".ssh/config")}, {"Read", "Read " + keys + "/", "Read " + filepath.Join(keys, "config")}, {"Read", "Read " + in("src") + "/", "Read " + in("src/secrets/a.txt")},
+		{"Read", "Read " + outside + "/", "Read " + filepath.Join(outside, ".x")},
+		{"Read", "Read " + outside + "/", "Read " + filepath.Join(outside, ".config", "y")},
+		{"Read", "Read /etc/", "Read /etc/.hidden"},
+	} {
+		if grantPrefixCovers(place, c.tool, c.pattern, c.text) {
+			t.Errorf("%q covered %q", c.pattern, c.text)
+		}
+	}
+	// A link outside the project to a dotfile beside it keeps the dot rule.
+	o := filepath.Join(outside, "o")
+	if err := os.Symlink(filepath.Join(outside, ".x"), o); err != nil {
+		t.Fatal(err)
+	}
+	if grantPrefixCovers(place, "Read", "Read "+o, "Read "+o) || grantPrefixCovers(place, "Read", "Read "+outside+"/", "Read "+o) {
+		t.Error("a link outside the project to a dotfile is covered")
+	}
+}
