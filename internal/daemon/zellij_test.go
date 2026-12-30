@@ -40,6 +40,8 @@ type fakeZellij struct {
 	late      string
 	// onPasteErr runs (unlocked) when a paste reports an error.
 	onPasteErr func()
+	// onDump runs (locked) before each live read: a test can change what Claude's input shows.
+	onDump func()
 	// sessionsErr makes list-sessions fail (zellij busy); onScroll runs (locked) on ScrollToBottom.
 	sessionsErr error
 	onScroll    func()
@@ -101,6 +103,9 @@ func (f *fakeZellij) Dump(context.Context, string, string) (string, error) {
 	if f.live != nil {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.onDump != nil {
+			f.onDump()
+		}
 		if f.late != "" {
 			if f.pasteLate--; f.pasteLate < 0 {
 				f.live.text += folded(f.late)

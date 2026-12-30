@@ -183,7 +183,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		return resolveZellijPaneWith(ctx, z, binding, session, processPane)
 	}
 	d := &leaseDelivery{req: req, client: client, logf: deps.logf, shown: shown, waited: waited,
-		deadline: requestDeadline(req), strict: strict}
+		deadline: requestDeadline(req), strict: strict, project: binding.Project}
 	if reserved {
 		var once sync.Once
 		d.refund = func() { once.Do(func() { rt.refundTypedDelivery(req.TargetSessionID) }) }

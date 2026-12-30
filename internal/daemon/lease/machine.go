@@ -22,8 +22,13 @@ const (
 	MaxEndedIDs = 1024
 )
 
-// PasteTimeout: an in-flight paste with no PasteResult this long counts as unconfirmed.
-const PasteTimeout = 30 * time.Second
+// PasteTimeout: an in-flight paste with no PasteResult this long after the caller started it (PasteStarted) counts
+// as unconfirmed. PasteQueueTimeout bounds a Paste the caller never started (it waits behind other windows' pastes
+// on the caller's one worker, each bounded inside PasteTimeout): only a lost effect gets that far.
+const (
+	PasteTimeout      = 30 * time.Second
+	PasteQueueTimeout = 10 * time.Minute
+)
 
 // PasteRetryAfter: a paste the caller could not start (PasteSkipped) waits this long before it is pumped again.
 const PasteRetryAfter = 2 * time.Second
@@ -58,9 +63,10 @@ type Delivery struct {
 	Agent                    Agent
 	PID                      int
 	ProcStart                int64
-	Busy                     bool // the screen shows a running turn
-	Dialog                   bool // a dialog shows: the paste waits (Force send skips this)
-	Strict                   bool // the read-only guard applies (persisted with the lease)
+	Busy                     bool   // the screen shows a running turn
+	Dialog                   bool   // a dialog shows: the paste waits (Force send skips this)
+	Strict                   bool   // the read-only guard applies (persisted with the lease)
+	Project                  string // the project the session was bound to (persisted; checks a late follow-up)
 }
 
 // window is the per-window runtime view. None of it is persisted: a restored window starts with no running turn
@@ -95,6 +101,9 @@ type Manager struct {
 	ended      map[string]time.Time
 	endedOrder []string
 }
+
+// SetClock replaces the Manager's clock (tests drive the wiring's machine with a fake one).
+func (m *Manager) SetClock(now func() time.Time) { m.now = now }
 
 // NewManager returns an empty Manager using now as its clock.
 func NewManager(now func() time.Time) *Manager {
@@ -272,6 +281,7 @@ func stamp(l *Lease, s SendStatus) SendStatus {
 	s.Request = l.Request
 	s.Session, s.Window = l.Session, l.Window
 	s.PasteSent, s.Reminded = l.PasteSent, l.Reminded
+	s.Entered = l.Entered
 	return s
 }
 
@@ -371,6 +381,7 @@ func (m *Manager) pump(win string, effs []Effect) []Effect {
 		l.PasteSent = true
 		l.PasteInFlight = true
 		l.pastedAt = m.now()
+		l.started = false
 		// Owned is possible only for a paste into an idle window: no turn running and no other open lease.
 		l.eligible = w.turn == "" && !w.busy && len(open) == 1
 		w.lastActivity = m.now()
@@ -444,6 +455,7 @@ func (m *Manager) Deliver(d Delivery) []Effect {
 	l := &Lease{
 		Request: d.Request, Session: d.Session, Window: d.Window, Agent: d.Agent,
 		PID: d.PID, ProcStart: d.ProcStart, State: Pending, Opened: m.now(), Seq: m.seq, Strict: d.Strict,
+		Project: d.Project,
 	}
 	if l.Agent == "" {
 		l.Agent = Claude
@@ -472,13 +484,39 @@ func (m *Manager) Screen(win string, busy, dialog bool) []Effect {
 func (m *Manager) pasteTimeouts(win string) []Effect {
 	var effs []Effect
 	for _, l := range m.ordered() {
-		if l.Window == win && l.PasteInFlight && m.now().Sub(l.pastedAt) >= PasteTimeout {
+		limit := PasteQueueTimeout
+		if l.started {
+			limit = PasteTimeout
+		}
+		if l.Window == win && l.PasteInFlight && m.now().Sub(l.pastedAt) >= limit {
 			m.holdPumps++
 			effs = append(effs, m.PasteResult(l.Request, false)...)
 			m.holdPumps--
 		}
 	}
 	return effs
+}
+
+// PasteStarted: the caller started the paste with generation gen (it may have waited behind other pastes). The
+// PasteTimeout clock runs from now. A stale generation, or a paste no longer in flight, changes nothing.
+func (m *Manager) PasteStarted(req string, gen uint64) []Effect {
+	l, ok := m.leases[req]
+	if !ok || !l.PasteInFlight || l.PasteGen != gen {
+		return nil
+	}
+	l.pastedAt = m.now()
+	l.started = true
+	return nil
+}
+
+// MarkEntered records whether Enter was pressed on the lease's task (persisted with the lease).
+func (m *Manager) MarkEntered(req string, entered bool) {
+	if l, ok := m.leases[req]; ok {
+		l.Entered = EnterNo
+		if entered {
+			l.Entered = EnterYes
+		}
+	}
 }
 
 // PasteResult: rows 3 and 4.

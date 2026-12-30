@@ -34,6 +34,16 @@ const (
 	Ended State = "ended"
 )
 
+// EnterState says whether Enter was pressed on a lease's typed task, as far as the caller knows. Persisted, so a
+// restart still tells "not submitted" from "submitted" and from "unknown".
+type EnterState string
+
+const (
+	EnterUnknown EnterState = ""    // never recorded (a paste a crash or a timeout cut off): say nothing either way
+	EnterNo      EnterState = "no"  // the text was not submitted (cancelled before Enter, or never shown)
+	EnterYes     EnterState = "yes" // Enter was pressed on the confirmed text
+)
+
 // Agent is the kind of session the lease was delivered into.
 type Agent string
 
@@ -99,16 +109,21 @@ type Lease struct {
 	Detached bool `json:"detached,omitempty"`
 	// RemindFrom: the state a reminded lease came from, so a reminder that could not be typed (ReminderFailed)
 	// puts it back.
-	RemindFrom    State     `json:"remind_from,omitempty"`
-	PasteSent     bool      `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
-	PasteInFlight bool      `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
-	PasteGen      uint64    `json:"-"`                         // counts the Paste effects emitted (runtime only)
-	Opened        time.Time `json:"opened"`
-	EndedAt       time.Time `json:"ended_at,omitempty"`
-	Seq           uint64    `json:"seq"`
+	RemindFrom    State  `json:"remind_from,omitempty"`
+	PasteSent     bool   `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
+	PasteInFlight bool   `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
+	PasteGen      uint64 `json:"-"`                         // counts the Paste effects emitted (runtime only)
+	// Entered: whether Enter was pressed on the task (MarkEntered). Project: the project the window's session was
+	// bound to when the task was delivered (a late follow-up from a resumed process must come from the same one).
+	Entered EnterState `json:"entered,omitempty"`
+	Project string     `json:"project,omitempty"`
+	Opened  time.Time  `json:"opened"`
+	EndedAt time.Time  `json:"ended_at,omitempty"`
+	Seq     uint64     `json:"seq"`
 
 	// Runtime only (not persisted; a restore starts these from zero).
-	pastedAt    time.Time
+	pastedAt    time.Time // when the Paste was emitted, then when the caller started it (PasteStarted)
+	started     bool      // the caller started the in-flight paste: PasteTimeout runs from pastedAt only then
 	eligible    bool      // pasted into an idle window with no other open lease: may become owned
 	candidate   string    // new prompt id seen before PasteResult confirmed the paste
 	candStopped bool      // the candidate's Stop also came before PasteResult (applied when it becomes owned)
@@ -143,6 +158,7 @@ type SendStatus struct {
 	// The lease as it was when the status was created (stamp): its caller may run after the lease is pruned.
 	Session, Window     string
 	PasteSent, Reminded bool
+	Entered             EnterState
 }
 
 // Paste types the delivered task into the window (Enter included). Emitted at most once per request, except after

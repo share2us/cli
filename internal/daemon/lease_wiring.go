@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	clicore "github.com/share2us/cli-core"
@@ -94,8 +96,12 @@ type leaseDelivery struct {
 	// later than the delivery that checked the window, so it re-checks the window first and types only into an
 	// empty input (no draft is set aside then).
 	paste func(ctx context.Context, deferred bool) pasteOutcome
-	// entered: Share2Us pressed Enter on the task (the request was claimed "running").
+	// entered: Share2Us pressed Enter on the task (the request was claimed "running"). Also recorded on the lease
+	// (Entered), which survives a restart.
 	entered bool
+	// project: the project the session was bound to (recorded on the lease: a late follow-up from a resumed process
+	// of the session must come from the same binding).
+	project string
 	// refund gives back the hourly typed-delivery slot this delivery reserved (nil when it took none). Called when
 	// the lease ends without its text ever being typed.
 	refund func()
@@ -125,8 +131,11 @@ type typedLeases struct {
 	goneAt    map[string]time.Time // request -> when its lease was first seen gone from the machine (forgetGone)
 
 	// The machine is saved off the reply path: saveLocked marks it dirty and wakes the saver, which writes the
-	// newest snapshot (coalesced). saveNow writes it at once (flush, shutdown).
+	// newest snapshot (coalesced). saveNow writes it at once (flush, shutdown, and around a paste: saveSync).
+	// savedFP is the fingerprint of the last snapshot marked for saving: an event that changed nothing on disk (an
+	// idle sweep) writes nothing.
 	dirty   bool
+	savedFP [sha256.Size]byte
 	saveCh  chan struct{}
 	saveMu  sync.Mutex
 	evq     []func() // hook events, applied in order by one worker after the daemon has replied
@@ -229,12 +238,22 @@ func (t *typedLeases) fire(ev func(*lease.Manager) []lease.Effect) {
 	t.enqueue(t.apply(ev)...)
 }
 
-// saveLocked marks the machine changed and wakes the saver. The write itself is off the caller's path (a hook's
-// reply must not wait for a disk sync); the guard's fail-closed part, the markers, is written synchronously.
+// saveLocked marks the machine changed, when what Save writes changed, and wakes the saver. The write itself is off
+// the caller's path (a hook's reply must not wait for a disk sync); the guard's fail-closed part, the markers, is
+// written synchronously, and so is the machine around a paste (saveSync).
+//
+// Change is told by a fingerprint of the snapshot, not a version counter: a counter needs every mutation in the
+// machine to bump it, and one missed would leave a change off the disk; the fingerprint also sees changes that come
+// with time alone (an ended id ageing out, a late follow-up no longer kept).
 func (t *typedLeases) saveLocked() {
 	if t.path == "" {
 		return
 	}
+	fp := t.snapshotFP()
+	if !t.dirty && fp == t.savedFP {
+		return // nothing Save writes changed (a failed write stays dirty and is tried again)
+	}
+	t.savedFP = fp
 	t.dirty = true
 	select {
 	case t.saveCh <- struct{}{}:
@@ -242,10 +261,32 @@ func (t *typedLeases) saveLocked() {
 	}
 }
 
+// snapshotFP fingerprints what Save writes. Called under mu.
+func (t *typedLeases) snapshotFP() [sha256.Size]byte {
+	data, err := json.Marshal(t.m.Snapshot())
+	if err != nil {
+		return [sha256.Size]byte{} // cannot happen for these plain types
+	}
+	return sha256.Sum256(data)
+}
+
+// leaseAsyncSaves: the saver writes in the background (tests turn it off to stand for a daemon killed before its
+// background save ran; only the synchronous saves then reach the disk).
+var leaseAsyncSaves atomic.Bool
+
+func init() { leaseAsyncSaves.Store(true) }
+
+// saveSync writes the machine now, synced, when it changed. Called without mu, right before a paste runs (its lease
+// is on disk as handed to Paste, so a crash mid-paste restores it as typed and unverified and it is never typed
+// again) and right after its PasteResult (so a restart knows how the paste ended and whether Enter was pressed).
+func (t *typedLeases) saveSync() { t.saveNow() }
+
 // saver writes the machine whenever it changed (coalesced: one write for a burst of events).
 func (t *typedLeases) saver() {
 	for range t.saveCh {
-		t.saveNow()
+		if leaseAsyncSaves.Load() {
+			t.saveNow()
+		}
 	}
 }
 
@@ -548,7 +589,7 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 			return append(m.Screen(win, busy, false), m.Attach(d.req.ID)...)
 		}
 		return m.Deliver(lease.Delivery{Request: d.req.ID, Session: session, Window: win, Agent: lease.Claude,
-			PID: pid, ProcStart: start, Busy: busy, Strict: d.strict || t.strict})
+			PID: pid, ProcStart: start, Busy: busy, Strict: d.strict || t.strict, Project: d.project})
 	})
 	if _, ok := t.m.Get(d.req.ID); !ok {
 		// Ended recently (the machine never types an ended request again): no lease, so no marker either.
@@ -569,8 +610,12 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 	}
 	if mine {
 		t.pasting[session] = d.req.ID
+		if l, ok := t.m.Get(d.req.ID); ok {
+			t.m.PasteStarted(d.req.ID, l.PasteGen) // runs now: PasteTimeout counts from here
+		}
 	}
 	t.mu.Unlock()
+	t.saveSync() // the new lease is on disk before any of its text can land
 	t.enqueue(rest...)
 	if !mine {
 		return deliverQueued
@@ -607,9 +652,13 @@ func (t *typedLeases) pasteDone(req, session string, out pasteOutcome) {
 		if out == pasteCancelled {
 			effs = append(effs, m.Cancel(req)...)
 		}
+		if out == pasteConfirmed || out == pasteUnconfirmed || out == pasteCancelled {
+			m.MarkEntered(req, out == pasteConfirmed)
+		}
 		return append(effs, m.PasteResult(req, out == pasteConfirmed)...)
 	})
 	t.mu.Unlock()
+	t.saveSync() // how the paste ended is on disk before anything else runs
 	t.enqueue(effs...)
 }
 
@@ -1081,6 +1130,8 @@ func (t *typedLeases) exec(ctx context.Context, e lease.Effect) {
 		run := d != nil && d.paste != nil && (other == "" || other == e.Request)
 		if run {
 			t.pasting[session] = e.Request
+			// It may have waited behind other windows' pastes on this worker: its PasteTimeout starts only now.
+			t.m.PasteStarted(e.Request, e.Gen)
 		}
 		t.mu.Unlock()
 		if !run {
@@ -1095,6 +1146,7 @@ func (t *typedLeases) exec(ctx context.Context, e lease.Effect) {
 			}
 			return
 		}
+		t.saveSync() // handed to Paste, on disk, before any of its text can land
 		pctx, cancel := context.WithTimeout(ctx, pasteTaskMax)
 		out := d.paste(pctx, true)
 		cancel()
@@ -1159,21 +1211,29 @@ func (t *typedLeases) typeReminder(ctx context.Context, e lease.TypeText) {
 		failed("the window is not idle with an empty input")
 		return
 	}
-	if err := z.Paste(ctx, pane.Session, pane.Pane, text); err != nil {
-		// zellij can report an error for a paste that still lands: only an input still empty proves nothing came.
-		if !waitForPastedClaudeInput(ctx, z, pane, text) {
-			if after, derr := z.Dump(ctx, pane.Session, pane.Pane); derr == nil && pasteableInput(after) {
-				failed("%v", err)
-				return
-			}
-			t.logf("agent-bridge: report reminder for %s: %v; Enter not pressed", e.Request, err)
-			return
-		}
-	} else if !waitForPastedClaudeInput(ctx, z, pane, text) {
-		t.logf("agent-bridge: report reminder for %s did not show in the input; Enter not pressed", e.Request)
+	// zellij can report an error for a paste that still lands, so an error alone decides nothing: the input does.
+	perr := z.Paste(ctx, pane.Session, pane.Pane, text)
+	if waitForPastedClaudeInput(ctx, z, pane, text) {
+		_ = z.Enter(ctx, pane.Session, pane.Pane)
 		return
 	}
-	_ = z.Enter(ctx, pane.Session, pane.Pane)
+	// Not confirmed: Enter is not pressed and the reminder is not counted (ReminderFailed). Text that landed is
+	// cleared only when the input holds exactly the reminder (provably ours, never an owner draft); when it may
+	// still sit there, the owner is told.
+	why := "it did not show in the input"
+	if perr != nil {
+		why = perr.Error()
+	}
+	after, derr := z.Dump(ctx, pane.Session, pane.Pane)
+	switch {
+	case derr == nil && pasteableInput(after):
+		failed("%s; nothing landed", why)
+	case derr == nil && ourInputExactly(after, text, false) && clearClaudeInput(ctx, z, pane):
+		failed("%s; the reminder was cleared from the input", why)
+	default:
+		failed("%s; it may be left in the input", why)
+		t.rt.notify("Share2Us", "A Share2Us report reminder may be left unsent in your Claude input. You can clear it.")
+	}
 }
 
 // pressEsc presses Escape once in the window (row 36: a cancelled task that owns the window's running turn).
@@ -1212,12 +1272,18 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 	client := t.client
 	// The lease facts come from the status (stamped when it was created): the lease may be pruned by now. Only the
 	// reminder's outcome is read live, since a reminder that could not be typed (ReminderFailed) clears it after.
-	reminded := s.Reminded
+	reminded, enter := s.Reminded, s.Entered
 	if l, ok := t.m.Get(s.Request); ok {
-		reminded = l.Reminded
+		reminded, enter = l.Reminded, l.Entered
 	}
 	denied, awaiting := t.denied[s.Request], t.awaiting[s.Request]
-	entered := d != nil && d.entered
+	if d != nil {
+		// This daemon ran the paste: it knows (a restored lease has no delivery and reads the saved answer).
+		enter = lease.EnterNo
+		if d.entered {
+			enter = lease.EnterYes
+		}
+	}
 	approvals := d != nil && d.approvalSeen
 	t.mu.Unlock()
 	if d != nil && d.client != nil {
@@ -1276,7 +1342,7 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 		if !s.PasteSent && d != nil && d.refund != nil {
 			d.refund() // cancelled before its text was ever typed
 		}
-		if !entered && s.PasteSent {
+		if enter == lease.EnterNo && s.PasteSent { // unknown (a paste a crash cut off): nothing is claimed
 			t.rt.notify("Share2Us", "A prompt in your "+hop.Tool+" input was cancelled by its sender and was NOT submitted. You can clear it.")
 		}
 	case s.Status == lease.StatusWaiting:
@@ -1374,7 +1440,7 @@ func (rt *Runtime) leaseControl(req daemonctl.Request) (daemonctl.Response, bool
 		if !ok {
 			return daemonctl.Response{}, false // a channel request (or none): the hub answers
 		}
-		if pid := callerPID(l.Session); pid <= 1 || pid != l.PID {
+		if pid := callerPID(l.Session); pid <= 1 || (pid != l.PID && !lateFollowUpFrom(l)) {
 			return daemonctl.Response{Err: "caller does not own this request"}, true
 		}
 		text := req.Args["result"]
@@ -1410,6 +1476,22 @@ func (rt *Runtime) leaseControl(req daemonctl.Request) (daemonctl.Response, bool
 		return daemonctl.Response{}, false // the hub records it for its own requests too
 	}
 	return daemonctl.Response{}, false
+}
+
+// lateFollowUpFrom: an ended lease kept for a late follow-up may take it from any verified Claude process of its
+// session (the caller check already proved that), not only the process it was typed into: the owner may have
+// resumed the session in a new window after the old one closed. The session must still be bound to the same project
+// it was delivered in. An open lease stays with its own process.
+func lateFollowUpFrom(l lease.Lease) bool {
+	if l.State != lease.Ended || l.Project == "" {
+		return false
+	}
+	list, err := LoadBindings()
+	if err != nil {
+		return false
+	}
+	b, found := BindingForSession(list, l.Session)
+	return found && b.Project == l.Project
 }
 
 // callerWindow is the machine window of a hook's Claude process in session: false when the caller is not a Claude
