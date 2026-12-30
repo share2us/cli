@@ -132,6 +132,7 @@ func (h *harness) reminded(req string) {
 	h.typedBusy(req)
 	h.do(h.m.Stop(W, "P0", ""))
 	h.adv(46 * time.Second)
+	h.do(h.m.Screen(W, false, false)) // Idle is raised only on a quiet screen
 	h.do(h.m.Idle(W, "", false))
 	h.wantState(req, Reminded)
 }
@@ -150,7 +151,8 @@ func (h *harness) lingering(req string, final Final) {
 // idleAfter lets the idle period pass and runs the idle check with an empty input.
 func (h *harness) idleAfter() []Effect {
 	h.adv(46 * time.Second)
-	return h.do(h.m.Idle(W, "", false))
+	effs := h.do(h.m.Screen(W, false, false)) // Idle is raised only on a quiet screen
+	return append(effs, h.do(h.m.Idle(W, "", false))...)
 }
 
 // --- effect filters ---

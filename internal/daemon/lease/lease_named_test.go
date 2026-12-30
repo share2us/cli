@@ -296,6 +296,7 @@ func TestLease_IdleIgnoresOwnerDraft_HoldsOnRequestID(t *testing.T) {
 	h.typedBusy("req-B")
 	h.do(h.m.Stop(W, "P0", ""))
 	h.adv(46 * time.Second)
+	h.do(h.m.Screen(W, false, false))
 	if effs := h.do(h.m.Idle(W, "", true)); count[TypeText](effs, nil) != 0 {
 		t.Fatalf("folded paste did not block idle: %+v", effs)
 	}

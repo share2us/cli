@@ -69,9 +69,10 @@ type Manager struct {
 	IdleAfter  time.Duration
 	StaleAfter time.Duration
 
-	leases  map[string]*Lease
-	windows map[string]*window
-	seq     uint64
+	leases    map[string]*Lease
+	windows   map[string]*window
+	seq       uint64
+	holdPumps int // >0: pump does nothing (an event ends several leases first, then pumps once)
 }
 
 // NewManager returns an empty Manager using now as its clock.
@@ -264,12 +265,16 @@ func (m *Manager) endLingering(l *Lease, effs []Effect) []Effect {
 	return m.end(l, effs)
 }
 
+// turnFinished: the reported lease's own turn already finished (a turn end seen after the report, or the report
+// came after its own Stop). Ending it now is not "ended early", so no note.
+func turnFinished(l *Lease) bool { return l.turnEnded || l.ownStopped }
+
 // endEarly ends a lease some other way than its turn (process gone, release): reported -> done + note, lingering
 // -> nothing (or its late follow-up), anything else -> failed with reason.
 func (m *Manager) endEarly(l *Lease, reason string, effs []Effect) []Effect {
 	switch l.State {
 	case Reported:
-		return m.endReported(l, true, effs)
+		return m.endReported(l, !turnFinished(l), effs)
 	case Lingering:
 		return m.endLingering(l, effs)
 	default:
@@ -282,7 +287,7 @@ func (m *Manager) endEarly(l *Lease, reason string, effs []Effect) []Effect {
 // skips the dialog). A lease is pasted at most once.
 func (m *Manager) pump(win string, effs []Effect) []Effect {
 	w := m.win(win)
-	if m.pasteLocked(win) {
+	if m.holdPumps > 0 || m.pasteLocked(win) {
 		return effs
 	}
 	open := m.inWindow(win)
@@ -454,6 +459,9 @@ func (m *Manager) Report(req, text string) []Effect {
 	if !ok {
 		return nil
 	}
+	if l.State == Pending && !l.pasteSent {
+		return nil // never typed: the agent cannot have this task; the lease stays pending and is still typed
+	}
 	text = capText(text, MaxReportText)
 	w := m.win(l.Window)
 	// The report's own turn already ended: its own Stop came (row 13 pending), or no turn runs and a Stop was
@@ -567,16 +575,19 @@ func (m *Manager) quietLease(l *Lease, effs []Effect) []Effect {
 }
 
 // Idle: rows 17 to 19. input is the text in the window's input box; a lease whose request id shows there is
-// held, an owner draft without it is not; a folded paste holds every lease. The machine also requires its own
-// idle clock: no turn running and no activity for the idle period.
+// held, an owner draft without it is not; a folded paste holds every lease. The caller raises Idle only when its
+// screen read says not busy (as for Quiet); the machine enforces that with the last Screen/Deliver read and adds
+// its own idle clock: no turn running and no activity for the idle period. No paste starts during the pass, so no
+// reminder is typed while a paste is in flight; the window is pumped once at the end.
 func (m *Manager) Idle(win, input string, folded bool) []Effect {
 	w := m.win(win)
-	if folded || w.dialog || w.turn != "" || m.now().Sub(w.lastActivity) < m.IdleAfter {
+	if folded || w.busy || w.dialog || w.turn != "" || m.now().Sub(w.lastActivity) < m.IdleAfter {
 		return nil
 	}
 	if m.pasteLocked(win) {
 		return nil
 	}
+	m.holdPumps++ // no return inside the pass; released before the single pump below
 	var effs []Effect
 	reminded := false
 	for _, l := range m.inWindow(win) {
@@ -613,13 +624,14 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 		case Reported:
 			// Reported, no turn end seen (e.g. lost over a restart) and the window idle: the turn that made the
 			// report is over, but not by a Stop the daemon saw, so the note goes with it.
-			effs = m.endReported(l, true, effs)
+			effs = m.endReported(l, !turnFinished(l), effs)
 		}
 	}
 	if reminded {
 		m.touch(win) // the reminded turn gets a full idle period
 	}
-	return effs
+	m.holdPumps--
+	return m.pump(win, effs)
 }
 
 // Interrupt: rows 20 to 22 (and 36). Codex runs no hook on Esc, so a Codex lease ignores it.
@@ -635,7 +647,7 @@ func (m *Manager) Interrupt(win, id string) []Effect {
 		}
 		switch l.State {
 		case Reported:
-			effs = m.endReported(l, true, effs)
+			effs = m.endReported(l, !turnFinished(l), effs)
 		case Owned:
 			if l.ownStopped {
 				effs = m.quietLease(l, effs) // its own turn already ended: settle as row 13
@@ -675,6 +687,9 @@ func (m *Manager) SessionEnd(win string) []Effect {
 // guard goes off once no lease in the window is open.
 func (m *Manager) ProcessGone(win string, pid int, procStart int64) []Effect {
 	var effs []Effect
+	// End every lease of the dead process before any paste can start (none may target the dead pane), then
+	// release its paste lock, then pump once for leases of a newer process in the window.
+	m.holdPumps++
 	for _, l := range m.inWindow(win) {
 		if l.PID == pid && l.ProcStart == procStart {
 			effs = m.endEarly(l, ReasonWindowClosed, effs)
@@ -685,7 +700,11 @@ func (m *Manager) ProcessGone(win string, pid int, procStart int64) []Effect {
 			l.pasteInFlight = false // the process is gone; no paste can still be landing in it
 		}
 	}
-	if m.OpenIn(win) == 0 && !m.pasteLocked(win) {
+	m.holdPumps--
+	if m.OpenIn(win) > 0 {
+		return m.pump(win, effs)
+	}
+	if !m.pasteLocked(win) {
 		delete(m.windows, win)
 	}
 	return effs
@@ -759,7 +778,7 @@ func (m *Manager) Deadline(req string) []Effect {
 	l.Final = FinalDeadline
 	if l.State == Reported {
 		// Row 39: done + note now, but the turn may still run, so the lease lingers (guard on) until it ends.
-		effs := m.final(l, SendStatus{Status: StatusDone, Text: l.Report, Note: true}, nil)
+		effs := m.final(l, SendStatus{Status: StatusDone, Text: l.Report, Note: !turnFinished(l)}, nil)
 		if l.turnEnded && m.quiet(m.win(l.Window)) {
 			return m.end(l, effs)
 		}

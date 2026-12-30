@@ -130,7 +130,14 @@ func TestLease_StateTable(t *testing.T) {
 			event: func(h *harness) []Effect { return h.do(h.m.PreToolUse(W, "P8")) },
 			state: Typed, guard: true},
 	}
-	for _, from := range []State{Pending, Typed, Owned, Interrupted, Reminded} {
+	// Review round 3: only a lease whose paste was sent can be reported; a never-pasted pending lease ignores it.
+	rows = append(rows, row{row: 9, name: "report from pending, paste sent", setup: func(h *harness) { h.pendingInFlight("R") },
+		event: func(h *harness) []Effect { return h.do(h.m.Report("R", "rep")) },
+		state: Reported, guard: true})
+	rows = append(rows, row{row: 9, name: "report from pending, never pasted: ignored", setup: setupFor[Pending],
+		event: func(h *harness) []Effect { return h.do(h.m.Report("R", "rep")) },
+		state: Pending, guard: true})
+	for _, from := range []State{Typed, Owned, Interrupted, Reminded} {
 		rows = append(rows, row{row: 9, name: "report from " + string(from), setup: setupFor[from],
 			event: func(h *harness) []Effect { return h.do(h.m.Report("R", "rep")) },
 			state: Reported, guard: true})
