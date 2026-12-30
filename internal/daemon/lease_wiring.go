@@ -113,23 +113,26 @@ type typedLeases struct {
 	m    *lease.Manager
 	path string // the saved machine; "" keeps it in memory only
 
-	dels     map[string]*leaseDelivery
-	denied   map[string][]string
-	awaiting map[string][]string
-	pasting  map[string]string    // window -> request whose paste runs now (no second paste starts meanwhile)
-	client   AgentClient          // the bridge's client: statuses of restored leases
-	strict   bool                 // the bridge runs agents read-only (--agent-strict)
-	held     []lease.SendStatus   // statuses with no client yet (restored before the bridge started): sent by setBridge
-	unread   map[string]int       // window -> consecutive sweeps whose pane could not be found or read
-	goneAt   map[string]time.Time // request -> when its lease was first seen gone from the machine (forgetGone)
+	dels      map[string]*leaseDelivery
+	denied    map[string][]string
+	awaiting  map[string][]string
+	pasting   map[string]string    // window -> request whose paste runs now (no second paste starts meanwhile)
+	client    AgentClient          // the bridge's client: statuses of restored leases
+	strict    bool                 // the bridge runs agents read-only (--agent-strict)
+	held      []lease.SendStatus   // statuses with no client yet (restored before the bridge started): sent by setBridge
+	unread    map[string]int       // window -> consecutive sweeps whose pane could not be found or read
+	injecting map[string]bool      // requests a typed attempt is working on now (claimInject)
+	goneAt    map[string]time.Time // request -> when its lease was first seen gone from the machine (forgetGone)
 
 	// The machine is saved off the reply path: saveLocked marks it dirty and wakes the saver, which writes the
 	// newest snapshot (coalesced). saveNow writes it at once (flush, shutdown).
-	dirty  bool
-	saveCh chan struct{}
-	saveMu sync.Mutex
-	evq    []func() // hook events, applied in order by one worker after the daemon has replied
-	evBusy bool
+	dirty   bool
+	saveCh  chan struct{}
+	saveMu  sync.Mutex
+	evq     []func() // hook events, applied in order by one worker after the daemon has replied
+	evBusy  bool
+	netq    []func(context.Context) // calls to the server, in order, off the effect worker (postNet)
+	netBusy bool
 
 	// finals: each request's final status for the sender, kept to retry a failed send and to send it again when an
 	// ended request is handed over again (lease_finals.go). finalsBusy: a retry pass runs (flush waits for it).
@@ -150,7 +153,7 @@ func newTypedLeases(rt *Runtime) *typedLeases {
 	t := &typedLeases{
 		rt: rt, m: lease.NewManager(time.Now), dels: map[string]*leaseDelivery{}, denied: map[string][]string{},
 		awaiting: map[string][]string{}, pasting: map[string]string{}, lastPoll: map[string]time.Time{},
-		unread: map[string]int{}, goneAt: map[string]time.Time{}, finals: map[string]*finalRecord{}, saveCh: make(chan struct{}, 1), logf: func(string, ...any) {},
+		unread: map[string]int{}, injecting: map[string]bool{}, goneAt: map[string]time.Time{}, finals: map[string]*finalRecord{}, saveCh: make(chan struct{}, 1), logf: func(string, ...any) {},
 	}
 	t.qcond = sync.NewCond(&t.qmu)
 	if p, err := typedLeasesPath(); err == nil {
@@ -283,6 +286,50 @@ func (t *typedLeases) post(ev func()) {
 	}
 }
 
+// statusSendTimeout bounds one network call the lease manager makes to the server for a status (a final status has
+// its own, finalSendTimeout).
+var statusSendTimeout = 15 * time.Second
+
+// postNet queues a call to the server. Those run in order on a worker of their own, each bounded by
+// statusSendTimeout, so a slow server never holds the effect worker that types pastes (a paste must finish inside
+// lease.PasteTimeout).
+func (t *typedLeases) postNet(call func(ctx context.Context)) {
+	t.qmu.Lock()
+	t.netq = append(t.netq, call)
+	start := !t.netBusy
+	if start {
+		t.netBusy = true
+		t.rt.holding.Add(1)
+	}
+	t.qmu.Unlock()
+	if start {
+		go t.netWork()
+	}
+}
+
+func (t *typedLeases) netWork() {
+	defer t.rt.holding.Add(-1)
+	base := context.Background()
+	if t.rt.life != nil {
+		base = t.rt.life
+	}
+	for {
+		t.qmu.Lock()
+		if len(t.netq) == 0 {
+			t.netBusy = false
+			t.qcond.Broadcast()
+			t.qmu.Unlock()
+			return
+		}
+		call := t.netq[0]
+		t.netq = t.netq[1:]
+		t.qmu.Unlock()
+		ctx, cancel := context.WithTimeout(base, statusSendTimeout)
+		call(ctx)
+		cancel()
+	}
+}
+
 func (t *typedLeases) events() {
 	defer t.rt.holding.Add(-1)
 	for {
@@ -332,6 +379,28 @@ func (t *typedLeases) known(req string) bool {
 
 // holds: req's lease owns the request here (typed, or waiting for its turn to paste). A detached lease (restored
 // with no text) does not: the server's next hand-over brings the text back to it.
+// claimInject is the start of one typed attempt for req: held when a lease already owns it (nothing to do), claimed
+// when this attempt may go on. Checked and claimed under one lock, so two attempts for the same request never run
+// at once (the second sees held or busy). releaseInject ends a claim.
+func (t *typedLeases) claimInject(req string) (held, claimed bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if l, ok := t.m.Get(req); ok && !l.Detached && l.State != lease.Ended {
+		return true, false
+	}
+	if t.injecting[req] {
+		return false, false
+	}
+	t.injecting[req] = true
+	return false, true
+}
+
+func (t *typedLeases) releaseInject(req string) {
+	t.mu.Lock()
+	delete(t.injecting, req)
+	t.mu.Unlock()
+}
+
 func (t *typedLeases) holds(req string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -434,6 +503,9 @@ const (
 	// deliverDropped: nothing was typed and nothing will be: the request ended here recently, or a lease for it
 	// already exists in another process's window. The caller gives back what it took (draft, slot, start record).
 	deliverDropped
+	// deliverAlready: a lease already owns the request (another attempt typed or queued it). Nothing was typed by
+	// this one; it gives back what it took (draft, slot) but leaves the request's start record to that lease.
+	deliverAlready
 )
 
 // deliver opens a lease for a task about to be typed into an open Claude window and types it at once (rows 1, 2:
@@ -452,7 +524,7 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 		if l.Detached {
 			return deliverDropped // nothing typed here, and the lease that holds it is not this one to type
 		}
-		return deliverTaken // already a lease: never typed twice
+		return deliverAlready // already a lease: never typed twice
 	}
 	if t.pasting[session] != "" {
 		t.mu.Unlock()
@@ -853,7 +925,7 @@ func (t *typedLeases) watchApprovals(ctx context.Context, win string, dialog boo
 	t.mu.Unlock()
 	for _, n := range notes {
 		if n.client != nil {
-			_ = n.client.AgentReportResult(ctx, n.req.ID, "running", n.text)
+			t.postNet(func(ctx context.Context) { _ = n.client.AgentReportResult(ctx, n.req.ID, "running", n.text) })
 		}
 	}
 }
@@ -981,7 +1053,7 @@ func (t *typedLeases) work() {
 // flush waits until every queued effect has run (tests, and the sweep's own ordering).
 func (t *typedLeases) flush() {
 	t.qmu.Lock()
-	for t.working || len(t.queue) > 0 || t.evBusy || len(t.evq) > 0 || t.finalsBusy {
+	for t.working || len(t.queue) > 0 || t.evBusy || len(t.evq) > 0 || t.finalsBusy || t.netBusy || len(t.netq) > 0 {
 		t.qcond.Wait()
 	}
 	t.qmu.Unlock()
@@ -991,10 +1063,19 @@ func (t *typedLeases) flush() {
 func (t *typedLeases) exec(ctx context.Context, e lease.Effect) {
 	switch e := e.(type) {
 	case lease.SendStatus:
-		t.sendStatus(ctx, e)
+		// Off this worker: a slow server must not delay a paste. Statuses keep their order on the net worker, and
+		// one that follows a reminder is queued only after the reminder ran (ReminderFailed already applied).
+		t.postNet(func(ctx context.Context) { t.sendStatus(ctx, e) })
 	case lease.Paste:
 		session := winSession(e.Window)
 		t.mu.Lock()
+		if l, ok := t.m.Get(e.Request); !ok || !l.PasteInFlight || l.PasteGen != e.Gen {
+			// Stale: the paste timed out, was cancelled or abandoned, or a newer Paste replaced it while this one
+			// waited in the queue. Nothing is typed for it.
+			t.mu.Unlock()
+			t.logf("agent-bridge: skipped a stale paste of %s", e.Request)
+			return
+		}
 		d := t.dels[e.Request]
 		other := t.pasting[session]
 		run := d != nil && d.paste != nil && (other == "" || other == e.Request)
@@ -1027,7 +1108,7 @@ func (t *typedLeases) exec(ctx context.Context, e lease.Effect) {
 			t.fire(func(m *lease.Manager) []lease.Effect { return m.ProcessGone(e.Window, e.PID, e.ProcStart) })
 		}
 	case lease.AskRelease:
-		t.askRelease(ctx, e)
+		t.postNet(func(ctx context.Context) { t.askRelease(ctx, e) })
 	case lease.GuardChanged:
 		t.logf("agent-bridge: guard of session %s %s", e.Window, map[bool]string{true: "on", false: "off"}[e.On])
 	}

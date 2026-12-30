@@ -102,6 +102,7 @@ type Lease struct {
 	RemindFrom    State     `json:"remind_from,omitempty"`
 	PasteSent     bool      `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
 	PasteInFlight bool      `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
+	PasteGen      uint64    `json:"-"`                         // counts the Paste effects emitted (runtime only)
 	Opened        time.Time `json:"opened"`
 	EndedAt       time.Time `json:"ended_at,omitempty"`
 	Seq           uint64    `json:"seq"`
@@ -144,8 +145,13 @@ type SendStatus struct {
 	PasteSent, Reminded bool
 }
 
-// Paste types the delivered task into the window (Enter included). Emitted at most once per request.
-type Paste struct{ Request, Window string }
+// Paste types the delivered task into the window (Enter included). Emitted at most once per request, except after
+// a PasteSkipped (nothing was typed). Gen is the lease's PasteGen when it was emitted: the caller runs it only while
+// the lease still has that paste in flight.
+type Paste struct {
+	Request, Window string
+	Gen             uint64
+}
 
 // TypeText types a reminder into the window (row 17). At most once per request.
 type TypeText struct{ Request, Window, Text string }

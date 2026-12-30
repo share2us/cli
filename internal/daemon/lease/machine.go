@@ -374,7 +374,8 @@ func (m *Manager) pump(win string, effs []Effect) []Effect {
 		// Owned is possible only for a paste into an idle window: no turn running and no other open lease.
 		l.eligible = w.turn == "" && !w.busy && len(open) == 1
 		w.lastActivity = m.now()
-		return append(effs, Paste{Request: l.Request, Window: win})
+		l.PasteGen++
+		return append(effs, Paste{Request: l.Request, Window: win, Gen: l.PasteGen})
 	}
 	return effs
 }
@@ -881,11 +882,10 @@ func (m *Manager) ProcessGone(win string, pid int, procStart int64) []Effect {
 }
 
 // Unreadable: the caller could no longer find or read the window (its pane is gone or unreachable for several
-// sweeps in a row) while its process lives on. Only leases that never started a turn of their own end: pending, or
-// typed and never owned, with no report (as the old typed-stuck rule ended only prompts no turn had bound). They fail
-// with ReasonWindowUnreadable, one final status each. An owned or reported lease may still be running its turn, so
-// it keeps the guard while its process lives (the stale-release ask covers a window nobody can see). An in-flight
-// paste keeps its lock until its result.
+// sweeps in a row) while its process lives on. Only pending leases whose text was never pasted end: they fail with
+// ReasonWindowUnreadable, one final status each. Every other lease keeps its marker while its process lives (until
+// its deadline, or the stale-release ask): an owned or reported one may still run its turn, and a typed one's text
+// may sit queued in a busy Claude window, to run later. An in-flight paste keeps its lock until its result.
 func (m *Manager) Unreadable(win string) []Effect {
 	var effs []Effect
 	m.holdPumps++
@@ -899,9 +899,9 @@ func (m *Manager) Unreadable(win string) []Effect {
 	return effs
 }
 
-// neverStarted: the lease has no turn of its own and no report (pending, or typed and never owned).
+// neverStarted: the lease's text was never handed to a paste, so nothing of it can run.
 func neverStarted(l *Lease) bool {
-	return (l.State == Pending || l.State == Typed) && l.OwnedPromptID == "" && !l.HasReport
+	return l.State == Pending && !l.PasteSent && !l.PasteInFlight
 }
 
 // Release: rows 29 to 31 (manual or an approved release ask), per lease.

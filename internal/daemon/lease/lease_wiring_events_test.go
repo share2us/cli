@@ -127,7 +127,7 @@ func TestLease_TurnNamesTheRunningTurn(t *testing.T) {
 // An unreadable window ends its leases, each with one final status: a held report with the note, the rest failed.
 func TestLease_UnreadableEndsTheWindowsLeases(t *testing.T) {
 	h := newHarness(t)
-	h.typedBusy("B")
+	h.pending("B") // never pasted (a dialog showed)
 	effs := h.do(h.m.Unreadable(W))
 	if f := wantOneFinal(t, effs, "B", StatusFailed, false); f.Reason != ReasonWindowUnreadable {
 		t.Fatalf("reason = %q", f.Reason)
@@ -138,20 +138,22 @@ func TestLease_UnreadableEndsTheWindowsLeases(t *testing.T) {
 	}
 }
 
-// An owned or reported lease may still be running its turn: an unreadable window never ends it while its process
-// lives, and the guard stays. Only the never-started lease beside it ends.
+// A lease whose text was pasted keeps its marker in an unreadable window while its process lives: an owned or
+// reported one may still run its turn, and a typed, never-owned one may sit queued in a busy Claude window (round 5).
 func TestLease_UnreadableKeepsStartedLeases(t *testing.T) {
 	for _, setup := range []func(*harness){
 		func(h *harness) { h.owned("A") },
 		func(h *harness) { h.reported("A") },
+		func(h *harness) { h.typedBusy("A") },
+		func(h *harness) { h.pendingInFlight("A") },
 	} {
 		h := newHarness(t)
 		setup(h)
-		h.typedBusy("B")
-		effs := h.do(h.m.Unreadable(W))
-		wantOneFinal(t, effs, "B", StatusFailed, false)
+		if effs := h.do(h.m.Unreadable(W)); len(effs) != 0 {
+			t.Fatalf("effects: %+v", effs)
+		}
 		if l, _ := h.m.Get("A"); l.State == Ended {
-			t.Fatalf("a started lease ended: %+v", l)
+			t.Fatalf("a pasted lease ended: %+v", l)
 		}
 		h.wantGuard(W, true)
 	}

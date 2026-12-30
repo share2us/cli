@@ -54,9 +54,15 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if binding.TypedDeliveryDisabled || binding.Zellij == nil || !TerminalTypedReady(req.TargetSessionID, session.PID) {
 		return false
 	}
-	if rt.leases().holds(req.ID) {
+	held, claimed := rt.leases().claimInject(req.ID)
+	if held {
 		return true // already typed here, or waiting its turn to be (its lease owns it): never typed twice
 	}
+	if !claimed {
+		deps.logf("agent-bridge: request %s is already being typed by another attempt", req.ID)
+		return true // that attempt types it, or gives it back to the wait
+	}
+	defer rt.leases().releaseInject(req.ID)
 	if rt.hub().busyWith(req.TargetSessionID) {
 		// A task delivered through the channel is still open there: one kind of task per window at a time.
 		rt.noteTypedBlock(req.ID, "the previous message to this session is still being worked on")
@@ -250,6 +256,17 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		notTyped("")
 		deps.logf("agent-bridge: not typing %s: it already ended here, or another window's task holds it", req.ID)
 		return true
+	case deliverAlready:
+		// A lease already owns it (typed or queued by another attempt): this one typed nothing. The draft and the
+		// slot go back; the start record stays, since that lease's task did start.
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
+		if reserved {
+			rt.refundTypedDelivery(req.TargetSessionID)
+		}
+		deps.logf("agent-bridge: not typing %s: its lease already owns it", req.ID)
+		return true
 	case deliverBusy:
 		if stash.text != "" {
 			rt.putBackDraft(ctx, z, pane, req, stash)
@@ -377,16 +394,24 @@ func pasteNeverLanded(ctx context.Context, z zellijDriver, pane resolvedZellijPa
 
 // recheckOurInput re-reads the input a few times after a paste that could not be confirmed at once (Claude can take a
 // moment to fold a long paste into its [Pasted text] marker; an errored paste may land late): true once it holds
-// exactly the text Share2Us typed.
+// exactly the text Share2Us typed. It follows unverifiedRecheck, then recheckEvery, for at least settle, all cut to the
+// paste's budget (recheckEnd): a recheck that would fall past the end runs AT the end instead, so the last one always
+// runs.
 func recheckOurInput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, visible string, settle time.Duration) bool {
-	started := time.Now()
-	waits := append([]time.Duration(nil), unverifiedRecheck...)
-	for i := 0; i < len(waits) || time.Since(started) < settle; i++ {
+	start := time.Now()
+	end := recheckEnd(ctx, start, settle)
+	at := start
+	for i := 0; ; i++ {
 		wait := recheckEvery()
-		if i < len(waits) {
-			wait = waits[i]
+		if i < len(unverifiedRecheck) {
+			wait = unverifiedRecheck[i]
 		}
-		timer := time.NewTimer(wait)
+		at = at.Add(wait)
+		last := !at.Before(end)
+		if last {
+			at = end
+		}
+		timer := time.NewTimer(max(time.Until(at), 0))
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
@@ -396,8 +421,31 @@ func recheckOurInput(ctx context.Context, z zellijDriver, pane resolvedZellijPan
 		if screen, err := z.Dump(ctx, pane.Session, pane.Pane); err == nil && ourInputExactly(screen, visible, true) {
 			return true
 		}
+		if last {
+			return false
+		}
 	}
-	return false
+}
+
+// recheckReserveMax bounds the part of a paste's budget kept after its last recheck (the pane lookup, the "running"
+// claim and Enter, or the never-landed check): a quarter of what is left when the rechecks start, at most this.
+var recheckReserveMax = 2 * time.Second
+
+// recheckEnd is when the last recheck runs: after the whole schedule (or settle, if longer), but never so late that
+// what follows it does not fit before ctx's deadline (pasteTaskMax).
+func recheckEnd(ctx context.Context, start time.Time, settle time.Duration) time.Time {
+	var sched time.Duration
+	for _, w := range unverifiedRecheck {
+		sched += w
+	}
+	end := start.Add(max(settle, sched))
+	if dl, ok := ctx.Deadline(); ok {
+		reserve := min(recheckReserveMax, max(dl.Sub(start), 0)/4)
+		if cut := dl.Add(-reserve); cut.Before(end) {
+			end = cut
+		}
+	}
+	return end
 }
 
 // recheckEvery is the pause between the extra input checks after the scheduled ones (the last scheduled pause).
@@ -473,8 +521,8 @@ func waitForPastedClaudeInput(ctx context.Context, z zellijDriver, pane resolved
 const noReportResult = "Done, but no report: the agent ended its turn without a reply. Its work is in the session."
 
 // unverifiedRecheck is how soon the input is re-read after a paste that could not be confirmed at once (Claude can
-// take a moment to fold a long paste into its [Pasted text] marker). The whole schedule stays well inside
-// lease.PasteTimeout.
+// take a moment to fold a long paste into its [Pasted text] marker). It is cut to the paste's budget (pasteTaskMax,
+// inside lease.PasteTimeout) by recheckEnd, with the last recheck moved to the end of that budget so it always runs.
 var unverifiedRecheck = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
 
 // pasteErrSettle: how long an owner-approved run waits for a paste that reported an error to land (run_request.go).

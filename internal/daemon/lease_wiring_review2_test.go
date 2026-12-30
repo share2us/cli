@@ -144,14 +144,14 @@ func TestLeaseReview2_NotStartedLeaseRefundsItsSlot(t *testing.T) {
 }
 
 // 4. A window whose pane cannot be found or read for typedDumpFailures sweeps in a row while its process lives ends
-// its never-started leases, each with one final status. A reported or owned lease may still be running its turn: it
-// keeps the guard (round 3).
+// its never-pasted pending leases, each with one final status. A lease whose text was pasted (reported, typed and
+// queued in a busy window, or with its paste in flight) keeps the guard (rounds 3 and 5).
 func TestLeaseReview2_UnreadableWindowEndsItsLeases(t *testing.T) {
 	r := newLeaseRig(t)
 	r.busy(true)
-	r.deliver("req-a")
-	r.deliver("req-b")
-	r.report("req-a", "answer a")
+	r.deliver("req-a") // typed into the busy window: its text may sit queued there
+	r.queueBehindAPaste()
+	r.deliver("req-b") // queued behind req-x's paste: never pasted
 	r.z.mu.Lock()
 	r.z.sessionsErr = errors.New("zellij: no session")
 	r.z.mu.Unlock()
@@ -171,8 +171,13 @@ func TestLeaseReview2_UnreadableWindowEndsItsLeases(t *testing.T) {
 	if r.c.finals("req-b") != 1 {
 		t.Fatal("a second final status")
 	}
-	if r.state("req-a") == lease.Ended || r.c.finals("req-a") != 0 || !r.guarded() {
-		t.Fatalf("the reported lease ended (state %s) or lost the guard", r.state("req-a"))
+	for _, id := range []string{"req-a", "req-x"} {
+		if r.state(id) == lease.Ended || r.c.finals(id) != 0 {
+			t.Fatalf("%s ended (state %s)", id, r.state(id))
+		}
+	}
+	if !r.guarded() {
+		t.Fatal("the guard dropped")
 	}
 }
 

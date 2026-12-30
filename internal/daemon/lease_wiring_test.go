@@ -35,9 +35,24 @@ type leaseClient struct {
 	// a negative value loses every one.
 	down int
 	lost int
+	// stall, when set, makes every "waiting" report wait for it to close (or for the call's context to end): a
+	// server that does not answer.
+	stall chan struct{}
+	// onStatusCheck, when set, runs (unlocked) at each AgentInjectStatus.
+	onStatusCheck func(id string)
 }
 
-func (c *leaseClient) AgentReportResult(_ context.Context, id, status, result string) error {
+func (c *leaseClient) AgentReportResult(ctx context.Context, id, status, result string) error {
+	c.mu.Lock()
+	stall := c.stall
+	c.mu.Unlock()
+	if stall != nil && status == "waiting" {
+		select {
+		case <-stall:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if (status == "done" || status == "failed") && c.down != 0 {
@@ -55,6 +70,12 @@ func (c *leaseClient) AgentReportResult(_ context.Context, id, status, result st
 }
 
 func (c *leaseClient) AgentInjectStatus(_ context.Context, id string) (clicore.AgentInjectState, error) {
+	c.mu.Lock()
+	hook := c.onStatusCheck
+	c.mu.Unlock()
+	if hook != nil {
+		hook(id)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.cancelled[id] {
