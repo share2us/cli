@@ -6,6 +6,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -143,5 +144,39 @@ func TestLateApprovalContinuesTheTask(t *testing.T) {
 	}
 	if _, still := runtime.approvals().parked["appr-9"]; still {
 		t.Fatal("approval still parked after continuing")
+	}
+}
+
+// A grant is judged where the command runs: the bound project and the hook's working folder.
+func TestApprovalCheckJudgesSearchesFromTheProject(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	sub := filepath.Join(project, "src")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := BindSessionInPane(project, "claude", "", "win-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := rt()
+	future := time.Now().Add(time.Hour)
+	f := &approvalsFake{grants: []clicore.ActionGrant{{AgentID: b.AgentID, Scope: "command", Pattern: "rg ", ExpiresAt: &future}}}
+	runtime.setApprovalBridge(f, nil, keyedDeps())
+	check := func(cwd, text string) string {
+		resp := runtime.approvalCheck(context.Background(), map[string]string{"session": "win-1", "tool": "Bash", "text": text, "reason": "guard", "cwd": cwd})
+		var out map[string]string
+		_ = json.Unmarshal(resp.Data, &out)
+		return out["decision"]
+	}
+	for _, c := range []struct{ cwd, text, want string }{
+		{project, "rg foo", "allow"},
+		{sub, "rg foo .", "allow"},
+		{project, "rg foo " + outside, "pending"},
+		{outside, "rg foo", "pending"},
+	} {
+		if got := check(c.cwd, c.text); got != c.want {
+			t.Errorf("%q from %s: %s, want %s", c.text, c.cwd, got, c.want)
+		}
 	}
 }

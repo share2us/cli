@@ -101,3 +101,19 @@ func TestAskOwnerAsksAgainAfterAWithdrawnJoin(t *testing.T) {
 		t.Fatalf("withdrawn twice: ok=%v %q", ok, why)
 	}
 }
+
+// The hook tells the daemon its working folder, so a grant can judge relative paths and recursive searches.
+func TestAskOwnerSendsTheWorkingFolder(t *testing.T) {
+	in := hookInput{SessionID: "s", CWD: "/work/proj/sub", ToolName: "Bash", ToolInput: map[string]any{"command": "rg foo"}}
+	var got map[string]string
+	call := func(req daemonctl.Request) (daemonctl.Response, bool) {
+		if req.Op == "approval-check" {
+			got = req.Args
+		}
+		b, _ := json.Marshal(map[string]string{"decision": "allow"})
+		return daemonctl.Response{OK: true, Data: b}, true
+	}
+	if ok, _, _ := askOwner(in, "guard", approvalHold, call, func(time.Duration) {}); !ok || got["cwd"] != "/work/proj/sub" {
+		t.Fatalf("approval-check args = %v (allowed %v), want cwd /work/proj/sub", got, ok)
+	}
+}

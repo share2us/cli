@@ -43,21 +43,21 @@ func TestWholeInputGrantIsExact(t *testing.T) {
 	tool := "mcp__share2us__dm_send"
 	granted := ActionText(tool, map[string]any{"to": "bob"})
 	other := ActionText(tool, map[string]any{"to": "bob", "x": "/y"})
-	if grantPrefixCovers(tool, granted, granted) != true {
+	if grantPrefixCovers(testAt, tool, granted, granted) != true {
 		t.Fatal("exact whole-input grant does not cover itself")
 	}
-	if grantPrefixCovers(tool, strings.TrimSuffix(granted, "}"), other) {
+	if grantPrefixCovers(testAt, tool, strings.TrimSuffix(granted, "}"), other) {
 		t.Fatal("a prefix of a whole-input action covers another input")
 	}
 	// Cut inside a path-like value: the path rule would read the rest as a file under it.
 	pathy := ActionText(tool, map[string]any{"a": "/p/q", "b": "evil"})
-	if cut := pathy[:strings.Index(pathy, "/q")]; grantPrefixCovers(tool, cut, pathy) {
+	if cut := pathy[:strings.Index(pathy, "/q")]; grantPrefixCovers(testAt, tool, cut, pathy) {
 		t.Fatalf("prefix %q of a whole-input action covers %q", cut, pathy)
 	}
-	if !grantPrefixCovers("WebFetch", "WebFetch https://docs.example/", "WebFetch https://docs.example/a/b") {
+	if !grantPrefixCovers(testAt, "WebFetch", "WebFetch https://docs.example/", "WebFetch https://docs.example/a/b") {
 		t.Fatal("a URL prefix grant no longer covers a page under it")
 	}
-	if grantPrefixCovers("WebFetch", "WebFetch https://docs.example", "WebFetch https://docs.example.evil/x") {
+	if grantPrefixCovers(testAt, "WebFetch", "WebFetch https://docs.example", "WebFetch https://docs.example.evil/x") {
 		t.Fatal("a URL prefix grant covers another host")
 	}
 }
@@ -198,7 +198,7 @@ func TestGlobApprovalNamesItsPattern(t *testing.T) {
 	if got != `Glob {"path":"/proj","pattern":"/etc/**"}` {
 		t.Fatalf("Glob action = %q", got)
 	}
-	if grantPrefixCovers("Glob", ActionText("Glob", map[string]any{"path": "/proj", "pattern": "*.go"}), got) {
+	if grantPrefixCovers(testAt, "Glob", ActionText("Glob", map[string]any{"path": "/proj", "pattern": "*.go"}), got) {
 		t.Fatal("a Glob grant covers another pattern")
 	}
 }
@@ -259,10 +259,10 @@ func TestFileEditApprovalIsBoundToItsContent(t *testing.T) {
 		t.Fatal("a path-only edit changed")
 	}
 	// A path-prefix grant chosen by the owner still covers any content under it.
-	if !grantPrefixCovers("Write", "Write /p/", b) || !grantPrefixCovers("Write", "Write /p/run.sh", b) {
+	if !grantPrefixCovers(testAt, "Write", "Write /p/", b) || !grantPrefixCovers(testAt, "Write", "Write /p/run.sh", b) {
 		t.Fatal("a path grant no longer covers a write under it")
 	}
-	if grantPrefixCovers("Write", a, b) {
+	if grantPrefixCovers(testAt, "Write", a, b) {
 		t.Fatal("an exact content-bound approval covers other content")
 	}
 }
@@ -284,11 +284,11 @@ func TestBlankRunsAreCounted(t *testing.T) {
 // Review round 3 of #204.
 func TestContentTagIsOnlyStrippedAsASuffix(t *testing.T) {
 	sneaky := ActionText("Read", map[string]any{"file_path": "/home/u/docs/x (content a)/../../.ssh/id_rsa"})
-	if grantPrefixCovers("Read", "Read /home/u/docs/", sneaky) {
+	if grantPrefixCovers(testAt, "Read", "Read /home/u/docs/", sneaky) {
 		t.Fatal("a path holding the content tag text escaped its grant")
 	}
 	w := ActionText("Write", map[string]any{"file_path": "/home/u/docs/x (content a)/../../.ssh/k", "content": "x"})
-	if grantPrefixCovers("Write", "Write /home/u/docs/", w) {
+	if grantPrefixCovers(testAt, "Write", "Write /home/u/docs/", w) {
 		t.Fatal("a write whose path holds the content tag text escaped its grant")
 	}
 	if !strings.Contains(ActionText("Write", map[string]any{"file_path": "/p/a", "content": "x"}), " (content ") ||
@@ -299,11 +299,11 @@ func TestContentTagIsOnlyStrippedAsASuffix(t *testing.T) {
 
 func TestWebFetchPrefixRefusesEncodedDots(t *testing.T) {
 	for _, u := range []string{"https://a.example/docs/%2e%2e/admin", "https://a.example/docs/%2E%2E%2Fadmin", `https://a.example/docs/..\admin`} {
-		if grantPrefixCovers("WebFetch", "WebFetch https://a.example/docs/", "WebFetch "+u) {
+		if grantPrefixCovers(testAt, "WebFetch", "WebFetch https://a.example/docs/", "WebFetch "+u) {
 			t.Errorf("URL grant covers %s", u)
 		}
 	}
-	if !grantPrefixCovers("WebFetch", "WebFetch https://a.example/docs/", "WebFetch https://a.example/docs/guide") {
+	if !grantPrefixCovers(testAt, "WebFetch", "WebFetch https://a.example/docs/", "WebFetch https://a.example/docs/guide") {
 		t.Fatal("URL grant no longer covers a page under it")
 	}
 }
@@ -314,7 +314,7 @@ func TestBashOutsideTheSandboxIsAnotherAction(t *testing.T) {
 	if in == out {
 		t.Fatal("leaving the sandbox is covered by the sandboxed approval")
 	}
-	if grantPrefixCovers("Bash", "curl ", out) {
+	if grantPrefixCovers(testAt, "Bash", "curl ", out) {
 		t.Fatal("a prefix grant covers a command outside the sandbox")
 	}
 }
@@ -322,7 +322,7 @@ func TestBashOutsideTheSandboxIsAnotherAction(t *testing.T) {
 func TestGrepApprovalNamesItsSearch(t *testing.T) {
 	a := ActionText("Grep", map[string]any{"path": "/home/u", "pattern": "TODO"})
 	b := ActionText("Grep", map[string]any{"path": "/home/u", "pattern": "BEGIN .*PRIVATE KEY", "output_mode": "content"})
-	if a == b || grantPrefixCovers("Grep", a, b) {
+	if a == b || grantPrefixCovers(testAt, "Grep", a, b) {
 		t.Fatalf("one Grep approval covers another search: %q", a)
 	}
 }
@@ -344,10 +344,10 @@ func TestCodexPatchApprovalIsBoundToThePatch(t *testing.T) {
 func TestRoundFourGrantAndMaskGaps(t *testing.T) {
 	exact := ActionText("Write", map[string]any{"file_path": "/p/run.sh", "content": "x"})
 	under := ActionText("Write", map[string]any{"file_path": strings.TrimPrefix(exact, "Write ") + "/x", "content": "y"})
-	if grantPrefixCovers("Write", exact, under) {
+	if grantPrefixCovers(testAt, "Write", exact, under) {
 		t.Fatal("a content-bound pattern covers writes under a directory named after it")
 	}
-	if grantPrefixCovers("WebSearch", "WebSearch site docs", "WebSearch site docs/secret leak") {
+	if grantPrefixCovers(testAt, "WebSearch", "WebSearch site docs", "WebSearch site docs/secret leak") {
 		t.Fatal("a search grant covers another query")
 	}
 	if got, why := actionDisplay("tar -cf x.tar . --checkpoint-action=exec=AKIAQWERTYUIOPASDFGH"); why == "" {

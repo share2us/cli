@@ -526,7 +526,7 @@ func apiClient(c AgentClient) AgentClient {
 }
 
 // grantCovers reports whether an active grant lets agentID run this action.
-func (rt *Runtime) grantCovers(ctx context.Context, agentID, tool, text string) bool {
+func (rt *Runtime) grantCovers(ctx context.Context, agentID string, place grantPlace, tool, text string) bool {
 	ac, _, ok := rt.approvalAPI()
 	if !ok || agentID == "" {
 		return false
@@ -554,7 +554,7 @@ func (rt *Runtime) grantCovers(ctx context.Context, agentID, tool, text string) 
 			return true
 		case g.Scope == "command" && g.CommandHash == hash:
 			return true
-		case g.Scope == "command" && g.Pattern != "" && grantPrefixCovers(tool, g.Pattern, text):
+		case g.Scope == "command" && g.Pattern != "" && grantPrefixCovers(place, tool, g.Pattern, text):
 			return true
 		}
 	}
@@ -603,7 +603,7 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 	if !bound || b.AgentID == "" {
 		return jsonResp(map[string]string{"decision": "deny"})
 	}
-	if rt.grantCovers(ctx, b.AgentID, tool, text) {
+	if rt.grantCovers(ctx, b.AgentID, grantPlace{project: b.Project, cwd: args["cwd"]}, tool, text) {
 		return jsonResp(map[string]string{"decision": "allow"})
 	}
 	ac, client, ok := rt.approvalAPI()
@@ -865,7 +865,10 @@ func (rt *Runtime) setApprovalBridge(client AgentClient, runners map[string]Agen
 // `git -c core.sshCommand=... push`, `ls` cover `ls; curl x | sh` and `Edit /proj` cover `Edit /project2/x` or
 // `Edit /proj/../etc/x`. The prefix now has to end on a word (or directory) boundary, and what follows it may not
 // chain, pipe, redirect or expand another command.
-func grantPrefixCovers(tool, pattern, text string) bool {
+// grantPlace: where the command runs: the bound project's root and the hook's working folder (empty when unknown).
+type grantPlace struct{ project, cwd string }
+
+func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 	if tool == "Bash" {
 		// The stored pattern is trimmed; a command may start with spaces or tabs the shell ignores.
 		pattern, text = strings.TrimLeft(pattern, " \t"), strings.TrimLeft(text, " \t")
@@ -921,6 +924,10 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 						return false
 					}
 				}
+				// ...nor a path a read folder refuses (`Read /etc/` never reaches /etc/ssh/ssh_host_ed25519_key).
+				if sensitiveReadPath(filepath.FromSlash(tp)) {
+					return false
+				}
 			}
 			return true
 		}
@@ -970,6 +977,10 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 		return false
 	}
 	prog := programName(all[at])
+	// A recursive search (rg, grep -r, ls -R...) covers only folders inside the project.
+	if recursiveSearch(prog, all[at+1:]) && !searchStaysInProject(place, all[at+1:]) {
+		return false
+	}
 	gitSub := ""
 	if prog == "git" {
 		gitSub = gitSubcommand(all[at:])
@@ -977,7 +988,7 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 	for _, w := range all[at+1:] {
 		for _, tok := range optionTokens(w) {
 			// A private path as an argument or an option's value (`cat ~/.ssh/id_rsa`, `grep --file=.env`).
-			if privatePathWord(tok) {
+			if privatePathWord(place, tok) {
 				return false
 			}
 			if blockedOption(tok, programOptions) {
@@ -1020,7 +1031,7 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 // `~/.config`), a secret-shaped name (privateName), another user's home (`~root`), or a path sensitiveReadPath refuses
 // (a leading ~ is the daemon user's home), or an absolute folder too broad for a read folder (ReadPathRefused: `/`,
 // a home folder). Best-effort: it catches the usual spellings, not every way to name a file.
-func privatePathWord(w string) bool {
+func privatePathWord(place grantPlace, w string) bool {
 	cands := []string{w}
 	for i := 0; i < len(w); i++ {
 		if w[i] == '=' {
@@ -1056,8 +1067,121 @@ func privatePathWord(w string) bool {
 		} else if strings.ContainsAny(c, "/\\") && sensitiveReadPath(filepath.Clean(c)) {
 			return true
 		}
+		// The spelling is not the file: a link committed in the project (`keys -> ~/.ssh`) leads elsewhere. Judge the
+		// resolved path too: inside the project by its path from the project root, outside it whole.
+		if r, ok := resolvedFrom(place, c); ok && !strings.HasPrefix(c, "-") {
+			if rel, inside := relInProject(place, r); inside {
+				for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+					if dotSegment(seg) || privateName(strings.ToLower(seg)) {
+						return true
+					}
+				}
+				if rel != "." && sensitiveReadPath(rel) {
+					return true
+				}
+			} else {
+				for _, seg := range strings.Split(filepath.ToSlash(r), "/") {
+					if dotSegment(seg) {
+						return true
+					}
+				}
+				if sensitiveReadPath(r) {
+					return true
+				}
+			}
+		}
 	}
 	return false
+}
+
+// resolvedFrom: path p (relative to the command's folder, or absolute) with its symlinks followed; ok=false when the
+// folder is unknown or the path cannot be resolved.
+func resolvedFrom(place grantPlace, p string) (string, bool) {
+	base := place.cwd
+	if base == "" {
+		base = place.project
+	}
+	if base == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(base, p)
+	}
+	r, err := resolvedOrParent(p)
+	return r, err == nil
+}
+
+// relInProject: resolved path r as a path from the project's resolved root, when it is inside the project.
+func relInProject(place grantPlace, r string) (string, bool) {
+	if place.project == "" {
+		return "", false
+	}
+	root, err := filepath.EvalSymlinks(place.project)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(root, r)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+// recursiveSearch: does this invocation walk folders? rg, fd, tree, du, ag and ack do by default; grep with -r, -R,
+// --recursive or -d recurse; ls with -R.
+func recursiveSearch(prog string, args []string) bool {
+	switch prog {
+	case "rg", "fd", "fdfind", "tree", "du", "ag", "ack", "rgrep":
+		return true
+	case "grep", "egrep", "fgrep":
+		for i, a := range args {
+			if grepRecursive.MatchString(a) || strings.HasPrefix(a, "--") && blockedOption(a, []string{"recursive", "dereference-recursive"}) ||
+				strings.HasPrefix(a, "--d") && strings.HasSuffix(a, "=recurse") || a == "-drecurse" ||
+				a == "-d" && i+1 < len(args) && args[i+1] == "recurse" {
+				return true
+			}
+		}
+	case "ls":
+		for _, a := range args {
+			if lsRecursive.MatchString(a) || strings.HasPrefix(a, "--") && blockedOption(a, []string{"recursive"}) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var (
+	grepRecursive = regexp.MustCompile(`^-[A-Za-z0-9]*[rR]`)
+	lsRecursive   = regexp.MustCompile(`^-[A-Za-z0-9]*R`)
+)
+
+// searchStaysInProject: a recursive search walks only folders inside the project: every path argument (and the
+// working folder, for a search with none) resolves inside it.
+func searchStaysInProject(place grantPlace, args []string) bool {
+	base := place.cwd
+	if base == "" {
+		base = place.project
+	}
+	if place.project == "" || !insideDir(place.project, base) {
+		return false
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if strings.HasPrefix(a, "~") {
+			return false
+		}
+		p := a
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(base, p)
+		}
+		if !insideDir(place.project, p) {
+			return false
+		}
+	}
+	return true
 }
 
 // grantWords splits s into shell words with quote removal: '...' is literal, "..." keeps all but \ before
@@ -1288,7 +1412,7 @@ var (
 		"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true, "ksh": true, "csh": true, "tcsh": true,
 		"python": true, "python2": true, "python3": true, "node": true, "php": true,
 		"lua": true, "deno": true, "bun": true, "npx": true, "pnpx": true, "java": true, "rscript": true, "tclsh": true,
-		"sqlite3": true, "psql": true, "mysql": true, "pwsh-preview": true,
+		"sqlite3": true, "sqlite": true, "psql": true, "mysql": true, "pwsh-preview": true, "pypy": true,
 	}
 )
 
@@ -1302,8 +1426,19 @@ var (
 // programName: the program a word names, lowercased, without its directory or a .exe.
 func programName(w string) string {
 	w = strings.ReplaceAll(w, `\`, "/")
-	return strings.TrimSuffix(strings.ToLower(path.Base(w)), ".exe")
+	name := strings.ToLower(path.Base(w))
+	for _, ext := range []string{".exe", ".cmd", ".bat", ".ps1"} {
+		name = strings.TrimSuffix(name, ext)
+	}
+	// A version on the name is the same program (python3.12, node22, php8.2, perl5.36, node-22).
+	if bare := programVersion.ReplaceAllString(name, ""); bare != "" {
+		name = bare
+	}
+	return name
 }
+
+// programVersion: a trailing version on a program name, with an optional dash before it.
+var programVersion = regexp.MustCompile(`-?[0-9][0-9.]*$`)
 
 // broadSubcommands: programs whose listed subcommands run arbitrary code or containers (`npm run <any script>`,
 // `go run ./x`, `docker run`). A bare program is refused too; any other subcommand (`npm test`, `docker ps`) is fine.
