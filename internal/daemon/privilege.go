@@ -219,9 +219,27 @@ func readEnforcedFile(path string) agentPolicyFile {
 
 // EnforcedReadPaths returns the folders outside projectDir its agent may read without asking. Only absolute, clean
 // entries are kept; anything else in the file is ignored rather than guessed at.
+//
+// The owner sets them in the project folder, but the hook reports the session's current folder, which may be a
+// subfolder: the nearest folder at or above projectDir that has an enforced policy file is the one used.
 func EnforcedReadPaths(projectDir string) []string {
-	path, err := EnforcedPolicyPath(projectDir)
-	if err != nil {
+	path := ""
+	for dir := filepath.Clean(projectDir); dir != ""; {
+		p, err := EnforcedPolicyPath(dir)
+		if err != nil {
+			return nil
+		}
+		if _, err := os.Stat(p); err == nil {
+			path = p
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	if path == "" {
 		return nil
 	}
 	var out []string
@@ -243,8 +261,8 @@ func ReadPathRefused(dir string) string {
 		return "the whole disk is too broad; name the folders, for example /etc or /var/log"
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if h := filepath.Clean(home); clean == h || insideDirLexical(clean, h) {
-			return "your home folder is too broad (it holds keys and tokens); name a folder inside it"
+		if h := filepath.Clean(home); clean == h || insideDirLexical(h, clean) {
+			return "that folder holds your home folder (keys and tokens); name a folder inside it"
 		}
 	}
 	if sensitiveReadPath(clean) {

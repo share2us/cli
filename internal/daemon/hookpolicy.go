@@ -121,7 +121,8 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 			path = cwd
 		}
 		// Grep searches a whole folder: outside the project it may name a file only (see readCommandInside).
-		searchesTree := tool == "Grep" && !insideDir(cwd, path) && isDirectory(path)
+		globPat, _ := input["pattern"].(string)
+		searchesTree := !insideDir(cwd, path) && (tool == "Grep" && isDirectory(path) || tool == "Glob" && strings.Contains(globPat, "**"))
 		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || searchesTree || !readableBy(cwd, EnforcedReadPaths(cwd), path) {
 			return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ") and the folders its owner allowed (s2u agent policy reads)."
 		}

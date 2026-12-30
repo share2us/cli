@@ -150,6 +150,11 @@ func readCommandInside(cwd string, readDirs []string, part string) bool {
 	case "uptime":
 		return len(args) == 0
 	case "ls":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "R") {
+				recursive = true // a recursive listing stays inside the project, like a recursive search
+			}
+		}
 		files, ok := peelFlags(map[string]bool{"-l": true, "-a": true, "-A": true, "-h": true, "-1": true, "-t": true, "-r": true,
 			"-S": true, "-R": true, "-d": true, "-F": true, "-i": true, "--full-time": true,
 			"--time-style=full-iso": true, "--time-style=long-iso": true, "--time-style=iso": true})

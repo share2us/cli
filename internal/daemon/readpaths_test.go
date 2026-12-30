@@ -38,12 +38,25 @@ func TestUnsafeReadShellHonoursQuotes(t *testing.T) {
 }
 
 func TestSensitiveReadPath(t *testing.T) {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for p, want := range map[string]bool{
+			filepath.Join(home, ".config", "gh", "hosts.yml"): true, filepath.Join(home, ".bash_history"): true,
+			filepath.Join(home, "logs", "app.log"): false,
+		} {
+			if got := sensitiveReadPath(p); got != want {
+				t.Errorf("sensitiveReadPath(%q) = %v, want %v", p, got, want)
+			}
+		}
+	}
 	for p, want := range map[string]bool{
 		"/etc/nginx/nginx.conf": false, "/var/log/syslog": false, "/etc/hosts": false,
 		"/etc/shadow": true, "/etc/sudoers": true, "/etc/sudoers.d/x": true, "/home/u/.ssh/config": true,
 		"/srv/app/.env": true, "/srv/app/.env.production": true, "/etc/ssl/private/k": true, "/etc/nginx/site.key": true,
 		"/proc/1/environ": true, "/root/x": true, "/home/u/.config/share2us/x": true, "/opt/x/id_ed25519.pub": true,
 		"/var/lib/docker/x": false, "/home/u/.docker/config.json": true,
+		"/private/etc/hosts": false, "/private/etc/ssl/private/k": true, "/var/lib/docker/volumes/db/_data/x": true,
+		"/etc/ssh/ssh_host_ed25519_key": true, "/etc/ssh/sshd_config": false, "/etc/wireguard/wg0.conf": true,
+		"/etc/NetworkManager/system-connections/home.nmconnection": true,
 	} {
 		if got := sensitiveReadPath(p); got != want {
 			t.Errorf("sensitiveReadPath(%q) = %v, want %v", p, got, want)
@@ -55,7 +68,7 @@ func TestReadPathRefused(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	for dir, refused := range map[string]bool{
 		"/etc": false, "/var/log": false, "/": true, "etc": true, home: true, filepath.Join(home, ".ssh"): true,
-		"/proc": true,
+		"/proc": true, filepath.Dir(home): true, filepath.Join(home, "logs"): false, filepath.Join(home, ".config"): true,
 	} {
 		if got := ReadPathRefused(dir) != ""; got != refused {
 			t.Errorf("ReadPathRefused(%q) refused=%v, want %v", dir, got, refused)
@@ -117,6 +130,22 @@ func TestReadFoldersInDeliveredPrompts(t *testing.T) {
 		if bash(no) {
 			t.Errorf("allowed %q", no)
 		}
+	}
+	for _, no := range []string{"ls -R " + outside, "ls -laR " + outside} {
+		if bash(no) {
+			t.Errorf("allowed a recursive listing %q outside the project", no)
+		}
+	}
+	if deny, _ := HookDecision(project, "Glob", map[string]any{"path": outside, "pattern": "**/*.conf"}, false); !deny {
+		t.Error("allowed a recursive Glob outside the project")
+	}
+	// From a subfolder of the project (the session cd'ed), the owner's read folders still apply.
+	sub := filepath.Join(project, "src")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if deny, _ := HookDecision(sub, "Bash", map[string]any{"command": "cat " + conf}, false); deny {
+		t.Error("read folders lost in a subfolder of the project")
 	}
 	if !read("Read", "file_path", conf) || read("Read", "file_path", filepath.Join(outside, ".env")) {
 		t.Fatal("Read tool: allowed folder or secret file handled wrongly")

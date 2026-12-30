@@ -35,7 +35,7 @@ func readableBy(cwd string, readDirs []string, path string) bool {
 // opens them up.
 var sensitiveDirs = map[string]bool{
 	".ssh": true, ".gnupg": true, ".aws": true, ".azure": true, ".kube": true, ".docker": true, ".password-store": true,
-	"gcloud": true, "share2us": true, ".terraform.d": true, "keyrings": true, "private": true,
+	"gcloud": true, "share2us": true, ".terraform.d": true, "keyrings": true,
 }
 
 // sensitiveFiles: file names that hold secrets wherever they are.
@@ -53,9 +53,25 @@ func sensitiveReadPath(p string) bool {
 		return true
 	}
 	slash := filepath.ToSlash(p)
-	for _, prefix := range []string{"/proc", "/sys", "/root", "/etc/sudoers.d", "/etc/ssl/private", "/var/lib/sss", "/run/secrets"} {
-		if slash == prefix || strings.HasPrefix(slash, prefix+"/") {
-			return true
+	// macOS: /etc, /var and /tmp live under /private; a resolved path is checked as the familiar one too.
+	trimmed := strings.TrimPrefix(slash, "/private")
+	for _, prefix := range []string{"/proc", "/sys", "/root", "/etc/sudoers.d", "/etc/ssl/private", "/var/lib/sss", "/run/secrets",
+		"/etc/wireguard", "/etc/NetworkManager/system-connections", "/var/lib/docker/volumes", "/etc/ipsec.d", "/etc/letsencrypt"} {
+		for _, cand := range []string{slash, trimmed} {
+			if cand == prefix || strings.HasPrefix(cand, prefix+"/") {
+				return true
+			}
+		}
+	}
+	// Inside a home folder, dotfiles and dot-folders hold shell history, tokens and app credentials (~/.config/gh,
+	// ~/.bash_history): refused.
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if rel, err := filepath.Rel(filepath.Clean(home), filepath.Clean(p)); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+				if strings.HasPrefix(part, ".") {
+					return true
+				}
+			}
 		}
 	}
 	parts := strings.Split(strings.ToLower(slash), "/")
@@ -69,7 +85,8 @@ func sensitiveReadPath(p string) bool {
 		}
 		if sensitiveFiles[part] || sensitiveDirs[part] || part == ".env" || strings.HasPrefix(part, ".env.") ||
 			strings.HasSuffix(part, ".key") || strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".p12") ||
-			strings.HasSuffix(part, ".pfx") || strings.HasSuffix(part, ".kdbx") || strings.HasPrefix(part, "id_rsa") ||
+			strings.HasSuffix(part, ".pfx") || strings.HasSuffix(part, ".kdbx") || strings.HasSuffix(part, "_key") ||
+			strings.HasPrefix(part, "ssh_host_") || strings.HasPrefix(part, "id_rsa") ||
 			strings.HasPrefix(part, "id_ed25519") || strings.HasPrefix(part, "id_ecdsa") {
 			return true
 		}
