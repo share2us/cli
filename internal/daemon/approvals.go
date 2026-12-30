@@ -969,10 +969,6 @@ func grantPrefixCovers(tool, pattern, text string) bool {
 			if prog == "go" && blockedOption(tok, goBuildOptions) {
 				return false
 			}
-			// curl and wget options that write a file or read a config (`curl -o`, `wget --output-document`).
-			if blockedOption(tok, programLongOptions[prog]) {
-				return false
-			}
 			// git archive -o/--output writes the archive anywhere.
 			if prog == "git" && gitSub == "archive" && gitShortArchiveOut.MatchString(tok) {
 				return false
@@ -1116,14 +1112,10 @@ var programOptions = []string{
 
 // shortWriteFlag: per-program short options that write a file or run a program.
 var shortWriteFlag = map[string]*regexp.Regexp{
-	"sort": regexp.MustCompile(`^-[A-Za-z]*o`),
-	"tree": regexp.MustCompile(`^-[A-Za-z]*o`),
-	"go":   regexp.MustCompile(`^-o`),
-	"rg":   regexp.MustCompile(`^-[A-Za-z]*z`), // -z (--search-zip) runs decompressors
-	// curl -o/-O write the download, -D the headers, -c the cookies; -K reads options from a file.
-	"curl": regexp.MustCompile(`^-[A-Za-z0-9#]*[oOKDc]`),
-	// wget -O/-o/-a write the download or log, -P picks the folder, -e runs a wgetrc command.
-	"wget":   regexp.MustCompile(`^-[A-Za-z0-9]*[OoPae]`),
+	"sort":   regexp.MustCompile(`^-[A-Za-z]*o`),
+	"tree":   regexp.MustCompile(`^-[A-Za-z]*o`),
+	"go":     regexp.MustCompile(`^-o`),
+	"rg":     regexp.MustCompile(`^-[A-Za-z]*z`), // -z (--search-zip) runs decompressors
 	"fd":     regexp.MustCompile(`^-[A-Za-z]*[xX]`),
 	"fdfind": regexp.MustCompile(`^-[A-Za-z]*[xX]`),
 }
@@ -1132,6 +1124,7 @@ var shortWriteFlag = map[string]*regexp.Regexp{
 // file that changes what is compiled and run.
 var goBuildOptions = []string{
 	"ldflags", "gcflags", "asmflags", "gccgoflags", "overlay", "compiler", "pgo", "toolexec", "extld", "extldflags",
+	"modfile", "mod", "C", // another go.mod, -mod=mod (fetches modules), -C (runs in another folder)
 }
 
 var (
@@ -1161,13 +1154,6 @@ func gitSubcommand(words []string) string {
 	return ""
 }
 
-// programLongOptions: per-program long options that write a file or read options from one.
-var programLongOptions = map[string][]string{
-	"curl": {"config", "output", "output-dir", "remote-name", "remote-name-all", "remote-header-name", "dump-header",
-		"cookie-jar", "stderr", "libcurl", "trace-ascii", "etag-save", "hsts", "alt-svc"},
-	"wget": {"output-document", "output-file", "append-output", "directory-prefix", "execute", "config"},
-}
-
 var gitShortArchiveOut = regexp.MustCompile(`^-[A-Za-z0-9]*o`)
 
 // gitProgramOptions: git long options whose value is a program to run or that move the repository git trusts
@@ -1189,6 +1175,13 @@ var (
 		"flock": true, "strace": true, "ltrace": true, "script": true, "su": true, "runuser": true, "chroot": true, "unshare": true,
 		"nsenter": true, "tmux": true, "screen": true, "parallel": true, "stdbuf": true, "taskset": true, "ionice": true, "rlwrap": true,
 		"tar": true, "rsync": true, "osascript": true, "gdb": true, "lldb": true, "xvfb-run": true, "dbus-launch": true,
+	}
+	// network transfer programs: they upload local files, read options and URL lists from files and reach any host,
+	// so no option list keeps a prefix of them narrow. Refused as prefixes; a grant on file covers only its exact text.
+	broadNetwork = map[string]bool{
+		"curl": true, "wget": true, "scp": true, "sftp": true, "ftp": true, "lftp": true, "tftp": true, "nc": true,
+		"ncat": true, "netcat": true, "socat": true, "telnet": true, "rclone": true, "aria2c": true, "http": true,
+		"https": true, "xh": true, // ssh and rsync: broadWrapper
 	}
 	// interpreters and shells: refused bare or with a flag that takes the code to run (bash -c, node -e); a script or
 	// module argument (`bash scripts/deploy.sh`, `python3 -m pytest`) is a specific command and fine.
@@ -1223,8 +1216,6 @@ var broadSubcommands = map[string]map[string]bool{
 	"make":    {},
 	"gradle":  {},
 	"mvn":     {},
-	"curl":    {},
-	"wget":    {},
 	"awk":     {},
 	"gawk":    {},
 	"busybox": {},
@@ -1271,10 +1262,12 @@ func BroadGrantPrefix(prefix string) string {
 	switch {
 	case broadWrapper[prog]:
 		return why()
+	case broadNetwork[prog]:
+		return "`" + all + "` moves data over the network (uploads, local files, any host); it is not granted as a prefix, so approve the exact command once"
 	case (prog == "npm" || prog == "pnpm" || prog == "yarn") && len(words) >= 3 && (words[1] == "run" || words[1] == "run-script") && !strings.HasPrefix(words[2], "-"):
 		// a named package script (`npm run lint`) is a specific command
 	case broadSubcommands[prog] != nil && (len(words) == 1 || broadSubcommands[prog][words[1]] || strings.HasPrefix(words[1], "-")):
-		if prog == "curl" || prog == "wget" || prog == "make" || prog == "gradle" || prog == "mvn" || prog == "awk" || prog == "gawk" || prog == "busybox" {
+		if prog == "make" || prog == "gradle" || prog == "mvn" || prog == "awk" || prog == "gawk" || prog == "busybox" {
 			if len(words) == 1 {
 				return why()
 			}
@@ -1304,6 +1297,12 @@ func BroadGrantPrefix(prefix string) string {
 		}
 		if strings.HasPrefix(words[1], "-") && !(strings.HasPrefix(prog, "python") && words[1] == "-m" && len(words) > 2) {
 			return why()
+		}
+		// a folder (`bash scripts/`, `python3 tools/`) would run any script the agent writes there: name the script.
+		for _, w := range words[1:] {
+			if strings.HasSuffix(w, "/") || strings.HasSuffix(w, `\`) {
+				return "`" + all + "` names a folder, so it would run any script the agent writes there; name the script itself"
+			}
 		}
 	}
 	return ""

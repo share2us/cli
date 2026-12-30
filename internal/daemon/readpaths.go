@@ -6,6 +6,7 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -47,7 +48,14 @@ var sensitiveFiles = map[string]bool{
 	"secrets.yml": true, "secrets.json": true, "token": true, ".npmrc": true, ".pypirc": true, "debian.cnf": true,
 	"opasswd": true, "chap-secrets": true, "pap-secrets": true, "tailscaled.state": true, ".htpasswd": true, "htpasswd": true,
 	"sasl_passwd": true, "sasl_passwd.db": true, "master.passwd": true, "spwd.db": true, "pwd.db": true,
+	"rclone.conf": true, "initial_root_password": true, "gitlab-secrets.json": true,
 }
+
+// shadowCopy: the password databases and their backup copies (shadow.bak, shadow.old, gshadow-, shadow~).
+var shadowCopy = regexp.MustCompile(`^g?shadow([-.~_].*)?$`)
+
+// macLibrary: a Library folder directly in a macOS home (/users/<name>/library), lower case.
+var macLibrary = regexp.MustCompile(`^/users/[^/]+/library(/|$)`)
 
 // sensitiveReadPath refuses secret-shaped paths: the folders and files above, .env files, private keys and
 // certificates' keys, /proc and /sys (process environments), /root and /etc/sudoers.d, /etc/ssl/private.
@@ -64,7 +72,8 @@ func sensitiveReadPath(p string) bool {
 		"/etc/wireguard", "/etc/NetworkManager/system-connections", "/var/lib/docker", "/var/lib/containers", "/etc/ipsec.d",
 		"/etc/letsencrypt", "/etc/kubernetes", "/etc/rancher", "/var/lib/rancher", "/var/lib/kubelet", "/var/backups",
 		"/etc/docker", "/var/lib/postgresql", "/var/lib/mysql", "/var/lib/tailscale", "/etc/pki", "/etc/cloudflared",
-		"/var/lib/acme", "/etc/ppp", "/dev", "/var/lib/samba/private", "/etc/openvpn"} {
+		"/var/lib/acme", "/etc/ppp", "/dev", "/var/lib/samba/private", "/etc/openvpn", "/etc/pve/priv", "/etc/gitlab",
+		"/var/lib/redis"} {
 		prefix = strings.ToLower(prefix)
 		for _, cand := range []string{slash, trimmed} {
 			if cand == prefix || strings.HasPrefix(cand, prefix+"/") {
@@ -77,6 +86,16 @@ func sensitiveReadPath(p string) bool {
 	// the project. The project's own dot-folders never reach here (readableBy allows the project first).
 	for _, part := range strings.Split(trimmed, "/") {
 		if strings.HasPrefix(part, ".") && part != "." && part != ".." {
+			return true
+		}
+	}
+	// macOS: ~/Library holds keychains, cookies, mail, messages and every app's data, for every user.
+	if macLibrary.MatchString(trimmed) {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		lib := strings.ToLower(filepath.ToSlash(filepath.Join(filepath.Clean(home), "Library")))
+		if trimmed == lib || strings.HasPrefix(trimmed, lib+"/") {
 			return true
 		}
 	}
@@ -93,7 +112,8 @@ func sensitiveReadPath(p string) bool {
 			strings.HasSuffix(part, ".key") || strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".p12") ||
 			strings.HasSuffix(part, ".pfx") || strings.HasSuffix(part, ".kdbx") || strings.HasSuffix(part, "_key") ||
 			strings.HasPrefix(part, "ssh_host_") || strings.HasSuffix(part, ".keytab") || strings.HasPrefix(part, "id_rsa") ||
-			strings.HasPrefix(part, "id_ed25519") || strings.HasPrefix(part, "id_ecdsa") {
+			strings.HasPrefix(part, "id_ed25519") || strings.HasPrefix(part, "id_ecdsa") ||
+			strings.HasSuffix(part, ".keyring") || shadowCopy.MatchString(part) {
 			return true
 		}
 	}

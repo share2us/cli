@@ -69,6 +69,13 @@ func TestSensitiveReadPath(t *testing.T) {
 		"/etc/postfix/sasl_passwd.db": true, "/var/lib/samba/private/secrets.tdb": true, "/etc/openvpn/client.conf": true,
 		"/var/lib/jenkins/.config/gh/hosts.yml": true, "/var/lib/jenkins/.bash_history": true, "/srv/app/.git/config": true,
 		"/opt/svc/.cache/x": true, "/var/lib/jenkins/jobs/x/log": false, "/etc/postfix/main.cf": false,
+		// review round 7
+		"/Users/bob/Library/Keychains/login.keychain-db": true, "/Users/bob/Library/Application Support/x/y": true,
+		"/users/bob/library": true, "/Users/bob/Documents/Library/x": false, "/opt/Library/x": false,
+		"/etc/pve/priv/authkey.key": true, "/etc/pve/priv/x": true, "/etc/ceph/ceph.client.admin.keyring": true,
+		"/home/u/app/rclone.conf": true, "/srv/x/rclone.conf": true, "/etc/gitlab/gitlab.rb": true, "/etc/gitlab/initial_root_password": true,
+		"/opt/gitlab/gitlab-secrets.json": true, "/var/lib/redis/dump.rdb": true, "/var/tmp/shadow.bak": true,
+		"/etc/shadow.old": true, "/etc/gshadow-": true, "/tmp/gshadow.bak": true, "/etc/shadowsocks/config.json": false,
 		// review round 6
 		"/etc/master.passwd": true, "/etc/spwd.db": true, "/private/etc/pwd.db": true, "/etc/passwd": false,
 		// review round 5
@@ -342,5 +349,21 @@ func TestNestedRepoDoesNotInheritReadFolders(t *testing.T) {
 	}
 	if got := ReadPolicyProject(sub); got != sub {
 		t.Errorf("submodule: ReadPolicyProject = %q, want itself", got)
+	}
+}
+
+// The daemon user's own ~/Library holds keychains, cookies and app data on macOS.
+func TestOwnLibraryIsSensitive(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no home folder")
+	}
+	for p, want := range map[string]bool{
+		filepath.Join(home, "Library", "Cookies", "Cookies.binarycookies"): true, filepath.Join(home, "Library"): true,
+		filepath.Join(home, "work", "Library", "x"): false,
+	} {
+		if got := sensitiveReadPath(p); got != want {
+			t.Errorf("sensitiveReadPath(%q) = %v, want %v", p, got, want)
+		}
 	}
 }
