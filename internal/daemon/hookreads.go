@@ -106,6 +106,11 @@ func readCommandInside(cwd string, readDirs []string, part string) bool {
 // readCommandInsideFrom: readCommandInside for a command run in dir (relative paths, and the folder read when the
 // command names none, are judged from it; "" when unknown: no relative path is accepted).
 func readCommandInsideFrom(cwd, dir string, readDirs []string, part string) bool {
+	return readCommandInsideAt(cwd, dir, false, readDirs, part)
+}
+
+// readCommandInsideAt is readCommandInsideFrom; remote judges paths as spelled (HookDecisionRemote).
+func readCommandInsideAt(cwd, dir string, remote bool, readDirs []string, part string) bool {
 	words, ok := shellWords(part)
 	if !ok {
 		return false
@@ -138,7 +143,7 @@ func readCommandInsideFrom(cwd, dir string, readDirs []string, part string) bool
 				}
 				path = filepath.Join(dir, path)
 			}
-			if recursive && !insideDir(cwd, path) || !readableBy(cwd, readDirs, path) {
+			if recursive && !inPlace(cwd, path, remote) || !readableAt(cwd, readDirs, path, remote) {
 				return false
 			}
 		}

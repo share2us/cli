@@ -51,6 +51,39 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 // workdir): a read command's relative paths, and the folder it reads when it names none, are judged from dir; with dir
 // unknown ("") a read command may name absolute paths only.
 func HookDecisionFrom(cwd, dir, tool string, input map[string]any, forceRestricted bool) (deny bool, reason string) {
+	return hookDecision(cwd, dir, false, tool, input, forceRestricted)
+}
+
+// HookDecisionRemote is HookDecision for a tool Codex runs on another machine (tool_target_is_remote): its folder is
+// unknown, so relative paths are asked; the owner's read folders are this machine's, so none apply; and read paths
+// are judged as spelled, inside the project or not, because this disk's links say nothing about that one.
+// Edits keep this disk's checks (fail closed).
+func HookDecisionRemote(cwd, tool string, input map[string]any, forceRestricted bool) (deny bool, reason string) {
+	return hookDecision(cwd, "", true, tool, input, forceRestricted)
+}
+
+// inPlace: path is inside dir, by where it leads on this disk, or as spelled for a remote tool.
+func inPlace(dir, path string, remote bool) bool {
+	if !remote {
+		return insideDir(dir, path)
+	}
+	if dir == "" || !filepath.IsAbs(path) {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// readableAt is readableBy, or for a remote tool inside the project as spelled: the owner's read folders are on this
+// machine, so none apply there.
+func readableAt(cwd string, readDirs []string, path string, remote bool) bool {
+	if remote {
+		return inPlace(cwd, path, true)
+	}
+	return readableBy(cwd, readDirs, path)
+}
+
+func hookDecision(cwd, dir string, remote bool, tool string, input map[string]any, forceRestricted bool) (deny bool, reason string) {
 	priv := AgentPolicy(cwd, forceRestricted)
 	policy := CompileRules(LoadRules(cwd), priv)
 	for _, rule := range policy.DisallowedTools {
@@ -81,6 +114,7 @@ func HookDecisionFrom(cwd, dir, tool string, input map[string]any, forceRestrict
 			return true, "Share2Us: a delivered prompt must identify the file it edits."
 		}
 		for _, path := range paths {
+			// A remote tool's edits keep this disk's checks too (fail closed): only its reads are judged as spelled.
 			if !insideDir(cwd, path) {
 				return true, "Share2Us: a delivered prompt may edit files only inside this project (" + cwd + ")."
 			}
@@ -118,7 +152,7 @@ func HookDecisionFrom(cwd, dir, tool string, input map[string]any, forceRestrict
 			return true, "Share2Us: delivered prompts may run only plain read commands; this one has an unbalanced quote."
 		}
 		for _, part := range parts {
-			if !anyRuleMatches(allowed, "Bash", map[string]any{"command": part}) || !readCommandInsideFrom(cwd, dir, readDirs, part) {
+			if !anyRuleMatches(allowed, "Bash", map[string]any{"command": part}) || !readCommandInsideAt(cwd, dir, remote, readDirs, part) {
 				return true, "Share2Us: a delivered prompt may run only read-only commands (ls, cat, grep and similar; not git status, which can run repository-configured programs); `" + part + "` would need your approval, or ask with s2u agent suggest-run. Run it yourself if you want it."
 			}
 		}
@@ -144,8 +178,8 @@ func HookDecisionFrom(cwd, dir, tool string, input map[string]any, forceRestrict
 		// Claude's Glob runs ripgrep --files --glob, where even a pattern without a slash (`*.conf`, `*`) matches at
 		// every depth: outside the project any Glob walks the whole folder, so it is refused there. Claude's LS lists
 		// recursively too (about 1000 entries), so it is the same tree walk.
-		searchesTree := !insideDir(cwd, path) && (tool == "Grep" && isDirectory(path) || tool == "Glob" || tool == "LS")
-		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || searchesTree || !readableBy(cwd, readDirsFor(cwd, forceRestricted), path) {
+		searchesTree := !inPlace(cwd, path, remote) && (tool == "Grep" && isDirectory(path) || tool == "Glob" || tool == "LS")
+		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || searchesTree || !readableAt(cwd, readDirsFor(cwd, forceRestricted), path, remote) {
 			return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ") and the folders its owner allowed (s2u agent policy reads)."
 		}
 		// Glob's pattern is matched from its path, but an absolute, home or `..` pattern reaches past it

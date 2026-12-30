@@ -204,3 +204,31 @@ func TestCodexHookSendsStrict(t *testing.T) {
 		}
 	}
 }
+
+// Review round 23: a Codex tool on a remote machine reads no local read folder and asks the grant check strictly.
+func TestCodexRemoteToolUsesNoLocalReadFolders(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	if _, err := daemon.WriteEnforcedReadPaths(project, []string{outside}); err != nil {
+		t.Fatal(err)
+	}
+	conf := filepath.Join(outside, "app.conf")
+	if err := os.WriteFile(conf, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	denied := func(s string) bool { return strings.Contains(s, `"permissionDecision":"deny"`) }
+	in := hookInput{SessionID: "x", CWD: project, ToolName: "Bash", ToolInput: map[string]any{"command": "cat " + conf}}
+	if out := runCodexHook(t, project, in, &fakeApprovalDaemon{decision: "deny"}); denied(out) {
+		t.Fatalf("locally, a file in a read folder was refused: %q", out)
+	}
+	in.ToolTargetIsRemote = true
+	f := &fakeApprovalDaemon{decision: "deny"}
+	if out := runCodexHook(t, project, in, f); !denied(out) {
+		t.Errorf("a remote read of a local read folder was allowed: %q", out)
+	}
+	for i, op := range f.calls {
+		if op == "approval-check" && f.args[i]["strict"] != "1" {
+			t.Errorf("the remote grant check was not strict: %v", f.args[i])
+		}
+	}
+}

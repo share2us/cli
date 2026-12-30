@@ -615,7 +615,14 @@ func (a app) codexPreToolUse(in hookInput, call func(daemonctl.Request) (daemonc
 	// before Codex's timeout, which would let the tool run.
 	deadline := time.Now().Add(approvalHold)
 	for _, c := range checks {
-		deny, reason := daemon.HookDecisionFrom(project, dir, c.Tool, c.Input, strict)
+		var deny bool
+		var reason string
+		if in.ToolTargetIsRemote {
+			// Not this machine's disk: no local read folders, and paths judged as spelled.
+			deny, reason = daemon.HookDecisionRemote(project, c.Tool, c.Input, strict)
+		} else {
+			deny, reason = daemon.HookDecisionFrom(project, dir, c.Tool, c.Input, strict)
+		}
 		if !deny {
 			continue
 		}
@@ -624,7 +631,8 @@ func (a app) codexPreToolUse(in hookInput, call func(daemonctl.Request) (daemonc
 			return
 		}
 		one := in
-		one.ToolName, one.ToolInput, one.CWD, one.strict = c.Tool, c.Input, dir, strict
+		// A remote tool's grant check is strict too: the owner's read folders are on this machine.
+		one.ToolName, one.ToolInput, one.CWD, one.strict = c.Tool, c.Input, dir, strict || in.ToolTargetIsRemote
 		hold := time.Until(deadline)
 		if hold < approvalPoll {
 			fmt.Fprintln(a.stdout, hookDeny(reason))

@@ -506,8 +506,9 @@ func TestGrantPrefixRoundNine(t *testing.T) {
 	for _, text := range []string{"cat ~/.ssh/id_rsa", "cat ~/.bash_history", "cat .env", "cat config/.env", "cat prod.env",
 		"cat id_rsa", "cat keys/server.pem", "cat tls.key", "cat a.p12", "cat b.pfx", "cat vault.kdbx", "cat ceph.keyring",
 		"cat aws-credentials.txt", "cat app.secret", "cat x.secrets", "cat /etc/shadow", "cat /etc/ssl/private/k",
-		"cat ~/.aws/config", "cat .aws/credentials", "cat ~", "cat ~root/x", "cat /proc/1/environ", "cat /home/u",
-		"cat -rn x /", "cat /home"} {
+		"cat ~/.aws/config", "cat .aws/credentials", "cat ~root/x", "cat /proc/1/environ"} {
+		// Round 23: `cat ~`, `cat /home/u`, `cat /home` and `cat -rn x /` (a broad folder, not a secret path) moved out:
+		// the breadth rule is for what a recursive search walks (TestGrantPrefixRoundTwentyThree).
 		if grantPrefixCovers(testAt, "Bash", "cat ", text) {
 			t.Errorf("cat grant covered %q", text)
 		}
@@ -1632,5 +1633,128 @@ func TestExactSearchHonoursStrict(t *testing.T) {
 	}
 	if grantPrefixCovers(grantPlace{project: project, cwd: project, strict: true}, "Grep", text, text) {
 		t.Errorf("the exact grant %q used a read folder under the strict override", text)
+	}
+}
+
+// Review round 23.
+func TestGrantPrefixRoundTwentyThree(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	// 1. The breadth rule (the disk, /home, a home folder, /var...) is for what a recursive search walks, not for
+	// every path word: listing or sizing a broad folder is covered. The secret-path rule still applies to every word.
+	for _, c := range []struct{ pattern, text string }{
+		{"ls ", "ls /usr"}, {"ls ", "ls /home/alice"}, {"df -h /", "df -h /"}, {"ls /home/alice", "ls /home/alice"},
+		{"stat ", "stat /var"},
+	} {
+		if !grantPrefixCovers(testAt, "Bash", c.pattern, c.text) {
+			t.Errorf("%q does not cover %q", c.pattern, c.text)
+		}
+	}
+	// A search's pattern is not a path: its name and dot rules are skipped there (a -f file stays checked).
+	for _, c := range []struct{ pattern, text string }{
+		{"grep ", `grep -n ".env" Makefile`}, {"rg ", "rg credentials docs/"}, {"grep ", "grep -n -e .env Makefile"},
+		{"git grep ", "git grep -n .env"}, {"grep ", "grep -- .ssh Makefile"},
+	} {
+		if !grantPrefixCovers(testAt, "Bash", c.pattern, c.text) {
+			t.Errorf("%q does not cover %q", c.pattern, c.text)
+		}
+	}
+	for _, c := range []struct{ pattern, text string }{
+		{"cat ", "cat .env"}, {"grep ", "grep -n x .env"}, {"grep ", "grep -f .env Makefile"},
+		{"grep ", "grep -n .env -e x Makefile"}, {"grep ", "grep -n x credentials/a"}, {"ls ", "ls ~/.ssh"},
+		{"grep ", "grep --label .env x"}, {"rg ", "rg --files .ssh"}, {"cat ", "cat /etc/ssl/private/k"},
+	} {
+		if grantPrefixCovers(testAt, "Bash", c.pattern, c.text) {
+			t.Errorf("%q covered %q", c.pattern, c.text)
+		}
+	}
+	// The same for an exact grant: the pattern is neither a private name nor a search root.
+	for _, text := range []string{`grep -n ".env" Makefile`, "rg credentials docs/", "rg /api/v1 src", "ls /home/alice"} {
+		if !grantPrefixCovers(testAt, "Bash", text, text) {
+			t.Errorf("the exact grant %q is not covered", text)
+		}
+	}
+	for _, text := range []string{"grep -n x .env", "rg /api/v1 /etc", "rg --files /etc"} {
+		if grantPrefixCovers(testAt, "Bash", text, text) {
+			t.Errorf("the exact grant %q is covered", text)
+		}
+	}
+	// The breadth rule still holds for an exact Grep or Glob of a broad folder.
+	for _, in := range []map[string]any{{"pattern": "x", "path": "/"}, {"pattern": "x", "path": home}, {"pattern": "x", "path": "~"}} {
+		for _, tool := range []string{"Grep", "Glob", "LS"} {
+			text := ActionText(tool, in)
+			if grantPrefixCovers(testAt, tool, text, text) {
+				t.Errorf("the exact grant %q is covered", text)
+			}
+		}
+	}
+	// 2. A search's pattern is not a search root.
+	for _, c := range []struct{ pattern, text string }{
+		{"rg ", "rg /api/v1 src"}, {"grep -rn ", "grep -rn /usr/bin ."}, {"rg ", "rg -n /etc"}, {"grep -r ", "grep -r -e /usr ."},
+		{"grep -r ", "grep -r --reg /usr ."},
+	} {
+		if !grantPrefixCovers(testAt, "Bash", c.pattern, c.text) {
+			t.Errorf("%q does not cover %q", c.pattern, c.text)
+		}
+	}
+	for _, c := range []struct{ pattern, text string }{
+		{"rg ", "rg /api/v1 /etc"}, {"grep -rn ", "grep -rn x /usr"}, {"rg ", "rg --files /etc"}, {"rg ", "rg /etc --files"},
+		{"grep ", "grep /etc -e x -r"}, {"grep -rn ", "grep -rn -e /usr/bin /etc"}, {"grep -r ", "grep -r --regexp /x /etc"},
+		{"grep -r ", "grep -r --reg /x /etc"}, {"rg ", "rg -g x /etc"}, {"grep -r ", "grep -r -f /etc/hosts ."},
+		{"grep -r ", "grep -r -ref /etc/hosts ."}, {"rg ", "rg -g /etc x"}, {"rg ", "rg x /"}, {"rg ", "rg x /home"}, {"grep -r ", "grep -r x ~"},
+		{"ls -R ", "ls -R /home/alice"},
+	} {
+		if grantPrefixCovers(testAt, "Bash", c.pattern, c.text) {
+			t.Errorf("%q covered %q", c.pattern, c.text)
+		}
+	}
+}
+
+// Review round 23, 3: a tool Codex runs on another machine is judged without this machine's read folders or disk.
+func TestRemoteToolReadsAreJudgedAsSpelled(t *testing.T) {
+	cfg := t.TempDir()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return cfg, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	project, outside := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "app.conf"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteEnforcedReadPaths(project, []string{outside}); err != nil {
+		t.Fatal(err)
+	}
+	// A link in the project to another folder: here it leads out, there it may not exist at all.
+	elsewhere := t.TempDir()
+	if err := os.Symlink(elsewhere, filepath.Join(project, "lnk")); err != nil {
+		t.Skip(err)
+	}
+	if deny, _ := HookDecisionFrom(project, project, "Bash", map[string]any{"command": "cat " + filepath.Join(project, "lnk", "a")}, false); !deny {
+		t.Fatal("locally, a file through a link out of the project is allowed")
+	}
+	conf := filepath.Join(outside, "app.conf")
+	bash := func(cmd string) map[string]any { return map[string]any{"command": cmd} }
+	if deny, why := HookDecisionFrom(project, project, "Bash", bash("cat "+conf), false); deny {
+		t.Fatalf("locally, a file in a read folder is refused: %s", why)
+	}
+	for _, cmd := range []string{"cat " + conf, "cat /etc/hosts", "head -n 3 " + conf, "cat README.md"} {
+		if deny, _ := HookDecisionRemote(project, "Bash", bash(cmd), false); !deny {
+			t.Errorf("remote %q was allowed", cmd)
+		}
+	}
+	if deny, _ := HookDecisionRemote(project, "Read", map[string]any{"file_path": conf}, false); !deny {
+		t.Error("a remote Read of a local read folder was allowed")
+	}
+	for _, cmd := range []string{"cat " + filepath.Join(project, "lnk", "app.conf"), "ls " + project, "wc -l", "ls -R " + filepath.Join(project, "lnk")} {
+		if deny, why := HookDecisionRemote(project, "Bash", bash(cmd), false); deny {
+			t.Errorf("remote %q (inside the project as spelled) was refused: %s", cmd, why)
+		}
+	}
+	if deny, why := HookDecisionRemote(project, "Read", map[string]any{"file_path": filepath.Join(project, "lnk", "x")}, false); deny {
+		t.Errorf("a remote Read inside the project as spelled was refused: %s", why)
+	}
+	if deny, why := HookDecisionRemote(project, "LS", map[string]any{"path": filepath.Join(project, "lnk")}, false); deny {
+		t.Errorf("a remote LS inside the project as spelled was refused: %s", why)
+	}
+	if deny, _ := HookDecisionRemote(project, "Read", map[string]any{"file_path": project + "/../x"}, false); !deny {
+		t.Error("a remote Read climbing out of the project was allowed")
 	}
 }

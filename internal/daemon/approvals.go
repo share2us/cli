@@ -910,7 +910,17 @@ func exactSearchStays(place grantPlace, tool, text string) bool {
 		return false
 	}
 	if p != "" && (filepath.IsAbs(p) || strings.HasPrefix(p, "~")) {
-		return true // the owner saw this folder
+		// The owner saw this folder; a search of the whole disk, /home or a home folder (Claude's LS lists a tree too)
+		// still reads too much.
+		full := p
+		if strings.HasPrefix(p, "~") {
+			home, err := os.UserHomeDir()
+			if err != nil || home == "" || p != "~" && !strings.HasPrefix(p, "~/") {
+				return false
+			}
+			full = home + p[1:]
+		}
+		return readPathTooBroad(full) == ""
 	}
 	if place.cwd == "" || place.project == "" {
 		return false
@@ -1006,7 +1016,14 @@ func simpleCommandPlaceAllowed(place grantPlace, text string) bool {
 	if prog == "git" && !gitRunsInProject(place, all[at:]) {
 		return false
 	}
-	for _, w := range all[at+1:] {
+	pats := searchPatternWords(prog, all[at+1:])
+	for i, w := range all[at+1:] {
+		if pats[i] {
+			if privateWord(place, w, true) {
+				return false
+			}
+			continue
+		}
 		for _, tok := range optionTokens(w) {
 			if privatePathWord(place, tok) {
 				return false
@@ -1306,10 +1323,12 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 	if prog == "git" {
 		gitSub = gitSubcommand(all[at:])
 	}
-	for _, w := range all[at+1:] {
+	pats := searchPatternWords(prog, all[at+1:])
+	for i, w := range all[at+1:] {
 		for _, tok := range optionTokens(w) {
-			// A private path as an argument or an option's value (`cat ~/.ssh/id_rsa`, `grep --file=.env`).
-			if privatePathWord(place, tok) {
+			// A private path as an argument or an option's value (`cat ~/.ssh/id_rsa`, `grep --file=.env`); a search's
+			// pattern is not a path, so only the secret-path rules apply to it.
+			if privateWord(place, tok, pats[i]) {
 				return false
 			}
 			if blockedOption(tok, programOptions) {
@@ -1357,6 +1376,12 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 // (a leading ~ is the daemon user's home), or an absolute folder too broad for a read folder (ReadPathRefused: `/`,
 // a home folder). Best-effort: it catches the usual spellings, not every way to name a file.
 func privatePathWord(place grantPlace, w string) bool {
+	return privateWord(place, w, false)
+}
+
+// privateWord is privatePathWord; for a search's pattern word (searchPatternWords) the private-name and dot-segment
+// rules are skipped (`grep -n ".env" Makefile`, `rg credentials docs/`), as it names no file.
+func privateWord(place grantPlace, w string, pattern bool) bool {
 	cands := []string{w}
 	for i := 0; i < len(w); i++ {
 		if w[i] == '=' {
@@ -1390,6 +1415,9 @@ func privatePathWord(place grantPlace, w string) bool {
 		}
 		if resolved && !whole && !strings.HasPrefix(c, "-") {
 			if rel, inside := relInProject(place, r); inside {
+				if pattern {
+					continue
+				}
 				for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
 					if dotSegment(seg) || privateName(strings.ToLower(seg)) {
 						return true
@@ -1404,14 +1432,14 @@ func privatePathWord(place grantPlace, w string) bool {
 		// Outside the project (or where the folder is unknown): the spelling and the target, whole.
 		// Segments are split at `/` only: a backslash here is a literal character (`grep 'a\.b'`), not a separator.
 		for _, seg := range strings.Split(c, "/") {
-			if dotSegment(seg) || privateName(strings.ToLower(seg)) {
+			if !pattern && (dotSegment(seg) || privateName(strings.ToLower(seg))) {
 				return true
 			}
 		}
 		if filepath.IsAbs(c) {
-			// A secret path, or a folder too broad to name (`/`, `/home`, a home folder): a recursive search of it
-			// would read every dotfile below.
-			if sensitiveReadPath(filepath.Clean(c)) || ReadPathRefused(c) != "" {
+			// A secret path. A folder too broad to name (`/`, `/home`, a home folder) is fine to list or size
+			// (`ls /home/alice`, `df -h /`); a recursive search stays inside the project (searchStaysInProject).
+			if sensitiveReadPath(filepath.Clean(c)) {
 				return true
 			}
 		} else if strings.ContainsAny(c, "/\\") && sensitiveReadPath(filepath.Clean(c)) {
@@ -1419,7 +1447,7 @@ func privatePathWord(place grantPlace, w string) bool {
 		}
 		if resolved && !strings.HasPrefix(c, "-") {
 			for _, seg := range strings.Split(filepath.ToSlash(r), "/") {
-				if dotSegment(seg) {
+				if !pattern && dotSegment(seg) {
 					return true
 				}
 			}
@@ -1592,7 +1620,12 @@ func searchStaysInProject(place grantPlace, prog string, args []string) bool {
 		}
 		return insideDir(place.project, p)
 	}
-	for _, a := range args {
+	// A search's pattern (`rg /api/v1 src`) is not a folder it walks.
+	pats := searchPatternWords(prog, args)
+	for i, a := range args {
+		if pats[i] {
+			continue
+		}
 		if strings.HasPrefix(a, "-") {
 			// A list of paths read from a file (`du --files0-from=list`) can name any folder.
 			if fileListOption(prog, a) {
@@ -1878,6 +1911,14 @@ func isFile(p string) bool {
 
 // gitSubcommand: the subcommand in a git command's words (the first is git itself), after its global options.
 func gitSubcommand(words []string) string {
+	if i := gitSubcommandAt(words); i > 0 {
+		return words[i]
+	}
+	return ""
+}
+
+// gitSubcommandAt: the index in words (words[0] is git) of git's subcommand, or -1.
+func gitSubcommandAt(words []string) int {
 	for i := 1; i < len(words); i++ {
 		w := words[i]
 		if gitGlobalWithValue[w] {
@@ -1887,9 +1928,114 @@ func gitSubcommand(words []string) string {
 		if strings.HasPrefix(w, "-") {
 			continue
 		}
-		return w
+		return i
 	}
-	return ""
+	return -1
+}
+
+// searchFlagsNoValue: per search program, the short options that take no value (a bundle of them, or digits, as
+// grep's `-5`, takes none either).
+var searchFlagsNoValue = map[string]string{
+	"grep": "inrRlLcvwxshHoqFEPIazZTUb", "rg": "inlLcvwxsSHIoqFuUzaPNp", "ag": "ilLcvwsSQuUa", "ack": "iIlLcvwQhHsn",
+}
+
+// searchLongNoValue: long options of the search programs that take no value.
+var searchLongNoValue = map[string]bool{"line-number": true, "ignore-case": true, "files-with-matches": true,
+	"files-without-match": true, "count": true, "invert-match": true, "word-regexp": true, "line-regexp": true,
+	"fixed-strings": true, "extended-regexp": true, "perl-regexp": true, "no-messages": true, "no-filename": true,
+	"with-filename": true, "only-matching": true, "quiet": true, "silent": true, "recursive": true, "hidden": true,
+	"no-ignore": true, "smart-case": true, "case-sensitive": true, "no-heading": true, "heading": true, "literal": true,
+	"null": true}
+
+// searchPatternWords: the indexes in args (a search program's arguments, after the program) of the words that are
+// its search pattern, not a path: the value of -e/--regexp when one is given, else the first argument that is not an
+// option. -f/--file names a file, which stays a path. Every option before it must be known to take no value, and
+// none after it may name a pattern or a file; otherwise no word is taken as the pattern (all stay paths), as it is
+// for any program that is not a search or a search that takes no pattern (`rg --files`).
+func searchPatternWords(prog string, args []string) map[int]bool {
+	kind := prog
+	switch prog {
+	case "egrep", "fgrep", "rgrep":
+		kind = "grep"
+	case "git":
+		at := gitSubcommandAt(append([]string{"git"}, args...))
+		if at < 0 || args[at-1] != "grep" {
+			return nil
+		}
+		pats := searchPatternWords("grep", args[at:])
+		out := map[int]bool{}
+		for i := range pats {
+			out[at+i] = true
+		}
+		return out
+	}
+	short, ok := searchFlagsNoValue[kind]
+	if !ok {
+		return nil
+	}
+	explicit := false
+	values := map[int]bool{}
+	first := -1
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if first < 0 && i+1 < len(args) {
+				first = i + 1
+			}
+			break
+		}
+		if a == "-" || !strings.HasPrefix(a, "-") {
+			if first < 0 {
+				first = i
+			}
+			continue
+		}
+		if long, ok := strings.CutPrefix(a, "--"); ok {
+			name, _, eq := strings.Cut(long, "=")
+			switch {
+			case kind != "ag" && kind != "ack" && blockedOption(a, []string{"regexp"}):
+				explicit = true
+				if !eq {
+					values[i+1] = true
+					i++
+				}
+			case kind != "ag" && kind != "ack" && blockedOption(a, []string{"file"}):
+				explicit = true
+				if !eq {
+					i++ // the file stays a path
+				}
+			case eq && !blockedOption(a, []string{"files", "file", "regexp", "type-list"}):
+			case searchLongNoValue[name]:
+			default:
+				return nil // an option that may take the next word as its value
+			}
+			continue
+		}
+		letters := a[1:]
+		for j, r := range letters {
+			if r >= '0' && r <= '9' || strings.ContainsRune(short, r) {
+				continue
+			}
+			if (r == 'e' || r == 'f') && kind != "ag" && kind != "ack" {
+				explicit = true
+				if j == len(letters)-1 {
+					if r == 'e' {
+						values[i+1] = true
+					}
+					i++
+				}
+				break
+			}
+			return nil
+		}
+	}
+	if explicit {
+		return values
+	}
+	if first < 0 {
+		return nil
+	}
+	return map[int]bool{first: true}
 }
 
 var (
