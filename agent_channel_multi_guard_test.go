@@ -60,11 +60,11 @@ func ageTypedGuard(t *testing.T, request string, by time.Duration) {
 // Slice 2b: with the daemon unreachable the hook denies while ANY open record remains, not just the oldest.
 func TestTwoTypedHopsFailClosedWithoutDaemon(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
+	if err := daemon.AddTypedGuard("session-1", "request-1", 123); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(5 * time.Millisecond)
-	if err := daemon.BeginTypedGuard("session-1", "request-2", 123); err != nil {
+	if err := daemon.AddTypedGuard("session-1", "request-2", 123); err != nil {
 		t.Fatal(err)
 	}
 	if out := runPreToolUseNoDaemon(t, "session-1"); !strings.Contains(out, `"permissionDecision":"deny"`) {
@@ -83,10 +83,10 @@ func TestTwoTypedHopsFailClosedWithoutDaemon(t *testing.T) {
 // Ending one lease keeps the other's record and the window guard.
 func TestEndingOneTypedHopKeepsTheOthersGuard(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
+	if err := daemon.AddTypedGuard("session-1", "request-1", 123); err != nil {
 		t.Fatal(err)
 	}
-	if err := daemon.BeginTypedGuard("session-1", "request-2", 123); err != nil {
+	if err := daemon.AddTypedGuard("session-1", "request-2", 123); err != nil {
 		t.Fatal(err)
 	}
 	if err := daemon.EndTypedGuard("session-1", "request-1"); err != nil {

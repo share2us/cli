@@ -214,7 +214,13 @@ func BeginTypedGuard(session, request string, pid int) error {
 	return beginTypedGuard(session, request, pid, false)
 }
 
-func beginTypedGuard(session, request string, pid int, queued bool) error {
+// AddTypedGuard writes a task's marker beside any others in the session (no replacing). Today's delivery uses
+// BeginTypedGuard; this is for several open tasks per window (slice 2c).
+func AddTypedGuard(session, request string, pid int) error {
+	return writeTypedGuard(session, request, pid, false)
+}
+
+func writeTypedGuard(session, request string, pid int, queued bool) error {
 	if request == "" || pid <= 1 {
 		return os.ErrInvalid
 	}
@@ -224,6 +230,22 @@ func beginTypedGuard(session, request string, pid int, queued bool) error {
 	}
 	return writeGuardFile(path, terminalGuardRecord{Session: session, Request: request, PID: pid, Queued: queued,
 		Created: time.Now().UTC()})
+}
+
+func beginTypedGuard(session, request string, pid int, queued bool) error {
+	if err := writeTypedGuard(session, request, pid, queued); err != nil {
+		return err
+	}
+	// Delivery still guards one typed task per window at a time (until slice 2c), so a new task replaces any other
+	// marker in the session, as the old single file did: a leftover (a daemon restart, a missed end) must not keep
+	// the window read-only after the task that replaced it ends.
+	for _, e := range typedGuardEntries(session) {
+		if e.record.Request != request {
+			other := e.record.Request
+			_ = removeGuardFileIf(e.path, session, func(r terminalGuardRecord) bool { return r.Request == other })
+		}
+	}
+	return nil
 }
 
 // typedGuardEntry is one open typed-guard record and the file it lives in.

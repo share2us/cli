@@ -15,14 +15,14 @@ import (
 
 func TestTypedGuardTwoRecordsInOneSession(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	if err := BeginTypedGuard("s1", "req-z", 123); err != nil {
+	if err := AddTypedGuard("s1", "req-z", 123); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(5 * time.Millisecond)
-	if err := BeginTypedGuard("s1", "req-a", 123); err != nil {
+	if err := AddTypedGuard("s1", "req-a", 123); err != nil {
 		t.Fatal(err)
 	}
-	if err := BeginTypedGuard("s2", "req-other", 123); err != nil {
+	if err := AddTypedGuard("s2", "req-other", 123); err != nil {
 		t.Fatal(err)
 	}
 	// Oldest first by the stored creation time: neither the name nor the file's mtime decides.
@@ -62,13 +62,13 @@ func TestTypedGuardTwoRecordsInOneSession(t *testing.T) {
 
 func TestEndTerminalSessionRemovesOnlyThatPIDsRecords(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	if err := BeginTypedGuard("s1", "req-old-process", 100); err != nil {
+	if err := AddTypedGuard("s1", "req-old-process", 100); err != nil {
 		t.Fatal(err)
 	}
-	if err := BeginTypedGuard("s1", "req-other-1", 200); err != nil {
+	if err := AddTypedGuard("s1", "req-other-1", 200); err != nil {
 		t.Fatal(err)
 	}
-	if err := BeginTypedGuard("s1", "req-old-process-2", 100); err != nil {
+	if err := AddTypedGuard("s1", "req-old-process-2", 100); err != nil {
 		t.Fatal(err)
 	}
 	EndTerminalSession("s1", 100)
@@ -83,7 +83,7 @@ func TestLegacyTypedGuardHonouredThenRemoved(t *testing.T) {
 	if err := writeTerminalGuard("s1", "active", terminalGuardRecord{Session: "s1", Request: "req-legacy", PID: 123}); err != nil {
 		t.Fatal(err)
 	}
-	if err := BeginTypedGuard("s1", "req-new", 123); err != nil {
+	if err := AddTypedGuard("s1", "req-new", 123); err != nil {
 		t.Fatal(err)
 	}
 	if got := TypedGuardRequests("s1"); !reflect.DeepEqual(got, []string{"req-legacy", "req-new"}) {
@@ -122,10 +122,10 @@ func TestLegacyTypedGuardHonouredThenRemoved(t *testing.T) {
 
 func TestClearOrphanTypedGuardPerRecord(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	if err := BeginTypedGuard("s1", "req-stale", 123); err != nil {
+	if err := AddTypedGuard("s1", "req-stale", 123); err != nil {
 		t.Fatal(err)
 	}
-	if err := BeginTypedGuard("s1", "req-fresh", 123); err != nil {
+	if err := AddTypedGuard("s1", "req-fresh", 123); err != nil {
 		t.Fatal(err)
 	}
 	path, _ := typedGuardPath("s1", "req-stale")
@@ -163,7 +163,7 @@ func TestClearOrphanTypedGuardPerRecord(t *testing.T) {
 func TestOnePromptBindsOneMarker(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	for _, r := range []string{"req-1", "req-2"} {
-		if err := BeginTypedGuard("s1", r, 123); err != nil {
+		if err := AddTypedGuard("s1", r, 123); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -173,5 +173,26 @@ func TestOnePromptBindsOneMarker(t *testing.T) {
 	}
 	if TypedGuardPromptID("s1", "req-1") != "p-1" || TypedGuardPromptID("s1", "req-2") != "" {
 		t.Fatalf("bound req-1=%q req-2=%q", TypedGuardPromptID("s1", "req-1"), TypedGuardPromptID("s1", "req-2"))
+	}
+}
+
+// Today's delivery (one typed task per window): starting a task replaces a leftover marker, as the single file did,
+// so the leftover cannot keep the window read-only after the new task ends.
+func TestBeginTypedGuardReplacesALeftover(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := AddTypedGuard("s1", "req-left", 123); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddTypedGuard("s2", "req-other-window", 123); err != nil {
+		t.Fatal(err)
+	}
+	if err := BeginTypedGuard("s1", "req-new", 123); err != nil {
+		t.Fatal(err)
+	}
+	if got := TypedGuardRequests("s1"); len(got) != 1 || got[0] != "req-new" {
+		t.Fatalf("s1 markers = %v, want only req-new", got)
+	}
+	if got := TypedGuardRequests("s2"); len(got) != 1 {
+		t.Fatalf("another window's marker was removed: %v", got)
 	}
 }
