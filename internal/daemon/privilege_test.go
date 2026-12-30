@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -237,4 +238,54 @@ func containsPattern(list []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// A policy file that does not parse is not silently replaced by a read-folder write, is reported once in the
+// daemon log and to the policy commands, and `read_paths: /var/log` (one string) reads as a one-item list.
+func TestPolicyParseProblems(t *testing.T) {
+	project := newProject(t)
+	path, err := EnforcedPolicyPath(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bad := "privilege: standard\nread_paths: [unclosed\n"
+	if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteEnforcedReadPaths(project, []string{"/etc"}); err == nil || !strings.Contains(err.Error(), path) {
+		t.Errorf("WriteEnforcedReadPaths over an unparsable file: err = %v, want an error naming %s", err, path)
+	}
+	if got, _ := os.ReadFile(path); string(got) != bad {
+		t.Errorf("the unparsable file was overwritten: %q", got)
+	}
+	if probs := PolicyProblems(project); len(probs) != 1 || !strings.Contains(probs[0], path) {
+		t.Errorf("PolicyProblems = %q, want one line naming %s", probs, path)
+	}
+	var logged []string
+	SetPolicyWarn(func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) })
+	t.Cleanup(func() { SetPolicyWarn(nil) })
+	for i := 0; i < 3; i++ {
+		if got := AgentPolicy(project, false); got != PrivilegeRestricted {
+			t.Fatalf("unparsable policy resolved to %s", got)
+		}
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], path) {
+		t.Errorf("daemon log lines = %q, want one naming %s", logged, path)
+	}
+	// one string for read_paths
+	if err := os.WriteFile(path, []byte("privilege: standard\nread_paths: /var/log\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := EnforcedReadPaths(project); len(got) != 1 || got[0] != "/var/log" {
+		t.Errorf("read_paths as one string = %v, want [/var/log]", got)
+	}
+	if got := AgentPolicy(project, false); got != PrivilegeStandard {
+		t.Errorf("read_paths as one string made the policy %s", got)
+	}
+	if probs := PolicyProblems(project); len(probs) != 0 {
+		t.Errorf("PolicyProblems for a good file = %q", probs)
+	}
 }

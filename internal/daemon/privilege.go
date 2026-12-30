@@ -7,12 +7,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -91,7 +93,7 @@ type agentPolicyFile struct {
 	// ReadPaths are folders outside the project a delivered prompt may read without asking (owner, 2026-12-30):
 	// a homelab agent reads /etc or /var/log all the time. Only the enforced file is read for them (the in-repo file
 	// could widen what the agent may read), and sensitive paths stay refused inside them (sensitiveReadPath).
-	ReadPaths []string `yaml:"read_paths,omitempty"`
+	ReadPaths stringList `yaml:"read_paths,omitempty"`
 }
 
 // EnforcedPolicyPath is where the policy the daemon OBEYS lives: outside the
@@ -131,6 +133,78 @@ func repoPolicyPath(projectDir string) string {
 		return ""
 	}
 	return filepath.Join(projectDir, ".s2u", "policy.yaml")
+}
+
+// policyWarn reports, once per file version, a policy file that does not parse (the daemon sets it to its log).
+var policyWarn struct {
+	mu   sync.Mutex
+	f    func(format string, args ...any)
+	seen map[string]string
+}
+
+// SetPolicyWarn sets where unparsable policy files are reported (the daemon's log); nil turns it off.
+func SetPolicyWarn(f func(format string, args ...any)) {
+	policyWarn.mu.Lock()
+	defer policyWarn.mu.Unlock()
+	policyWarn.f, policyWarn.seen = f, map[string]string{}
+}
+
+func warnPolicyOnce(path, problem string) {
+	key := problem
+	if info, err := os.Stat(path); err == nil {
+		key += info.ModTime().String() + fmt.Sprint(info.Size())
+	}
+	policyWarn.mu.Lock()
+	defer policyWarn.mu.Unlock()
+	if policyWarn.f == nil || policyWarn.seen[path] == key {
+		return
+	}
+	policyWarn.seen[path] = key
+	policyWarn.f("agent policy: %s", problem)
+}
+
+// PolicyProblems lists, one clear line each, the policy files for projectDir (the enforced files for it and for the
+// project its read folders come from, and the in-repo file) that exist but cannot be read or parsed, or name no
+// valid privilege. Such a file makes the agent restricted until it is fixed.
+func PolicyProblems(projectDir string) []string {
+	var out []string
+	seen := map[string]bool{}
+	check := func(path string, required bool) {
+		if path == "" || seen[path] {
+			return
+		}
+		seen[path] = true
+		if _, problem := parsePolicyFile(path, required); problem != "" {
+			out = append(out, problem)
+		}
+	}
+	if p, err := EnforcedPolicyPath(projectDir); err == nil {
+		check(p, true)
+	}
+	if p, err := EnforcedPolicyPath(ReadPolicyProject(projectDir)); err == nil {
+		check(p, true)
+	}
+	check(repoPolicyPath(projectDir), false)
+	return out
+}
+
+// stringList reads a YAML list of strings, or one string as a one-item list (`read_paths: /var/log`).
+type stringList []string
+
+func (l *stringList) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		*l = nil
+		if s := strings.TrimSpace(n.Value); s != "" && n.Tag != "!!null" {
+			*l = stringList{s}
+		}
+		return nil
+	}
+	var list []string
+	if err := n.Decode(&list); err != nil {
+		return err
+	}
+	*l = list
+	return nil
 }
 
 // renameFile replaces a file by another (a variable so tests can make a write fail at the last step).
@@ -179,28 +253,38 @@ func writePolicyAtomic(path string, data []byte) error {
 // corrupt policy, or one emptied by a failed write, must not fall back to the standard default. The enforced file
 // is required to name its privilege (every write does); the in-repo file may leave it out.
 func readPolicyFile(path string, required bool) Privilege {
+	p, problem := parsePolicyFile(path, required)
+	if problem != "" {
+		warnPolicyOnce(path, problem)
+	}
+	return p
+}
+
+// parsePolicyFile is readPolicyFile's work, with a one-line description of the problem when the file fails closed.
+func parsePolicyFile(path string, required bool) (Privilege, string) {
+	const fix = "; the agent is restricted (read-only) until you fix it or set a level again with `s2u agent policy LEVEL`"
 	if path == "" {
-		return ""
+		return "", ""
 	}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return ""
+		return "", ""
 	}
 	if err != nil {
-		return PrivilegeRestricted
+		return PrivilegeRestricted, fmt.Sprintf("%s cannot be read (%v)%s", path, err, fix)
 	}
 	var f agentPolicyFile
 	if err := yaml.Unmarshal(raw, &f); err != nil {
-		return PrivilegeRestricted
+		return PrivilegeRestricted, fmt.Sprintf("%s does not parse (%v)%s", path, err, fix)
 	}
 	p := Privilege(strings.ToLower(strings.TrimSpace(f.Privilege)))
 	if p == "" && !required {
-		return ""
+		return "", ""
 	}
 	if !p.Valid() {
-		return PrivilegeRestricted
+		return PrivilegeRestricted, fmt.Sprintf("%s names no valid privilege (%q)%s", path, f.Privilege, fix)
 	}
-	return p
+	return p, ""
 }
 
 // AgentPolicy resolves the privilege for one injected run in projectDir.
@@ -399,6 +483,13 @@ func WriteEnforcedReadPaths(projectDir string, dirs []string) (string, error) {
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
+	}
+	// Never write over a file that does not parse: the owner's hand edit would be lost.
+	if raw, rerr := os.ReadFile(path); rerr == nil {
+		var probe agentPolicyFile
+		if uerr := yaml.Unmarshal(raw, &probe); uerr != nil {
+			return "", fmt.Errorf("%s does not parse (%v); fix or remove it, then try again", path, uerr)
+		}
 	}
 	f := readEnforcedFile(path)
 	// Keep the privilege as it reads now: standard when there is no file yet, restricted when it is unreadable.

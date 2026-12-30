@@ -379,3 +379,29 @@ func TestOwnLibraryIsSensitive(t *testing.T) {
 		}
 	}
 }
+
+// Only Share2Us's own state folders are secret, not any folder called share2us (the owner's workspace).
+func TestShare2usStateFoldersOnly(t *testing.T) {
+	cfg := t.TempDir()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return cfg, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	data := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", data)
+	for p, want := range map[string]bool{
+		"/srv/work/Projects/share2us/README.md":         false,
+		"/srv/work/share2us/repos/cli/main.go":          false,
+		filepath.Join(cfg, "share2us", "bindings.json"): true,
+		filepath.Join(cfg, "share2us"):                  true,
+		filepath.Join(data, "share2us", "x"):            true,
+	} {
+		if got := sensitiveReadPath(p); got != want {
+			t.Errorf("sensitiveReadPath(%q) = %v, want %v", p, got, want)
+		}
+	}
+	if c, err := os.UserCacheDir(); err == nil {
+		if !sensitiveReadPath(filepath.Join(c, "share2us", "daemon.log")) {
+			t.Error("the Share2Us cache folder is readable")
+		}
+	}
+}

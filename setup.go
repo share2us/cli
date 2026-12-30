@@ -210,6 +210,7 @@ func (a app) agentPolicy(args []string) int {
 		}
 	}
 	if level == "" {
+		a.warnPolicyProblems(project)
 		priv := daemon.AgentPolicy(project, false)
 		path, _ := daemon.EnforcedPolicyPath(project)
 		fmt.Fprintf(a.stdout, "%s  %s\n", priv, project)
@@ -296,6 +297,13 @@ func (a app) agentRules(args []string) int {
 }
 
 // agentPolicyReads lists, adds or removes folders outside the project that this agent may read without asking.
+// warnPolicyProblems tells the owner, one line per file, about a policy file that does not parse.
+func (a app) warnPolicyProblems(project string) {
+	for _, p := range daemon.PolicyProblems(project) {
+		fmt.Fprintf(a.stderr, "warning: %s\n", p)
+	}
+}
+
 func (a app) agentPolicyReads(project string, args []string) int {
 	action, dir := "list", ""
 	for i := 0; i < len(args); i++ {
@@ -316,6 +324,7 @@ func (a app) agentPolicyReads(project string, args []string) int {
 		}
 	}
 	// The same project the guard reads them for: the bound agent project containing this folder, else this folder.
+	a.warnPolicyProblems(project)
 	project = daemon.ReadPolicyProject(project)
 	dirs := daemon.EnforcedReadPaths(project)
 	if action == "list" {

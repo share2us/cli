@@ -866,6 +866,10 @@ func (rt *Runtime) setApprovalBridge(client AgentClient, runners map[string]Agen
 // `Edit /proj/../etc/x`. The prefix now has to end on a word (or directory) boundary, and what follows it may not
 // chain, pipe, redirect or expand another command.
 func grantPrefixCovers(tool, pattern, text string) bool {
+	if tool == "Bash" {
+		// The stored pattern is trimmed; a command may start with spaces or tabs the shell ignores.
+		pattern, text = strings.TrimLeft(pattern, " \t"), strings.TrimLeft(text, " \t")
+	}
 	if pattern == "" || !strings.HasPrefix(text, pattern) {
 		return false
 	}
@@ -1148,6 +1152,9 @@ func optionTokens(w string) []string {
 func blockedOption(tok string, names []string) bool {
 	if long, ok := strings.CutPrefix(tok, "--"); ok {
 		name, _, _ := strings.Cut(long, "=")
+		if n := strings.TrimPrefix(name, "test."); n != "" {
+			name = n // `go test --test.gocoverdir=x`
+		}
 		if name == "" {
 			return false
 		}
@@ -1205,6 +1212,7 @@ var shortWriteFlag = map[string]*regexp.Regexp{
 var goBuildOptions = []string{
 	"ldflags", "gcflags", "asmflags", "gccgoflags", "overlay", "compiler", "pgo", "toolexec", "extld", "extldflags",
 	"modfile", "mod", "C", // another go.mod, -mod=mod (fetches modules), -C (runs in another folder)
+	"testlogfile", "gocoverdir", "pkgdir", "fuzzcachedir", // write files or pick build and fuzz caches (also -test.X)
 }
 
 var (
@@ -1332,6 +1340,10 @@ func BroadGrantPrefix(prefix string) string {
 	if strings.ContainsAny(prefix, "'\"\\") {
 		return "`" + strings.TrimSpace(prefix) + "` holds a quote or backslash; name the command without them"
 	}
+	// A glob or brace expands to file names, and the agent can create a file named like an option (`--pre=x.sh`).
+	if strings.ContainsAny(prefix, "*?[{") {
+		return "`" + strings.TrimSpace(prefix) + "` holds a glob or brace (* ? [ {), which expands to file names the agent can choose; name the files"
+	}
 	words := strings.Fields(prefix)
 	assigned := false
 	for len(words) > 0 && strings.Contains(words[0], "=") && !strings.HasPrefix(words[0], "-") {
@@ -1405,6 +1417,11 @@ func BroadGrantPrefix(prefix string) string {
 			if strings.HasSuffix(w, "/") || strings.HasSuffix(w, `\`) {
 				return "`" + all + "` names a folder, so it would run any script the agent writes there; name the script itself"
 			}
+		}
+		// A script (`bash scripts/deploy.sh`, `python3 tools/x.py`) is a file the agent can rewrite in its project:
+		// approved only as the exact command, like `./run.sh`. A module run (`python3 -m pytest`) stays a prefix.
+		if words[1] != "-m" {
+			return "`" + all + "` runs a script the agent can rewrite in its project; approve the exact command once"
 		}
 	}
 	return ""

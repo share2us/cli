@@ -160,7 +160,7 @@ func TestBroadGrantPrefixIsRefused(t *testing.T) {
 			t.Errorf("%q should be refused", p)
 		}
 	}
-	for _, p := range []string{"git status", "npm test", "go test ./...", "ls", "tailscale set", "bash scripts/deploy.sh", "python3 -m pytest", "node build.js", "git push origin", "git -C dir status", "npm test", "make build", "go test", "go build", "npm run test", "npm run lint", "cargo test", "docker ps", "pip list", ""} {
+	for _, p := range []string{"git status", "npm test", "go test ./...", "ls", "tailscale set", "python3 -m pytest", "git push origin", "git -C dir status", "npm test", "make build", "go test", "go build", "npm run test", "npm run lint", "cargo test", "docker ps", "pip list", ""} {
 		if why := BroadGrantPrefix(p); why != "" {
 			t.Errorf("%q refused: %s", p, why)
 		}
@@ -402,7 +402,7 @@ func TestGrantPrefixRoundSix(t *testing.T) {
 			t.Errorf("BroadGrantPrefix(%q) allowed", p)
 		}
 	}
-	for _, p := range []string{"ls ", "go test ", "bash scripts/deploy.sh", "LANG=C make test", "git log "} {
+	for _, p := range []string{"ls ", "go test ", "LANG=C make test", "git log "} {
 		if why := BroadGrantPrefix(p); why != "" {
 			t.Errorf("BroadGrantPrefix(%q) refused: %s", p, why)
 		}
@@ -477,7 +477,7 @@ func TestGrantPrefixRoundSeven(t *testing.T) {
 			t.Errorf("BroadGrantPrefix(%q) allowed an interpreter with a folder", p)
 		}
 	}
-	for _, p := range []string{"bash scripts/deploy.sh", "python3 tools/gen.py ", "python3 -m pytest", "node build.js"} {
+	for _, p := range []string{"python3 -m pytest"} {
 		if why := BroadGrantPrefix(p); why != "" {
 			t.Errorf("BroadGrantPrefix(%q) refused: %s", p, why)
 		}
@@ -609,5 +609,50 @@ func TestGrantPrefixRoundNine(t *testing.T) {
 		if !grantPrefixCovers("Bash", c.pattern, c.text) {
 			t.Errorf("%q no longer covers %q", c.pattern, c.text)
 		}
+	}
+}
+
+// Review round 10.
+func TestGrantPrefixRoundTen(t *testing.T) {
+	// 1. a glob or brace in the prefix expands to file names, and a file can be named like an option.
+	for _, p := range []string{"rg TODO * ", "ls *.go ", "cat ?.txt ", "ls [a]b ", "echo {a,b} "} {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("BroadGrantPrefix(%q) allowed a glob in the prefix", p)
+		}
+	}
+	if grantPrefixCovers("Bash", "rg TODO * ", "rg TODO * src") {
+		t.Error("a glob prefix covered a longer command")
+	}
+	// 4. an interpreter running a script in the project: the agent can rewrite the script, so exact only.
+	for _, p := range []string{"bash scripts/deploy.sh", "python3 tools/x.py ", "node build.js", "sh run.sh"} {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("BroadGrantPrefix(%q) allowed an interpreter script", p)
+		}
+	}
+	if grantPrefixCovers("Bash", "bash scripts/deploy.sh ", "bash scripts/deploy.sh --prod") {
+		t.Error("an interpreter script grant covered other arguments")
+	}
+	for _, p := range []string{"python3 -m pytest", "python -m unittest "} {
+		if why := BroadGrantPrefix(p); why != "" {
+			t.Errorf("BroadGrantPrefix(%q) refused a module run: %s", p, why)
+		}
+	}
+	// 5. go test flags that write files or choose caches.
+	for _, text := range []string{"go test -test.testlogfile=/tmp/x ./...", "go test --test.gocoverdir /tmp/x ./...",
+		"go test -gocoverdir=/tmp/x ./...", "go build -pkgdir /tmp/x .", "go test -fuzzcachedir=/tmp/x ./...",
+		"go test -test.fuzzcachedir /tmp/x ./...", "go test --pkgdir=/tmp/x ./..."} {
+		pattern := strings.Join(strings.Fields(text)[:2], " ") + " "
+		if grantPrefixCovers("Bash", pattern, text) {
+			t.Errorf("%q covered %q", pattern, text)
+		}
+	}
+	// 6. leading spaces or tabs before the command.
+	for _, text := range []string{"  ls -la src", "\tls -la src", " \t ls"} {
+		if !grantPrefixCovers("Bash", "ls ", text) && !grantPrefixCovers("Bash", "ls", text) {
+			t.Errorf("ls grant did not cover %q", text)
+		}
+	}
+	if grantPrefixCovers("Bash", "ls ", "  ls ; id") {
+		t.Error("leading spaces let a chained command through")
 	}
 }

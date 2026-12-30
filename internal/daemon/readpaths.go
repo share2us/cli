@@ -37,7 +37,7 @@ func readableBy(cwd string, readDirs []string, path string) bool {
 // usual places secrets live, not every place; the owner's read folders should still be narrow.
 var sensitiveDirs = map[string]bool{
 	".ssh": true, ".gnupg": true, ".aws": true, ".azure": true, ".kube": true, ".docker": true, ".password-store": true,
-	"gcloud": true, "share2us": true, ".terraform.d": true, "keyrings": true, "credentials": true, "secrets": true,
+	"gcloud": true, ".terraform.d": true, "keyrings": true, "credentials": true, "secrets": true,
 	"appdata": true, // Windows: app tokens and browser profiles
 }
 
@@ -51,6 +51,36 @@ var sensitiveFiles = map[string]bool{
 	"sasl_passwd": true, "sasl_passwd.db": true, "master.passwd": true, "spwd.db": true, "pwd.db": true,
 	"rclone.conf": true, "initial_root_password": true, "gitlab-secrets.json": true, "passwd.client": true,
 	"rsyncd.secrets": true, "cifs-credentials": true, "ldap.secret": true, "pam_ldap.secret": true,
+}
+
+// share2usStateDirs: Share2Us's state folders, lower case and `/`-separated: <base>/share2us for the daemon's config
+// folder, the platform config and cache folders, the XDG data and state folders (or ~/.local/share, ~/.local/state)
+// and, on Windows, %APPDATA% and %LOCALAPPDATA%.
+func share2usStateDirs() []string {
+	var bases []string
+	for _, f := range []func() (string, error){userConfigDir, os.UserConfigDir, os.UserCacheDir} {
+		if b, err := f(); err == nil && b != "" {
+			bases = append(bases, b)
+		}
+	}
+	home, _ := os.UserHomeDir()
+	for env, def := range map[string]string{"XDG_DATA_HOME": ".local/share", "XDG_STATE_HOME": ".local/state"} {
+		if b := os.Getenv(env); b != "" {
+			bases = append(bases, b)
+		} else if home != "" {
+			bases = append(bases, filepath.Join(home, filepath.FromSlash(def)))
+		}
+	}
+	for _, env := range []string{"APPDATA", "LOCALAPPDATA"} {
+		if b := os.Getenv(env); b != "" {
+			bases = append(bases, b)
+		}
+	}
+	out := make([]string, 0, len(bases))
+	for _, b := range bases {
+		out = append(out, strings.ToLower(filepath.ToSlash(filepath.Join(filepath.Clean(b), "share2us"))))
+	}
+	return out
 }
 
 // privateName: a file or folder name (lower case) shaped like a key, a certificate's key, a password store, an env
@@ -110,6 +140,12 @@ func sensitiveReadPath(p string) bool {
 	// the project. The project's own dot-folders never reach here (readableBy allows the project first).
 	for _, part := range strings.Split(trimmed, "/") {
 		if dotSegment(part) {
+			return true
+		}
+	}
+	// Share2Us's own state (bindings, policies, keys, logs), not any folder that happens to be called share2us.
+	for _, d := range share2usStateDirs() {
+		if trimmed == d || strings.HasPrefix(trimmed, d+"/") || slash == d || strings.HasPrefix(slash, d+"/") {
 			return true
 		}
 	}
