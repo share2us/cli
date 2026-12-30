@@ -575,3 +575,61 @@ func TestSweepCorruptTypedGuards(t *testing.T) {
 		}
 	}
 }
+
+// The fail-closed entry for a markers directory that cannot be listed is a placeholder too: hooks never send it as a
+// request id, bind it or try to end it.
+func TestUnlistableMarkersDirIsAPlaceholder(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs POSIX permissions as a non-root user")
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := AddTypedGuard("s1", "req-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := typedGuardPath("s1", "req-1")
+	dir := filepath.Dir(path)
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	guards := TypedGuards("s1")
+	if len(guards) != 1 || !guards[0].Placeholder || !strings.HasPrefix(guards[0].Request, "unreadable:") {
+		t.Fatalf("unlistable dir guards = %+v, want one placeholder", guards)
+	}
+	if !TypedGuardBusy("s1", time.Nanosecond) {
+		t.Fatal("an unlistable markers dir is not busy")
+	}
+}
+
+// Codex owner turns: a corrupt marker guards while young, and is cleared (by the hook itself, as the daemon may be
+// down) once older than the daemon-down orphan age; a locked marker always guards.
+func TestCodexTurnGuardedClearsAnOldCorruptMarker(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path := writeCorruptMarker(t, "codex-1", "req-1", 0)
+	if !CodexTurnGuarded("codex-1", "owner-turn", "") {
+		t.Fatal("a young corrupt marker does not guard")
+	}
+	old := time.Now().Add(-OrphanGuardAgeDaemonDown - time.Minute)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if CodexTurnGuarded("codex-1", "owner-turn", "") {
+		t.Fatal("an old corrupt marker guards every owner Codex turn forever")
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatal("the old corrupt marker was not cleared")
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		locked := writeCorruptMarker(t, "codex-2", "req-1", 0)
+		if err := os.Chtimes(locked, old, old); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(locked, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o600) })
+		if !CodexTurnGuarded("codex-2", "owner-turn", "") {
+			t.Fatal("a locked marker does not guard")
+		}
+	}
+}

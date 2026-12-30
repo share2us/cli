@@ -301,7 +301,8 @@ func typedGuardEntries(session string) []typedGuardEntry {
 	var out []typedGuardEntry
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		// The markers cannot be listed (permissions, a held directory on Windows): assume one is open, fail closed.
-		return []typedGuardEntry{{path: dir, record: terminalGuardRecord{Session: session, Request: "unreadable:" + filepath.Base(dir)}}}
+		return []typedGuardEntry{{path: dir, placeholder: true,
+			record: terminalGuardRecord{Session: session, Request: "unreadable:" + filepath.Base(dir)}}}
 	}
 	for _, n := range names {
 		name := n.Name()
