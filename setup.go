@@ -193,6 +193,9 @@ func (a app) agentPolicy(args []string) int {
 	if err != nil {
 		project = ""
 	}
+	if len(args) > 0 && args[0] == "reads" {
+		return a.agentPolicyReads(project, args[1:])
+	}
 	level := ""
 	for i := 0; i < len(args); i++ {
 		switch {
@@ -207,6 +210,7 @@ func (a app) agentPolicy(args []string) int {
 		}
 	}
 	if level == "" {
+		a.warnPolicyProblems(project)
 		priv := daemon.AgentPolicy(project, false)
 		path, _ := daemon.EnforcedPolicyPath(project)
 		fmt.Fprintf(a.stdout, "%s  %s\n", priv, project)
@@ -215,6 +219,10 @@ func (a app) agentPolicy(args []string) int {
 		fmt.Fprintf(a.stdout, "  restricted  read-only; the agent may look, not touch\n")
 		fmt.Fprintf(a.stdout, "  standard    edit inside the workspace, no network (default)\n")
 		fmt.Fprintf(a.stdout, "  privileged  network and pushes; for an agent meant to deploy\n")
+		if dirs := daemon.EnforcedReadPaths(project); len(dirs) > 0 {
+			fmt.Fprintf(a.stdout, "\nreads outside the project: %s\n", strings.Join(dirs, ", "))
+		}
+		fmt.Fprintf(a.stdout, "\nfolders outside the project it may read: s2u agent policy reads [add|remove DIR]\n")
 		return 0
 	}
 	p := daemon.Privilege(strings.ToLower(level))
@@ -285,5 +293,94 @@ func (a app) agentRules(args []string) int {
 	fmt.Fprintln(a.stdout, "  gemini  policy-engine denies — the rule itself is enforced")
 	fmt.Fprintln(a.stdout, "  codex   sandbox             — blocks writes outside the workspace and all")
 	fmt.Fprintln(a.stdout, "                                network; individual rules are prompt-level only")
+	return 0
+}
+
+// agentPolicyReads lists, adds or removes folders outside the project that this agent may read without asking.
+// warnPolicyProblems tells the owner, one line per file, about a policy file that does not parse.
+func (a app) warnPolicyProblems(project string) {
+	for _, p := range daemon.PolicyProblems(project) {
+		fmt.Fprintf(a.stderr, "warning: %s\n", p)
+	}
+}
+
+func (a app) agentPolicyReads(project string, args []string) int {
+	action, dir := "list", ""
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--project" && i+1 < len(args):
+			i++
+			project = args[i]
+		case strings.HasPrefix(args[i], "-"):
+			fmt.Fprintf(a.stderr, "unknown flag %q\n", args[i])
+			return 2
+		case action == "list" && (args[i] == "add" || args[i] == "remove" || args[i] == "list"):
+			action = args[i]
+		case dir == "" && action != "list":
+			dir = args[i]
+		default:
+			fmt.Fprintln(a.stderr, "usage: s2u agent policy reads [--project DIR] [list | add FOLDER | remove FOLDER]")
+			return 2
+		}
+	}
+	// The same project the guard reads them for: the bound agent project containing this folder, else this folder.
+	a.warnPolicyProblems(project)
+	project = daemon.ReadPolicyProject(project)
+	dirs := daemon.EnforcedReadPaths(project)
+	if action == "list" {
+		if len(dirs) == 0 {
+			fmt.Fprintf(a.stdout, "No folders outside %s. Delivered prompts read only inside the project.\n", project)
+		} else {
+			fmt.Fprintf(a.stdout, "Delivered prompts in %s may also read:\n", project)
+			for _, d := range dirs {
+				fmt.Fprintf(a.stdout, "  %s\n", d)
+			}
+		}
+		fmt.Fprintln(a.stdout, "\nKeys, tokens and secret files inside them stay refused, and a recursive search stays inside the project.")
+		return 0
+	}
+	if dir == "" {
+		fmt.Fprintf(a.stderr, "name the folder: s2u agent policy reads %s FOLDER\n", action)
+		return 2
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return a.fail("folder", err)
+	}
+	abs = filepath.Clean(abs)
+	next := make([]string, 0, len(dirs)+1)
+	found := false
+	for _, d := range dirs {
+		if d == abs {
+			found = true
+			if action == "remove" {
+				continue
+			}
+		}
+		next = append(next, d)
+	}
+	switch {
+	case action == "add" && found:
+		fmt.Fprintf(a.stdout, "%s is already allowed.\n", abs)
+		return 0
+	case action == "add":
+		if why := daemon.ReadPathRefused(abs); why != "" {
+			fmt.Fprintf(a.stderr, "%s: %s\n", abs, why)
+			return 2
+		}
+		next = append(next, abs)
+	case !found:
+		fmt.Fprintf(a.stdout, "%s was not allowed.\n", abs)
+		return 0
+	}
+	path, werr := daemon.WriteEnforcedReadPaths(project, next)
+	if werr != nil {
+		return a.fail("write policy", werr)
+	}
+	if action == "add" {
+		fmt.Fprintf(a.stdout, "Delivered prompts in %s may now read %s (secret files inside stay refused).\n%s\n", project, abs, path)
+	} else {
+		fmt.Fprintf(a.stdout, "Removed %s.\n%s\n", abs, path)
+	}
 	return 0
 }

@@ -77,3 +77,15 @@ func TestDeliveredReadsStayInsideProject(t *testing.T) {
 		}
 	}
 }
+
+// grep -R follows links, so a committed link could lead a delivered prompt's search out of the project.
+func TestDeliveredGrepDoesNotFollowLinks(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	for cmd, allowed := range map[string]bool{"grep -r foo .": true, "grep -rn foo .": true, "grep -R foo .": false, "grep -nR foo .": false} {
+		deny, _ := HookDecision(project, "Bash", map[string]any{"command": cmd}, false)
+		if deny == allowed {
+			t.Errorf("%q: denied=%v, want allowed=%v", cmd, deny, allowed)
+		}
+	}
+}

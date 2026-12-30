@@ -35,7 +35,7 @@ func TestCompileRulesHardVsAdvisory(t *testing.T) {
 		t.Errorf("network should deny curl/wget; got %v", p.DisallowedTools)
 	}
 	// self-protection is always present.
-	if !denies(p, "Edit(**/.s2u.rules)") || !denies(p, "Edit(**/.claude/settings.json)") {
+	if !denies(p, "Edit(**/.s2u.rules)") || !denies(p, "Edit(**/.claude/**)") {
 		t.Errorf("self-protection denies missing; got %v", p.DisallowedTools)
 	}
 	// fuzzy rule is advisory, not a deny; allowance is neither.
@@ -176,7 +176,7 @@ func TestSelfProtectionCannotBeOptedOut(t *testing.T) {
 	// No phrasing may disable the guardrails' own protection.
 	for _, line := range []string{"allow editing .s2u.rules", "allow rules", "permit settings edit", "enable everything"} {
 		p := CompileRules([]string{line}, PrivilegeStandard)
-		if !denies(p, "Edit(**/.s2u.rules)") || !denies(p, "Edit(**/.claude/settings.json)") {
+		if !denies(p, "Edit(**/.s2u.rules)") || !denies(p, "Edit(**/.claude/**)") {
 			t.Fatalf("self-protection was removed by %q: %v", line, p.DisallowedTools)
 		}
 	}

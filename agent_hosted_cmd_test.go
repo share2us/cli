@@ -182,3 +182,142 @@ func TestTheHostedCheckInIsRetried(t *testing.T) {
 		t.Fatalf("gave up after %d attempts", attempts)
 	}
 }
+
+// Review round 18: a guarded turn's read check uses the bound project as the root and the hook's cwd only as the
+// folder the command runs in, so after a `cd /etc` nothing there counts as inside the project.
+func TestGuardedToolUseJudgesFromTheBoundProject(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(project, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := daemon.BindSessionInPane(project, "claude", "", "sess-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	run := func(cwd, cmd string) string {
+		var buf bytes.Buffer
+		f := &fakeApprovalDaemon{decision: "deny"}
+		(app{stdout: &buf}).guardedToolUse(hookInput{SessionID: "sess-1", CWD: cwd, ToolName: "Bash",
+			ToolInput: map[string]any{"command": cmd}}, false, "req-1", withGuardHolder, 0, f.call, false, nil)
+		return buf.String()
+	}
+	for _, cmd := range []string{"cat secret.txt", "ls", "grep -r x"} {
+		if out := run(outside, cmd); !strings.Contains(out, `"permissionDecision":"deny"`) {
+			t.Errorf("%q after a cd to %s was allowed as a read inside the project: %q", cmd, outside, out)
+		}
+	}
+	for _, c := range []struct{ cwd, cmd string }{{project, "ls"}, {filepath.Join(project, "src"), "ls"}, {project, "cat src/a.go"}} {
+		if out := run(c.cwd, c.cmd); strings.Contains(out, `"permissionDecision":"deny"`) {
+			t.Errorf("%q in %s (inside the project) was refused: %q", c.cmd, c.cwd, out)
+		}
+	}
+}
+
+// Review round 19: Grep, Glob and LS with no path search the session's current folder, not the bound project.
+func TestGuardedSearchWithNoPathUsesTheCurrentFolder(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	if _, _, err := daemon.BindSessionInPane(project, "claude", "", "sess-2", nil); err != nil {
+		t.Fatal(err)
+	}
+	run := func(cwd, tool string, input map[string]any) string {
+		var buf bytes.Buffer
+		f := &fakeApprovalDaemon{decision: "deny"}
+		(app{stdout: &buf}).guardedToolUse(hookInput{SessionID: "sess-2", CWD: cwd, ToolName: tool, ToolInput: input},
+			false, "req-1", withGuardHolder, 0, f.call, false, nil)
+		return buf.String()
+	}
+	denied := func(s string) bool { return strings.Contains(s, `"permissionDecision":"deny"`) }
+	for _, c := range []struct {
+		tool  string
+		input map[string]any
+	}{
+		{"Grep", map[string]any{"pattern": "password"}},
+		{"Glob", map[string]any{"pattern": "*.conf"}},
+		{"LS", map[string]any{}},
+	} {
+		if out := run(outside, c.tool, c.input); !denied(out) {
+			t.Errorf("%s with no path from %s (outside the project) was allowed: %q", c.tool, outside, out)
+		}
+		if out := run(project, c.tool, c.input); denied(out) {
+			t.Errorf("%s with no path in the project was refused: %q", c.tool, out)
+		}
+	}
+}
+
+// Review round 20: a relative Grep path is relative to the session's current folder, not the bound project.
+func TestGuardedRelativeGrepPathUsesTheCurrentFolder(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	sub := filepath.Join(project, "src")
+	for _, d := range []string{filepath.Join(outside, "ssh"), filepath.Join(project, "ssh"), filepath.Join(sub, "pkg")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := daemon.BindSessionInPane(project, "claude", "", "sess-3", nil); err != nil {
+		t.Fatal(err)
+	}
+	run := func(cwd, path string) string {
+		var buf bytes.Buffer
+		f := &fakeApprovalDaemon{decision: "deny"}
+		(app{stdout: &buf}).guardedToolUse(hookInput{SessionID: "sess-3", CWD: cwd, ToolName: "Grep",
+			ToolInput: map[string]any{"pattern": "x", "path": path}}, false, "req-1", withGuardHolder, 0, f.call, false, nil)
+		return buf.String()
+	}
+	if out := run(outside, "ssh"); !strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Errorf("Grep path ssh from %s (outside the project) was allowed: %q", outside, out)
+	}
+	if out := run(sub, "pkg"); strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Errorf("Grep path pkg from %s (inside the project) was refused: %q", sub, out)
+	}
+}
+
+// Review round 21: a guarded turn whose bindings cannot be read is refused, not judged from the hook's cwd.
+func TestGuardedToolUseRefusesWhenBindingsAreUnreadable(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path, err := daemon.BindingsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	f := &fakeApprovalDaemon{decision: "allow"}
+	(app{stdout: &buf}).guardedToolUse(hookInput{SessionID: "sess-4", CWD: t.TempDir(), ToolName: "Bash",
+		ToolInput: map[string]any{"command": "ls"}}, false, "req-1", withGuardHolder, 0, f.call, false, nil)
+	if !strings.Contains(buf.String(), `"permissionDecision":"deny"`) {
+		t.Fatalf("a guarded turn with unreadable bindings was not refused: %q", buf.String())
+	}
+}
+
+// Review round 22: the Claude guard passes its strict override to the grant check.
+func TestGuardedToolUseSendsStrict(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	if _, _, err := daemon.BindSessionInPane(project, "claude", "", "sess-s", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, strict := range []bool{false, true} {
+		var buf bytes.Buffer
+		f := &fakeApprovalDaemon{decision: "deny"}
+		(app{stdout: &buf}).guardedToolUse(hookInput{SessionID: "sess-s", CWD: project, ToolName: "Bash",
+			ToolInput: map[string]any{"command": "ip -4 addr"}}, strict, "req-1", withGuardHolder, 0, f.call, false, nil)
+		got := "<not asked>"
+		for i, op := range f.calls {
+			if op == "approval-check" {
+				got = f.args[i]["strict"]
+			}
+		}
+		if want := map[bool]string{false: "", true: "1"}[strict]; got != want {
+			t.Errorf("strict %v: the grant check got strict %q, want %q", strict, got, want)
+		}
+	}
+}

@@ -6,9 +6,15 @@ package daemon
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -84,6 +90,10 @@ type agentPolicyFile struct {
 	// apart; nothing reads it.
 	Project   string `yaml:"project,omitempty"`
 	Privilege string `yaml:"privilege"`
+	// ReadPaths are folders outside the project a delivered prompt may read without asking (owner, 2026-12-30):
+	// a homelab agent reads /etc or /var/log all the time. Only the enforced file is read for them (the in-repo file
+	// could widen what the agent may read), and sensitive paths stay refused inside them (sensitiveReadPath).
+	ReadPaths stringList `yaml:"read_paths,omitempty"`
 }
 
 // EnforcedPolicyPath is where the policy the daemon OBEYS lives: outside the
@@ -125,27 +135,156 @@ func repoPolicyPath(projectDir string) string {
 	return filepath.Join(projectDir, ".s2u", "policy.yaml")
 }
 
-// readPolicyFile returns the privilege declared by a policy file, or "" when the
-// file is missing, unreadable or malformed. Failing to a zero value matters: a
-// corrupt policy must not silently promote an agent, and tightest() treats the
-// empty value as absent, so the effective privilege falls back to the default.
-func readPolicyFile(path string) Privilege {
+// policyWarn reports, once per file version, a policy file that does not parse (the daemon sets it to its log).
+var policyWarn struct {
+	mu   sync.Mutex
+	f    func(format string, args ...any)
+	seen map[string]string
+}
+
+// SetPolicyWarn sets where unparsable policy files are reported (the daemon's log); nil turns it off.
+func SetPolicyWarn(f func(format string, args ...any)) {
+	policyWarn.mu.Lock()
+	defer policyWarn.mu.Unlock()
+	policyWarn.f, policyWarn.seen = f, map[string]string{}
+}
+
+func warnPolicyOnce(path, problem string) {
+	key := problem
+	if info, err := os.Stat(path); err == nil {
+		key += info.ModTime().String() + fmt.Sprint(info.Size())
+	}
+	policyWarn.mu.Lock()
+	defer policyWarn.mu.Unlock()
+	if policyWarn.f == nil || policyWarn.seen[path] == key {
+		return
+	}
+	policyWarn.seen[path] = key
+	policyWarn.f("agent policy: %s", problem)
+}
+
+// PolicyProblems lists, one clear line each, the policy files for projectDir (the enforced files for it and for the
+// project its read folders come from, and the in-repo file) that exist but cannot be read or parsed, or name no
+// valid privilege. Such a file makes the agent restricted until it is fixed.
+func PolicyProblems(projectDir string) []string {
+	var out []string
+	seen := map[string]bool{}
+	check := func(path string, required bool) {
+		if path == "" || seen[path] {
+			return
+		}
+		seen[path] = true
+		if _, problem := parsePolicyFile(path, required); problem != "" {
+			out = append(out, problem)
+		}
+	}
+	if p, err := EnforcedPolicyPath(projectDir); err == nil {
+		check(p, true)
+	}
+	if p, err := EnforcedPolicyPath(ReadPolicyProject(projectDir)); err == nil {
+		check(p, true)
+	}
+	check(repoPolicyPath(projectDir), false)
+	return out
+}
+
+// stringList reads a YAML list of strings, or one string as a one-item list (`read_paths: /var/log`).
+type stringList []string
+
+func (l *stringList) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		*l = nil
+		if s := strings.TrimSpace(n.Value); s != "" && n.Tag != "!!null" {
+			*l = stringList{s}
+		}
+		return nil
+	}
+	var list []string
+	if err := n.Decode(&list); err != nil {
+		return err
+	}
+	*l = list
+	return nil
+}
+
+// renameFile replaces a file by another (a variable so tests can make a write fail at the last step).
+var renameFile = os.Rename
+
+// writePolicyAtomic replaces path with data all at once: a temporary file in the same folder (created 0600) is
+// written, synced and renamed over it, and the folder is synced where the platform allows. os.WriteFile truncated
+// first, so a failed or concurrent write left an empty policy. On failure the old policy stays and the temp file goes.
+func writePolicyAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".policy-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	done := false
+	defer func() {
+		if !done {
+			_ = os.Remove(name)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := renameFile(name, path); err != nil {
+		return err
+	}
+	done = true
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync() // not supported on every platform (Windows); the rename has happened either way
+		_ = d.Close()
+	}
+	return nil
+}
+
+// readPolicyFile returns the privilege declared by a policy file, "" when the file is missing (or, unless required,
+// names no privilege). A file that exists but cannot be read, parsed or understood fails CLOSED to restricted: a
+// corrupt policy, or one emptied by a failed write, must not fall back to the standard default. The enforced file
+// is required to name its privilege (every write does); the in-repo file may leave it out.
+func readPolicyFile(path string, required bool) Privilege {
+	p, problem := parsePolicyFile(path, required)
+	if problem != "" {
+		warnPolicyOnce(path, problem)
+	}
+	return p
+}
+
+// parsePolicyFile is readPolicyFile's work, with a one-line description of the problem when the file fails closed.
+func parsePolicyFile(path string, required bool) (Privilege, string) {
+	const fix = "; the agent is restricted (read-only) until you fix it or set a level again with `s2u agent policy LEVEL`"
 	if path == "" {
-		return ""
+		return "", ""
 	}
 	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", ""
+	}
 	if err != nil {
-		return ""
+		return PrivilegeRestricted, fmt.Sprintf("%s cannot be read (%v)%s", path, err, fix)
 	}
 	var f agentPolicyFile
 	if err := yaml.Unmarshal(raw, &f); err != nil {
-		return ""
+		return PrivilegeRestricted, fmt.Sprintf("%s does not parse (%v)%s", path, err, fix)
 	}
 	p := Privilege(strings.ToLower(strings.TrimSpace(f.Privilege)))
-	if !p.Valid() {
-		return ""
+	if p == "" && !required {
+		return "", ""
 	}
-	return p
+	if !p.Valid() {
+		return PrivilegeRestricted, fmt.Sprintf("%s names no valid privilege (%q)%s", path, f.Privilege, fix)
+	}
+	return p, ""
 }
 
 // AgentPolicy resolves the privilege for one injected run in projectDir.
@@ -165,11 +304,11 @@ func AgentPolicy(projectDir string, forceRestricted bool) Privilege {
 	}
 	enforced := PrivilegeStandard
 	if path, err := EnforcedPolicyPath(projectDir); err == nil {
-		if p := readPolicyFile(path); p.Valid() {
+		if p := readPolicyFile(path, true); p.Valid() {
 			enforced = p
 		}
 	}
-	return tightest(enforced, readPolicyFile(repoPolicyPath(projectDir)))
+	return tightest(enforced, readPolicyFile(repoPolicyPath(projectDir), false))
 }
 
 // WriteEnforcedPolicy records an agent's privilege for projectDir. This is the
@@ -190,13 +329,215 @@ func WriteEnforcedPolicy(projectDir string, p Privilege) (string, error) {
 	if aerr != nil {
 		abs = projectDir
 	}
-	out, err := yaml.Marshal(agentPolicyFile{Project: abs, Privilege: string(p)})
+	f := readEnforcedFile(path)
+	f.Project, f.Privilege = abs, string(p)
+	out, err := yaml.Marshal(f)
 	if err != nil {
 		return "", err
 	}
 	header := "# Share2Us agent policy (ADR-041 §6). The daemon reads this; the agent cannot.\n" +
 		"# privilege: restricted | standard | privileged\n"
-	if err := os.WriteFile(path, append([]byte(header), out...), 0o600); err != nil {
+	if err := writePolicyAtomic(path, append([]byte(header), out...)); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// readEnforcedFile returns the enforced policy file's contents (zero value when missing or malformed).
+func readEnforcedFile(path string) agentPolicyFile {
+	var f agentPolicyFile
+	if raw, err := os.ReadFile(path); err == nil {
+		_ = yaml.Unmarshal(raw, &f)
+	}
+	return f
+}
+
+// ReadPolicyProject is the project whose read folders apply in dir: the bound agent project that contains dir (the
+// longest, when bindings nest), else dir itself. A session that cd'ed into a subfolder keeps its project's folders,
+// and a separate repo below a project never inherits them unless it is that project's own session.
+func ReadPolicyProject(dir string) string {
+	// `--project .` from a subfolder: absolute first, so it maps to the bound root and the .git walk below ends.
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	dir = filepath.Clean(dir)
+	best := ""
+	if list, err := LoadBindings(); err == nil {
+		for _, b := range list {
+			p := filepath.Clean(b.Project)
+			if b.Project == "" || len(p) <= len(best) {
+				continue
+			}
+			if p == dir || insideDirLexical(dir, p) {
+				best = p
+			}
+		}
+	}
+	if best == "" {
+		return dir
+	}
+	// A repository root (a .git folder, or a .git file for a worktree or submodule) between dir and the bound project
+	// is a separate repo: it does not inherit the project's read folders.
+	for d := dir; d != best && insideDirLexical(d, best); d = filepath.Dir(d) {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			return dir
+		}
+	}
+	return best
+}
+
+// EnforcedReadPaths returns the folders outside the project its agent may read without asking (see
+// ReadPolicyProject for which project's). Only absolute, clean entries are kept; anything else is ignored.
+func EnforcedReadPaths(dir string) []string {
+	path, err := EnforcedPolicyPath(ReadPolicyProject(dir))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, p := range readEnforcedFile(path).ReadPaths {
+		if filepath.IsAbs(p) && filepath.Clean(p) == p && ReadPathRefused(p) == "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ReadPathRefused says why dir may not be added as a read folder ("" when it may). The folder is judged as spelled and,
+// when it exists, as resolved (a link to /home/alice is /home/alice); macOS and Windows ignore case (/users/bob).
+func ReadPathRefused(dir string) string {
+	if !filepath.IsAbs(dir) {
+		return "use an absolute path"
+	}
+	clean := filepath.Clean(dir)
+	if why := readPathRefused(clean); why != "" {
+		return why
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != clean {
+		return readPathRefused(filepath.Clean(resolved))
+	}
+	return ""
+}
+
+// windowsProfileFolder: a drive (`c:`, `/mnt/c`), its Users folder or a profile directly in it, lower-cased, `/`-separated.
+var windowsProfileFolder = regexp.MustCompile(`^([a-z]:|/mnt/[a-z])(/users(/[^/]+)?)?$`)
+
+// pathsIgnoreCase: the platform's file systems ignore case (a variable so tests can check the folding anywhere).
+var pathsIgnoreCase = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+
+// foldCase lower-cases a path where the file system ignores case, so a check cannot be dodged by spelling.
+func foldCase(p string) string {
+	if pathsIgnoreCase {
+		return strings.ToLower(p)
+	}
+	return p
+}
+
+func readPathRefused(clean string) string {
+	if why := readPathBreadth(clean); why != "" {
+		return why
+	}
+	if sensitiveReadPath(clean) {
+		return "that folder holds secrets, so it stays refused"
+	}
+	return ""
+}
+
+// readPathBreadth: readPathRefused's rules for a folder too broad to read as a whole, without the secret-path rule.
+func readPathBreadth(clean string) string {
+	if clean == filepath.VolumeName(clean)+string(filepath.Separator) {
+		return "the whole disk is too broad; name the folders, for example /etc or /var/log"
+	}
+	// Windows profiles, also as WSL sees them, in any case: a drive, its Users folder or a profile in it.
+	if windowsProfileFolder.MatchString(strings.TrimRight(strings.ToLower(strings.ReplaceAll(clean, `\`, "/")), "/")) {
+		return "that folder is a drive, its Users folder or a user's profile (keys and tokens); name a folder inside a profile"
+	}
+	folded := foldCase(clean)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if h := foldCase(filepath.Clean(home)); folded == h || insideDirLexical(h, folded) {
+			return "that folder holds your home folder (keys and tokens); name a folder inside it"
+		}
+	}
+	if profile := os.Getenv("USERPROFILE"); profile != "" {
+		low := func(p string) string { return strings.ToLower(filepath.Clean(p)) }
+		if p := low(profile); low(clean) == p || insideDirLexical(p, low(clean)) {
+			return "that folder holds your Windows profile (keys and tokens); name a folder inside it"
+		}
+	}
+	for _, homes := range []string{"/home", "/Users", "/root"} {
+		homes = foldCase(homes)
+		if folded == homes || insideDirLexical(homes, folded) {
+			return "that folder holds users' home folders; name a folder inside one"
+		}
+		if homes != "/root" && filepath.Dir(folded) == homes {
+			return "that is a whole home folder (it holds keys and tokens); name a folder inside it"
+		}
+	}
+	for _, broad := range []string{"/var", "/usr", "/opt", "/srv", "/mnt", "/media", "/private", "/private/var", "/run"} {
+		if folded == foldCase(broad) {
+			return "that folder is too broad; name the folder you need inside it (for example /var/log)"
+		}
+	}
+	return ""
+}
+
+// readPathTooBroad: the breadth rules of readPathRefused (a disk, the homes folder, a whole home or profile, /var),
+// as spelled and resolved. A grant's folder is judged by these; its secrets are judged below it (sensitivePathBelow),
+// so `Edit ~/.config/nvim/` stays a folder that can be granted.
+func readPathTooBroad(dir string) string {
+	if !filepath.IsAbs(dir) && !strings.HasPrefix(filepath.ToSlash(dir), "/") {
+		return ""
+	}
+	clean := filepath.Clean(dir)
+	if why := readPathBreadth(clean); why != "" {
+		return why
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != clean {
+		return readPathBreadth(filepath.Clean(resolved))
+	}
+	return ""
+}
+
+// WriteEnforcedReadPaths stores the read folders for projectDir, keeping its privilege. The owner's act, from their
+// own shell, like WriteEnforcedPolicy.
+func WriteEnforcedReadPaths(projectDir string, dirs []string) (string, error) {
+	for _, d := range dirs {
+		if ReadPathRefused(d) != "" {
+			return "", os.ErrInvalid
+		}
+	}
+	projectDir = ReadPolicyProject(projectDir)
+	path, err := EnforcedPolicyPath(projectDir)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	// Never write over a file that does not parse: the owner's hand edit would be lost.
+	if raw, rerr := os.ReadFile(path); rerr == nil {
+		var probe agentPolicyFile
+		if uerr := yaml.Unmarshal(raw, &probe); uerr != nil {
+			return "", fmt.Errorf("%s does not parse (%v); fix or remove it, then try again", path, uerr)
+		}
+	}
+	f := readEnforcedFile(path)
+	// Keep the privilege as it reads now: standard when there is no file yet, restricted when it is unreadable.
+	f.Privilege = string(PrivilegeStandard)
+	if p := readPolicyFile(path, true); p != "" {
+		f.Privilege = string(p)
+	}
+	if abs, aerr := filepath.Abs(projectDir); aerr == nil {
+		f.Project = abs
+	}
+	f.ReadPaths = dirs
+	out, err := yaml.Marshal(f)
+	if err != nil {
+		return "", err
+	}
+	header := "# Share2Us agent policy (ADR-041 §6). The daemon reads this; the agent cannot.\n" +
+		"# privilege: restricted | standard | privileged\n" +
+		"# read_paths: folders outside the project the agent may read without asking\n"
+	if err := writePolicyAtomic(path, append([]byte(header), out...)); err != nil {
 		return "", err
 	}
 	return path, nil

@@ -53,8 +53,13 @@ type hookInput struct {
 	ToolUseID      string         `json:"tool_use_id"`
 	ToolInput      map[string]any `json:"tool_input"`
 	TurnID         string         `json:"turn_id"` // Codex
+	// ToolTargetIsRemote: Codex runs the tool on a remote machine; its cwd is then the host's, not the tool's.
+	ToolTargetIsRemote bool `json:"tool_target_is_remote"`
 	// LastAssistantMessage: newer Claude Code passes the turn's final text to Stop hooks.
 	LastAssistantMessage string `json:"last_assistant_message"`
+	// strict: the guard runs with the agent's strict override (set by s2u, never read from the hook's stdin); sent
+	// with an approval check so a grant judges read folders the same way.
+	strict bool
 }
 
 // stopHookReply is a typed request's reply for its sender. Claude can run the Stop hook
@@ -276,13 +281,29 @@ func (a app) agentHook(args []string) int {
 // permission prompt. A hosted session needs that: it runs with no terminal, so nobody could answer that prompt.
 func (a app) guardedToolUse(in hookInput, strict bool, request string, holder func(reason, request string) string, hold time.Duration,
 	call func(daemonctl.Request) (daemonctl.Response, bool), grantAllow bool, denied func(awaiting string)) {
-	deny, reason := daemon.HookDecision(in.CWD, in.ToolName, in.ToolInput, strict)
+	// The bound project is the root; the hook's cwd is only the folder the command runs in (after a `cd /etc`,
+	// nothing there is inside the project). An unbound session keeps its cwd as the root.
+	root := in.CWD
+	list, err := daemon.LoadBindings()
+	if err != nil {
+		// Without the bindings the project is unknown: refused, not judged from wherever the session is.
+		if denied != nil {
+			denied("")
+		}
+		fmt.Fprintln(a.stdout, hookDeny("Share2Us could not read this agent's bindings, so this is refused ("+err.Error()+")."))
+		return
+	}
+	if b, ok := daemon.BindingForSession(list, in.SessionID); ok && b.Project != "" {
+		root = b.Project
+	}
+	deny, reason := daemon.HookDecisionFrom(root, in.CWD, in.ToolName, in.ToolInput, strict)
 	if !deny {
 		return
 	}
 	reason = holder(reason, request)
 	awaiting := ""
-	if !daemon.SelfProtected(in.CWD, in.ToolName, in.ToolInput) {
+	in.strict = strict
+	if !daemon.SelfProtected(root, in.ToolName, in.ToolInput) {
 		allowed, why, url := askOwner(in, reason, hold, call, time.Sleep)
 		if allowed {
 			out := map[string]any{}
@@ -460,8 +481,11 @@ func askOwnerOnce(in hookInput, reason string, hold time.Duration, call func(dae
 	// The guard's message speaks to the agent ("run it yourself"); the owner sees the why only.
 	ownerReason := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(reason, "Share2Us: "), " Run it yourself if you want it."))
 	ownerReason = strings.ReplaceAll(ownerReason, ", or ask with s2u agent suggest-run.", ".")
-	resp, ok := call(daemonctl.Request{Op: "approval-check", Args: map[string]string{
-		"session": in.SessionID, "tool": in.ToolName, "text": text, "reason": ownerReason}})
+	args := map[string]string{"session": in.SessionID, "tool": in.ToolName, "text": text, "reason": ownerReason, "cwd": in.CWD}
+	if in.strict {
+		args["strict"] = "1"
+	}
+	resp, ok := call(daemonctl.Request{Op: "approval-check", Args: args})
 	var check struct {
 		Decision, ID, URL, Display, Error string
 	}
@@ -574,7 +598,14 @@ func (a app) codexPreToolUse(in hookInput, call func(daemonctl.Request) (daemonc
 		in.SessionID = s
 	}
 	strict := os.Getenv(daemon.CodexGuardStrictEnv) == "1"
-	checks, err := daemon.CodexToolCalls(project, in.ToolName, in.ToolInput)
+	// The folder the tool runs in: Codex resolves a command's workdir (or a patch's folder) into the hook's cwd
+	// (codex-rs hooks/src/events/pre_tool_use.rs, 0.180.0). For a tool on a remote machine that cwd is the host's,
+	// so the folder is unknown: relative paths are refused and grants judge no search or git from the project root.
+	dir := in.CWD
+	if in.ToolTargetIsRemote {
+		dir = ""
+	}
+	checks, err := daemon.CodexToolCalls(dir, in.ToolName, in.ToolInput)
 	if err != nil {
 		fmt.Fprintln(a.stdout, hookDeny(err.Error()))
 		return
@@ -584,7 +615,14 @@ func (a app) codexPreToolUse(in hookInput, call func(daemonctl.Request) (daemonc
 	// before Codex's timeout, which would let the tool run.
 	deadline := time.Now().Add(approvalHold)
 	for _, c := range checks {
-		deny, reason := daemon.HookDecision(project, c.Tool, c.Input, strict)
+		var deny bool
+		var reason string
+		if in.ToolTargetIsRemote {
+			// Not this machine's disk: no local read folders, and paths judged as spelled.
+			deny, reason = daemon.HookDecisionRemote(project, c.Tool, c.Input, strict)
+		} else {
+			deny, reason = daemon.HookDecisionFrom(project, dir, c.Tool, c.Input, strict)
+		}
 		if !deny {
 			continue
 		}
@@ -593,7 +631,8 @@ func (a app) codexPreToolUse(in hookInput, call func(daemonctl.Request) (daemonc
 			return
 		}
 		one := in
-		one.ToolName, one.ToolInput, one.CWD = c.Tool, c.Input, project
+		// A remote tool's grant check is strict too: the owner's read folders are on this machine.
+		one.ToolName, one.ToolInput, one.CWD, one.strict = c.Tool, c.Input, dir, strict || in.ToolTargetIsRemote
 		hold := time.Until(deadline)
 		if hold < approvalPoll {
 			fmt.Fprintln(a.stdout, hookDeny(reason))

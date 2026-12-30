@@ -291,6 +291,7 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	hs.opsReady()
 
 	deps.logf("share2us daemon started (inbox=%v lan=%v notify=%v)", opts.RunInbox, opts.LANDiscoverable, opts.Notify)
+	SetPolicyWarn(deps.logf) // a policy file that does not parse gets one clear line in this log
 	if opts.AgentBridge && opts.LANDiscoverable && deps.Unseal != nil && deps.AgentClient != nil && len(deps.AgentRunners) > 0 && deps.AgentFiles == nil {
 		stage, err := defaultAgentFileStage()
 		if err != nil {

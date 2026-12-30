@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -932,5 +934,36 @@ func TestAWithdrawWhoseAnswerWasLostStaysNoted(t *testing.T) {
 	time.Sleep(200 * time.Millisecond) // the retry ran, and was refused as not pending
 	if got := statusOf(rt.approvalStatusOp(context.Background(), "appr-p")); got != "withdrawn" {
 		t.Fatalf("status after a lost answer = %q, want withdrawn", got)
+	}
+}
+
+// Review round 23 (PR #222 round 24): a can_use_tool request carries no folder (tool_name, input, tool_use_id,
+// permission_suggestions only). In the owner's own turn an exact grant is judged from the session's project; a delivered
+// task's prompt still has no folder, so a grant for git or a recursive search does not cover it.
+func TestHostedOwnerTurnGrantsAreJudgedFromTheProject(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := BindSessionInPane(project, "claude", "", "hosted-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := rt()
+	future := time.Now().Add(time.Hour)
+	runtime.setApprovalBridge(&approvalsFake{grants: []clicore.ActionGrant{
+		{AgentID: b.AgentID, Scope: "command", CommandHash: ActionHash("Bash", "git log"), ExpiresAt: &future},
+		{AgentID: b.AgentID, Scope: "command", CommandHash: ActionHash("Bash", "rg password"), ExpiresAt: &future},
+	}}, nil, keyedDeps())
+	for _, cmd := range []string{"git log", "rg password"} {
+		for _, guarded := range []bool{false, true} {
+			p := hostedPermitRequest{session: "hosted-1", project: project, tool: "Bash", input: map[string]any{"command": cmd},
+				guarded: guarded, running: func() bool { return false }, deadline: time.Now()}
+			got := runtime.hostedPermit(context.Background(), p)["behavior"]
+			if want := map[bool]string{false: "allow", true: "deny"}[guarded]; got != want {
+				t.Errorf("%q (guarded %v): %v, want %s", cmd, guarded, got, want)
+			}
+		}
 	}
 }

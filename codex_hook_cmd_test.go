@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -26,11 +27,12 @@ func runCodexHook(t *testing.T, project string, in hookInput, f *fakeApprovalDae
 func TestCodexHook(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	project := t.TempDir()
+	// Codex always sends the folder the tool runs in (cwd); here, the project.
 	bash := func(cmd string) hookInput {
-		return hookInput{SessionID: "x", ToolName: "Bash", ToolInput: map[string]any{"command": cmd}}
+		return hookInput{SessionID: "x", CWD: project, ToolName: "Bash", ToolInput: map[string]any{"command": cmd}}
 	}
 	patch := func(body string) hookInput {
-		return hookInput{SessionID: "x", ToolName: "apply_patch", ToolInput: map[string]any{"command": body}}
+		return hookInput{SessionID: "x", CWD: project, ToolName: "apply_patch", ToolInput: map[string]any{"command": body}}
 	}
 	denied := func(s string) bool { return strings.Contains(s, `"permissionDecision":"deny"`) }
 
@@ -111,5 +113,122 @@ func TestCodexWindowGuardsOnlyTheDeliveredTurn(t *testing.T) {
 	}
 	if out, calls := stop("turn-1"); out != "{}" || len(calls) != 1 || calls[0] != "codex-turn-done" {
 		t.Fatalf("hop turn stop: %q %v", out, calls)
+	}
+}
+
+// Codex puts the folder a command runs in (its workdir, resolved) in the hook's cwd: the guard's read check and the
+// owner's grants judge relative paths from it, and with none (a remote tool) nothing is judged from the project root.
+func TestCodexHookUsesTheCommandsFolder(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	sub := filepath.Join(project, "src")
+	for _, d := range []string{sub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bash := func(cwd, cmd string) hookInput {
+		return hookInput{SessionID: "x", CWD: cwd, ToolName: "Bash", ToolInput: map[string]any{"command": cmd}}
+	}
+	denied := func(s string) bool { return strings.Contains(s, `"permissionDecision":"deny"`) }
+	sentCWD := func(f *fakeApprovalDaemon) string {
+		for i, op := range f.calls {
+			if op == "approval-check" {
+				return f.args[i]["cwd"]
+			}
+		}
+		return "<not asked>"
+	}
+
+	f := &fakeApprovalDaemon{decision: "deny"}
+	runCodexHook(t, project, bash(sub, "ip -4 addr"), f)
+	if got := sentCWD(f); got != sub {
+		t.Errorf("the grant check got cwd %q, want the command's folder %q", got, sub)
+	}
+	f = &fakeApprovalDaemon{decision: "deny"}
+	remote := bash(sub, "ip -4 addr")
+	remote.ToolTargetIsRemote = true
+	runCodexHook(t, project, remote, f)
+	if got := sentCWD(f); got != "" {
+		t.Errorf("a remote tool's grant check got cwd %q, want none", got)
+	}
+	// The read check: from a folder outside the project, a relative path and a bare listing are outside it.
+	for _, cmd := range []string{"cat secret.txt", "ls", "grep -r x"} {
+		if out := runCodexHook(t, project, bash(outside, cmd), &fakeApprovalDaemon{decision: "deny"}); !denied(out) {
+			t.Errorf("%q run in %s was allowed as a read inside the project: %q", cmd, outside, out)
+		}
+	}
+	for _, cmd := range []string{"ls", "cat main.go"} {
+		if out := runCodexHook(t, project, bash(sub, cmd), &fakeApprovalDaemon{decision: "deny"}); denied(out) {
+			t.Errorf("%q run in %s (inside the project) was refused: %q", cmd, sub, out)
+		}
+	}
+	// A patch's relative paths are relative to the same folder.
+	p := hookInput{SessionID: "x", CWD: outside, ToolName: "apply_patch", ToolInput: map[string]any{"command": "*** Begin Patch\n*** Update File: secret.txt\n*** End Patch"}}
+	if out := runCodexHook(t, project, p, &fakeApprovalDaemon{decision: "deny"}); !denied(out) {
+		t.Errorf("a patch to a relative path in a folder outside the project was allowed: %q", out)
+	}
+	p.CWD, p.ToolTargetIsRemote = project, true
+	if out := runCodexHook(t, project, p, &fakeApprovalDaemon{decision: "allow"}); !denied(out) {
+		t.Errorf("a remote patch to a relative path (folder unknown) was allowed: %q", out)
+	}
+	p.ToolTargetIsRemote = false
+	if out := runCodexHook(t, project, p, &fakeApprovalDaemon{decision: "deny"}); denied(out) {
+		t.Errorf("a patch to a relative path inside the project was refused: %q", out)
+	}
+}
+
+// The Codex hook passes its strict override to the grant check.
+func TestCodexHookSendsStrict(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	in := hookInput{SessionID: "x", CWD: project, ToolName: "Bash", ToolInput: map[string]any{"command": "ip -4 addr"}}
+	for _, strict := range []string{"0", "1"} {
+		t.Setenv(daemon.CodexGuardProjectEnv, project)
+		t.Setenv(daemon.CodexGuardSessionEnv, "codex-thread")
+		t.Setenv(daemon.CodexGuardStrictEnv, strict)
+		f := &fakeApprovalDaemon{decision: "deny"}
+		var out bytes.Buffer
+		(app{stdout: &out}).codexPreToolUse(in, f.call, func(time.Duration) {})
+		got := "<not asked>"
+		for i, op := range f.calls {
+			if op == "approval-check" {
+				got = f.args[i]["strict"]
+			}
+		}
+		if want := map[string]string{"0": "", "1": "1"}[strict]; got != want {
+			t.Errorf("strict env %s: the grant check got strict %q, want %q", strict, got, want)
+		}
+	}
+}
+
+// Review round 23: a Codex tool on a remote machine reads no local read folder and asks the grant check strictly.
+func TestCodexRemoteToolUsesNoLocalReadFolders(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	if _, err := daemon.WriteEnforcedReadPaths(project, []string{outside}); err != nil {
+		t.Fatal(err)
+	}
+	conf := filepath.Join(outside, "app.conf")
+	if err := os.WriteFile(conf, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	denied := func(s string) bool { return strings.Contains(s, `"permissionDecision":"deny"`) }
+	in := hookInput{SessionID: "x", CWD: project, ToolName: "Bash", ToolInput: map[string]any{"command": "cat " + conf}}
+	if out := runCodexHook(t, project, in, &fakeApprovalDaemon{decision: "deny"}); denied(out) {
+		t.Fatalf("locally, a file in a read folder was refused: %q", out)
+	}
+	in.ToolTargetIsRemote = true
+	f := &fakeApprovalDaemon{decision: "deny"}
+	if out := runCodexHook(t, project, in, f); !denied(out) {
+		t.Errorf("a remote read of a local read folder was allowed: %q", out)
+	}
+	for i, op := range f.calls {
+		if op == "approval-check" && f.args[i]["strict"] != "1" {
+			t.Errorf("the remote grant check was not strict: %v", f.args[i])
+		}
 	}
 }

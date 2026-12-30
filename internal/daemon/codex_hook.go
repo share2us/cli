@@ -41,7 +41,7 @@ type CodexToolCall struct {
 }
 
 // CodexToolCalls maps a Codex PreToolUse call onto guard checks.
-func CodexToolCalls(project, tool string, input map[string]any) ([]CodexToolCall, error) {
+func CodexToolCalls(dir, tool string, input map[string]any) ([]CodexToolCall, error) {
 	switch tool {
 	case "apply_patch", "Edit", "Write":
 		patch, _ := input["command"].(string)
@@ -52,10 +52,14 @@ func CodexToolCalls(project, tool string, input map[string]any) ([]CodexToolCall
 		calls := make([]CodexToolCall, 0, len(paths))
 		for _, p := range paths {
 			if !filepath.IsAbs(p) {
-				p = filepath.Join(project, p)
+				// Codex applies a relative path in the folder the tool runs in.
+				if dir == "" {
+					return nil, errors.New("Share2Us: the folder this patch applies in is unknown, so it is refused; use absolute paths.")
+				}
+				p = joinRaw(dir, p)
 			}
 			// The whole patch goes with each file, so an approval covers this patch, not any later one to the file.
-			calls = append(calls, CodexToolCall{Tool: "Edit", Input: map[string]any{"file_path": filepath.Clean(p), "patch": patch}})
+			calls = append(calls, CodexToolCall{Tool: "Edit", Input: map[string]any{"file_path": physicalClean(p), "patch": patch}})
 		}
 		return calls, nil
 	case "spawn_agent":
@@ -65,7 +69,7 @@ func CodexToolCalls(project, tool string, input map[string]any) ([]CodexToolCall
 		// that form itself, so it is checked as the edit it is.
 		cmd, _ := input["command"].(string)
 		if patch, ok := codexShellPatch(cmd); ok {
-			return CodexToolCalls(project, "apply_patch", map[string]any{"command": patch})
+			return CodexToolCalls(dir, "apply_patch", map[string]any{"command": patch})
 		}
 	}
 	return []CodexToolCall{{Tool: tool, Input: input}}, nil

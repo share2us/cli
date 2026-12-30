@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,12 +85,15 @@ func TestForceRestrictedBeatsEverything(t *testing.T) {
 	}
 }
 
-func TestMalformedPolicyFallsBackRatherThanPromotes(t *testing.T) {
+// An enforced policy that exists but cannot be read as a privilege (corrupt, cut short by a failed write, emptied)
+// fails closed: restricted, never the standard default.
+func TestMalformedPolicyFailsClosed(t *testing.T) {
 	for _, body := range []string{
 		"privilege: root\n",      // unknown level
 		"privilege:\n",           // empty
 		"{{{ not yaml at all",    // unparseable
 		"something_else: true\n", // no privilege key
+		"",                       // emptied (a truncated write)
 	} {
 		project := newProject(t)
 		path, err := EnforcedPolicyPath(project)
@@ -102,9 +106,65 @@ func TestMalformedPolicyFallsBackRatherThanPromotes(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := AgentPolicy(project, false); got != PrivilegeStandard {
-			t.Fatalf("policy %q resolved to %s, want the standard fallback", body, got)
+		if got := AgentPolicy(project, false); got != PrivilegeRestricted {
+			t.Errorf("enforced policy %q resolved to %s, want restricted", body, got)
 		}
+	}
+	// The in-repo file may only tighten: a corrupt or unknown one tightens; one without a privilege key says nothing.
+	for body, want := range map[string]Privilege{
+		"{{{ not yaml at all": PrivilegeRestricted, "privilege: root\n": PrivilegeRestricted,
+		"something_else: true\n": PrivilegeStandard, "privilege: standard\n": PrivilegeStandard,
+	} {
+		project := newProject(t)
+		writeRepoPolicy(t, project, body)
+		if got := AgentPolicy(project, false); got != want {
+			t.Errorf("in-repo policy %q resolved to %s, want %s", body, got, want)
+		}
+	}
+}
+
+// A policy write goes to a temporary file that replaces the policy only when complete: a failed write leaves the old
+// policy in place and no stray file behind.
+func TestPolicyWriteIsAtomic(t *testing.T) {
+	project := newProject(t)
+	path, err := WriteEnforcedPolicy(project, PrivilegeRestricted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := renameFile
+	renameFile = func(string, string) error { return os.ErrPermission }
+	t.Cleanup(func() { renameFile = old })
+	if _, err := WriteEnforcedPolicy(project, PrivilegePrivileged); err == nil {
+		t.Error("a failed policy write reported success")
+	}
+	if _, err := WriteEnforcedReadPaths(project, []string{"/etc"}); err == nil {
+		t.Error("a failed read-folder write reported success")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(before) {
+		t.Errorf("a failed write changed the policy: %q -> %q (%v)", before, after, err)
+	}
+	if got := AgentPolicy(project, false); got != PrivilegeRestricted {
+		t.Errorf("after a failed write the privilege is %s, want restricted", got)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(path))
+	if len(entries) != 1 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("stray files after a failed write: %v", names)
+	}
+	renameFile = old
+	if _, err := WriteEnforcedPolicy(project, PrivilegePrivileged); err != nil {
+		t.Fatal(err)
+	}
+	if got := AgentPolicy(project, false); got != PrivilegePrivileged {
+		t.Errorf("after a good write the privilege is %s", got)
 	}
 }
 
@@ -178,4 +238,54 @@ func containsPattern(list []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// A policy file that does not parse is not silently replaced by a read-folder write, is reported once in the
+// daemon log and to the policy commands, and `read_paths: /var/log` (one string) reads as a one-item list.
+func TestPolicyParseProblems(t *testing.T) {
+	project := newProject(t)
+	path, err := EnforcedPolicyPath(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bad := "privilege: standard\nread_paths: [unclosed\n"
+	if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteEnforcedReadPaths(project, []string{"/etc"}); err == nil || !strings.Contains(err.Error(), path) {
+		t.Errorf("WriteEnforcedReadPaths over an unparsable file: err = %v, want an error naming %s", err, path)
+	}
+	if got, _ := os.ReadFile(path); string(got) != bad {
+		t.Errorf("the unparsable file was overwritten: %q", got)
+	}
+	if probs := PolicyProblems(project); len(probs) != 1 || !strings.Contains(probs[0], path) {
+		t.Errorf("PolicyProblems = %q, want one line naming %s", probs, path)
+	}
+	var logged []string
+	SetPolicyWarn(func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) })
+	t.Cleanup(func() { SetPolicyWarn(nil) })
+	for i := 0; i < 3; i++ {
+		if got := AgentPolicy(project, false); got != PrivilegeRestricted {
+			t.Fatalf("unparsable policy resolved to %s", got)
+		}
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], path) {
+		t.Errorf("daemon log lines = %q, want one naming %s", logged, path)
+	}
+	// one string for read_paths
+	if err := os.WriteFile(path, []byte("privilege: standard\nread_paths: /var/log\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := EnforcedReadPaths(project); len(got) != 1 || got[0] != "/var/log" {
+		t.Errorf("read_paths as one string = %v, want [/var/log]", got)
+	}
+	if got := AgentPolicy(project, false); got != PrivilegeStandard {
+		t.Errorf("read_paths as one string made the policy %s", got)
+	}
+	if probs := PolicyProblems(project); len(probs) != 0 {
+		t.Errorf("PolicyProblems for a good file = %q", probs)
+	}
 }

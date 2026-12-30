@@ -44,9 +44,54 @@ var readToolPathKey = map[string]string{
 // auto-mode window would otherwise run any command; this keeps it to what the
 // headless hop could do.
 func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) (deny bool, reason string) {
+	return HookDecisionFrom(cwd, cwd, tool, input, forceRestricted)
+}
+
+// HookDecisionFrom is HookDecision for a command that runs in dir, which may differ from the project cwd (Codex's
+// workdir): a read command's relative paths, and the folder it reads when it names none, are judged from dir; with dir
+// unknown ("") a read command may name absolute paths only.
+func HookDecisionFrom(cwd, dir, tool string, input map[string]any, forceRestricted bool) (deny bool, reason string) {
+	return hookDecision(cwd, dir, false, tool, input, forceRestricted)
+}
+
+// HookDecisionRemote is HookDecision for a tool Codex runs on another machine (tool_target_is_remote): its folder is
+// unknown, so relative paths are asked; the owner's read folders are this machine's, so none apply; and read paths
+// are judged as spelled, inside the project or not, because this disk's links say nothing about that one.
+// Edits keep this disk's checks (fail closed).
+func HookDecisionRemote(cwd, tool string, input map[string]any, forceRestricted bool) (deny bool, reason string) {
+	return hookDecision(cwd, "", true, tool, input, forceRestricted)
+}
+
+// inPlace: path is inside dir, by where it leads on this disk, or as spelled for a remote tool.
+func inPlace(dir, path string, remote bool) bool {
+	if !remote {
+		return insideDir(dir, path)
+	}
+	// A remote disk's links are unknown, so a `..` (which may follow one) is not judged there.
+	if dir == "" || !filepath.IsAbs(path) || hasDotDot(path) {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// readableAt is readableBy, or for a remote tool inside the project as spelled: the owner's read folders are on this
+// machine, so none apply there.
+func readableAt(cwd string, readDirs []string, path string, remote bool) bool {
+	if remote {
+		return inPlace(cwd, path, true)
+	}
+	return readableBy(cwd, readDirs, path)
+}
+
+func hookDecision(cwd, dir string, remote bool, tool string, input map[string]any, forceRestricted bool) (deny bool, reason string) {
 	priv := AgentPolicy(cwd, forceRestricted)
 	policy := CompileRules(LoadRules(cwd), priv)
 	for _, rule := range policy.DisallowedTools {
+		// The protected-file globs are judged from the project root in the edit branch below (protectedProjectPath).
+		if selfProtectionEdit(rule) {
+			continue
+		}
 		if ruleMatches(rule, tool, input) {
 			if rule == "Bash(git status:*)" || rule == "Bash(git blame:*)" {
 				// Never allowed in a delivered prompt, whatever the privilege: they can run a program named in the
@@ -74,8 +119,12 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 			return true, "Share2Us: a delivered prompt must identify the file it edits."
 		}
 		for _, path := range paths {
+			// A remote tool's edits keep this disk's checks too (fail closed): only its reads are judged as spelled.
 			if !insideDir(cwd, path) {
 				return true, "Share2Us: a delivered prompt may edit files only inside this project (" + cwd + ")."
+			}
+			if protectedProjectPath(cwd, cwd, path) {
+				return true, "Share2Us: a delivered prompt may not edit agent instructions, hooks, auto-run files or Share2Us's settings."
 			}
 			if insideGitMetadata(cwd, path) {
 				return true, "Share2Us: a delivered prompt may not edit Git metadata, which can change what allowed Git commands execute."
@@ -101,7 +150,9 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 			allowed = hopReadOnly
 		}
 		cmd, _ := input["command"].(string)
-		if unsafeReadShell(cmd) {
+		readDirs := readDirsFor(cwd, forceRestricted)
+		// unsafeReadShell and the exact-grant whitelist both: no zsh `^` or `=word` glob gets past the read check.
+		if unsafeReadShell(cmd) || !shellTextReadable(cmd) {
 			return true, "Share2Us: delivered prompts may run only plain read commands without shell expansion, substitution, backgrounding or redirection."
 		}
 		parts, ok := splitShellQuoted(cmd)
@@ -109,7 +160,7 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 			return true, "Share2Us: delivered prompts may run only plain read commands; this one has an unbalanced quote."
 		}
 		for _, part := range parts {
-			if !anyRuleMatches(allowed, "Bash", map[string]any{"command": part}) || !readCommandInside(cwd, part) {
+			if !anyRuleMatches(allowed, "Bash", map[string]any{"command": part}) || !readCommandInsideAt(cwd, dir, remote, readDirs, part) {
 				return true, "Share2Us: a delivered prompt may run only read-only commands (ls, cat, grep and similar; not git status, which can run repository-configured programs); `" + part + "` would need your approval, or ask with s2u agent suggest-run. Run it yourself if you want it."
 			}
 		}
@@ -117,10 +168,27 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 	case readToolPathKey[tool] != "":
 		path, _ := input[readToolPathKey[tool]].(string)
 		if path == "" && tool != "Read" && tool != "NotebookRead" {
-			path = cwd
+			// Grep, Glob and LS with no path search the folder the session is in, not the project root; unknown, it
+			// is asked.
+			if dir == "" {
+				return true, "Share2Us: a delivered prompt must name the folder it searches here."
+			}
+			path = dir
 		}
-		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || !insideDir(cwd, path) {
-			return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ")."
+		// A relative path is relative to the folder the session is in, not the project root; unknown, it is asked.
+		if path != "" && !filepath.IsAbs(path) && !strings.HasPrefix(path, "~") {
+			if dir == "" {
+				return true, "Share2Us: a delivered prompt must name an absolute path here."
+			}
+			path = joinRaw(dir, path)
+		}
+		// Grep searches a whole folder: outside the project it may name a file only (see readCommandInside).
+		// Claude's Glob runs ripgrep --files --glob, where even a pattern without a slash (`*.conf`, `*`) matches at
+		// every depth: outside the project any Glob walks the whole folder, so it is refused there. Claude's LS lists
+		// recursively too (about 1000 entries), so it is the same tree walk.
+		searchesTree := !inPlace(cwd, path, remote) && (tool == "Grep" && isDirectory(path) || tool == "Glob" || tool == "LS")
+		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || searchesTree || !readableAt(cwd, readDirsFor(cwd, forceRestricted), path, remote) {
+			return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ") and the folders its owner allowed (s2u agent policy reads)."
 		}
 		// Glob's pattern is matched from its path, but an absolute, home or `..` pattern reaches past it
 		// (`/etc/**`, `../../**`) and lists names outside the project.
@@ -182,7 +250,7 @@ func insideDir(dir, path string) bool {
 		return false
 	}
 	if !filepath.IsAbs(path) {
-		path = filepath.Join(dir, path)
+		path = joinRaw(dir, path)
 	}
 	base, err := filepath.EvalSymlinks(dir)
 	if err != nil {
@@ -340,11 +408,59 @@ func smallGitPointer(path, prefix string) (string, error) {
 	return value, nil
 }
 
-func resolvedOrParent(path string) (string, error) {
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+// joinRaw: dir and a relative p joined without cleaning, so a `..` in p is still there for physicalClean (filepath.Join
+// would drop `link/..` lexically).
+func joinRaw(dir, p string) string {
+	if p == "" {
+		return dir
 	}
+	return strings.TrimRight(dir, `/\`) + string(filepath.Separator) + p
+}
+
+// hasDotDot: p has a `..` segment (with either separator).
+func hasDotDot(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// physicalClean: absolute p cleaned as the kernel walks it: a `..` goes to the parent of where its prefix really is,
+// links followed (`/srv/app/current/../x` with current -> /srv/releases/v3 is /srv/releases/x). Without a `..` it is
+// filepath.Clean. A prefix that does not exist is taken as spelled (it holds no link yet).
+func physicalClean(p string) string {
+	if !hasDotDot(p) {
+		return filepath.Clean(p)
+	}
+	vol := filepath.VolumeName(p)
+	cur := vol + string(filepath.Separator)
+	for _, seg := range strings.FieldsFunc(p[len(vol):], func(r rune) bool { return r == '/' || r == filepath.Separator }) {
+		switch seg {
+		case ".":
+		case "..":
+			if r, err := filepath.EvalSymlinks(cur); err == nil {
+				cur = r
+			}
+			cur = filepath.Dir(cur)
+		default:
+			cur = filepath.Join(cur, seg)
+		}
+	}
+	return cur
+}
+
+func resolvedOrParent(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		path = joinRaw(wd, path)
+	}
+	// Each `..` leaves the folder its prefix really is (`current/..` with current a link), not the lexical parent.
+	path = physicalClean(path)
 	current := path
 	for {
 		if _, err := os.Lstat(current); err == nil {
@@ -449,9 +565,26 @@ func splitShellQuoted(cmd string) ([]string, bool) {
 		}
 		b.Reset()
 	}
-	for _, r := range cmd {
+	rs := []rune(cmd)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
 		switch {
-		case quote != 0:
+		case quote == '\'':
+			// Inside single quotes a backslash is a plain character.
+			if r == quote {
+				quote = 0
+			}
+			b.WriteRune(r)
+		case r == '\\':
+			// Outside single quotes a backslash escapes the next character: `\;` is no separator and `"\""` no
+			// closing quote. Both are kept, for the part's own word splitting.
+			if i+1 >= len(rs) {
+				return nil, false
+			}
+			b.WriteRune(r)
+			i++
+			b.WriteRune(rs[i])
+		case quote == '"':
 			if r == quote {
 				quote = 0
 			}
@@ -542,4 +675,13 @@ func describeRule(rule string) string {
 func bashCommand(input map[string]any) string {
 	cmd, _ := input["command"].(string)
 	return cmd
+}
+
+// readDirsFor: the owner's read folders for cwd, or none when the machine-wide strict override (--agent-strict) is on,
+// which keeps every delivered prompt inside its project whatever a project's policy lists.
+func readDirsFor(cwd string, forceRestricted bool) []string {
+	if forceRestricted {
+		return nil
+	}
+	return EnforcedReadPaths(cwd)
 }
