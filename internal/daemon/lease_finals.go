@@ -64,9 +64,13 @@ func (t *typedLeases) sendFinal(ctx context.Context, client AgentClient, req, st
 	err := sendFinalOnce(ctx, client, req, status, text)
 	now := time.Now()
 	rec := &finalRecord{Request: req, Status: status, Text: text, At: now.UTC()}
-	if finalTaken(err) {
+	switch {
+	case finalTaken(err):
 		rec.Sent = true
-	} else {
+	case client == nil:
+		// No connection yet (restored before the bridge started): due at once when the bridge brings its client.
+		t.logf("agent-bridge: the %s status of %s waits for the connection to the server", status, req)
+	default:
 		rec.Attempts, rec.Next = 1, now.Add(finalBackoff(1))
 		t.logf("agent-bridge: the %s status of %s was not taken (it is sent again later): %v", status, req, err)
 	}

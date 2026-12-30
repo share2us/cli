@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -141,6 +142,7 @@ type typedLeases struct {
 	// the lock never rewrites the running one's files. What the restore would have written waits in
 	// pendingMarks/pendingEffs.
 	persistOff   bool
+	badFile      bool // the lease file could not be loaded: it is moved aside (moveBadFile) before anything is saved
 	pendingMarks []func()
 	pendingEffs  []lease.Effect
 	saveCh       chan struct{}
@@ -216,6 +218,13 @@ func (t *typedLeases) setBridge(client AgentClient, strict bool, logf func(strin
 	}
 	t.enqueue(effs...)
 	t.kick()
+	if client != nil {
+		ctx := context.Background()
+		if t.rt.life != nil {
+			ctx = t.rt.life
+		}
+		t.kickFinals(ctx) // finals saved while there was no client go out now
+	}
 }
 
 // --- applying events ---
@@ -257,7 +266,7 @@ func (t *typedLeases) fire(ev func(*lease.Manager) []lease.Effect) {
 // machine to bump it, and one missed would leave a change off the disk; the fingerprint also sees changes that come
 // with time alone (an ended id ageing out, a late follow-up no longer kept).
 func (t *typedLeases) saveLocked() {
-	if t.path == "" || t.persistOff {
+	if t.path == "" || t.persistOff || t.badFile {
 		return
 	}
 	fp := t.snapshotFP()
@@ -406,12 +415,21 @@ func (t *typedLeases) openIn(session string) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	n := 0
+	now := time.Now()
 	for _, l := range t.m.Open() {
-		if l.Session == session {
+		if l.Session == session && t.holdsWindowLocked(l, now) {
 			n++
 		}
 	}
 	return n
+}
+
+// holdsWindowLocked: the open lease holds its session's window (the guard, channel deliveries, the hooks). A lease
+// restored without its text and never typed stops holding it detachedGuardMax after the restore: nothing of it can
+// run there until the server hands it over again. Called under mu.
+func (t *typedLeases) holdsWindowLocked(l lease.Lease, now time.Time) bool {
+	at, ok := t.detachedAt[l.Request]
+	return !(ok && l.Detached && !l.PasteSent && now.Sub(at) >= detachedGuardMax)
 }
 
 // openInWin counts the open leases in one machine window (one process).
@@ -475,11 +493,8 @@ func (t *typedLeases) guarded(session string) (on, strict bool, holder lease.Lea
 	defer t.mu.Unlock()
 	now := time.Now()
 	for _, l := range t.m.Open() {
-		if l.Session != session {
+		if l.Session != session || !t.holdsWindowLocked(l, now) {
 			continue
-		}
-		if at, ok := t.detachedAt[l.Request]; ok && l.Detached && !l.PasteSent && now.Sub(at) >= detachedGuardMax {
-			continue // restored without its text and never typed: nothing of it can run in the window
 		}
 		if !on {
 			holder = l
@@ -582,9 +597,9 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 	l, ok := t.m.Get(d.req.ID)
 	// A detached lease (restored without its text, never pasted) in another process window of the same session and
 	// project moves to this window: the session was resumed in a new Claude process, and nothing was ever typed.
-	rehome := ok && l.Detached && l.Window != win && l.Session == session && l.State == lease.Pending && !l.PasteSent &&
-		l.Project != "" && l.Project == d.project
-	if ok && !(l.Detached && (l.Window == win || rehome)) {
+	takeOver := ok && l.Detached && l.State == lease.Pending && !l.PasteSent
+	rehome := takeOver && l.Window != win && l.Session == session && l.Project != "" && l.Project == d.project
+	if ok && !(takeOver && (l.Window == win || rehome)) {
 		t.mu.Unlock()
 		if l.State == lease.Ended {
 			t.resendEnded(ctx, d.req.ID) // handed over again: the server never heard its final
@@ -977,10 +992,15 @@ func (t *typedLeases) sweepWindow(ctx context.Context, win string, open []lease.
 	if busy || st.Dialog || !claudeUIReady(screen) {
 		return
 	}
+	// The sweep never types into the window: no suggestion probe here (a key every sweep would land in the owner's
+	// typing). A text already known to be Claude's suggestion counts as empty. So does a stable text the probe has not
+	// judged yet, when a lease may be reminded and the text names none of the window's tasks: the reminder may then
+	// be due, and typeReminder probes it (once, right before typing) and types nothing into a draft.
 	input := ""
 	if st.InputEmpty {
 		t.rt.forgetSuggestion(session) // an empty input: whatever was remembered about it is void
-	} else if !t.rt.inputIsSuggestion(ctx, z, pane, session, screen, t.mayRemind(win), false) {
+	} else if !t.rt.inputIsSuggestion(ctx, z, pane, session, screen, false, false) &&
+		!(t.mayRemind(win) && t.rt.suggestionCandidate(session, screen) && !t.namesALease(win, st.Input)) {
 		input = st.Input
 	}
 	folded := foldedClaudePaste.MatchString(strings.TrimSpace(input))
@@ -988,8 +1008,20 @@ func (t *typedLeases) sweepWindow(ctx context.Context, win string, open []lease.
 	t.fire(func(m *lease.Manager) []lease.Effect { return m.Idle(win, input, folded) })
 }
 
+// namesALease: text mentions the request id of an open lease in the window (its task text, or its reminder).
+func (t *typedLeases) namesALease(win, text string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, l := range t.m.Open() {
+		if l.Window == win && strings.Contains(text, l.Request) {
+			return true
+		}
+	}
+	return false
+}
+
 // mayRemind: some open lease in the window could get its reminder at the next idle (unreported, typed, never
-// reminded). Only then is a ghost suggestion worth probing.
+// reminded). Only then may an unjudged stable text be taken for a suggestion (typeReminder probes it).
 func (t *typedLeases) mayRemind(win string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1099,7 +1131,17 @@ func (t *typedLeases) restore() int {
 	t.loadFinals() // finals not yet taken by the server are sent once the bridge has its client
 	snap, err := lease.Load(t.path)
 	if err != nil {
+		// Never overwritten: the file (corrupt, or written by another version) is moved aside first, and nothing is
+		// saved until it is. The session markers on disk keep guarding until the normal orphan rules judge them with
+		// this daemon up.
 		t.logf("agent-bridge: could not read the saved typed leases: %v", err)
+		t.mu.Lock()
+		t.badFile = true
+		off := t.persistOff
+		t.mu.Unlock()
+		if !off {
+			t.moveBadFile()
+		}
 		return 0
 	}
 	t.mu.Lock()
@@ -1141,6 +1183,26 @@ func (t *typedLeases) restore() int {
 	return n
 }
 
+// moveBadFile renames a lease file that could not be loaded to typed-leases.json.bad-<time> and logs it; saving
+// starts only once it is out of the way. If it cannot be moved, nothing is saved this run (the file is never
+// overwritten).
+func (t *typedLeases) moveBadFile() {
+	t.mu.Lock()
+	path := t.path
+	t.mu.Unlock()
+	aside := path + ".bad-" + time.Now().UTC().Format("20060102T150405Z")
+	if err := os.Rename(path, aside); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.logf("agent-bridge: could not move the unreadable typed-lease file aside (%v); typed leases are not saved this run", err)
+		return
+	}
+	t.logf("agent-bridge: the unreadable typed-lease file was moved to %s; its tasks' markers keep guarding until they are judged orphaned", aside)
+	t.mu.Lock()
+	t.badFile = false
+	t.dirty = true
+	t.saveLocked()
+	t.mu.Unlock()
+}
+
 // holdPersist keeps everything in memory (no lease file, no guard markers) until enablePersist. Run calls it before
 // restoring, while another daemon may still hold the lock.
 func (t *typedLeases) holdPersist() {
@@ -1158,6 +1220,11 @@ func (t *typedLeases) enablePersist() {
 		return
 	}
 	t.persistOff = false
+	if t.badFile {
+		t.mu.Unlock()
+		t.moveBadFile()
+		t.mu.Lock()
+	}
 	marks, effs := t.pendingMarks, t.pendingEffs
 	t.pendingMarks, t.pendingEffs = nil, nil
 	for _, mark := range marks {
@@ -1403,9 +1470,11 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 	if d != nil && d.client != nil {
 		client = d.client
 	}
-	if client == nil {
+	if client == nil && s.Status == lease.StatusWaiting && !s.LateFollowUp {
 		// Restored before the bridge started: kept until setBridge brings the client (the machine already counts
-		// it as sent, so it must not be lost).
+		// it as sent, so it must not be lost). A final status (done, failed, a late follow-up) is not held here: it
+		// goes to the finals outbox below, saved unsent, so a daemon that stops before the bridge starts still sends
+		// it after the next start. A cancel sends nothing.
 		t.mu.Lock()
 		t.held = append(t.held, s)
 		t.mu.Unlock()
