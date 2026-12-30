@@ -354,7 +354,8 @@ func TestGrantPrefixRoundFive(t *testing.T) {
 		{"git clone ", "git clone -qu/tmp/evil repo", false},
 		{"git ls-remote ", "git ls-remote -u /tmp/evil origin", false},
 		{"git -C repo ", "git -C repo fetch -u /tmp/evil", false},
-		{"git -C . ", "git -C . --namespace x log -u -3", true},
+		{"git -C . ", "git -C . --namespace x log -u -3", false}, // round 21: --namespace points git elsewhere
+		{"git -C . ", "git -C . --no-pager log -u -3", true},
 		{"git -C . ", "git -C . -p grep -n foo", true},
 		{"git grep ", "git grep -n foo", true},
 		{"git log ", "git log -u -3", true},
@@ -1486,6 +1487,78 @@ func TestRelativeToolPathUsesTheFolder(t *testing.T) {
 	} {
 		if deny, why := HookDecisionFrom(project, c.dir, c.tool, c.input, false); deny != c.deny {
 			t.Errorf("%s %v from %q: deny=%v (%s), want %v", c.tool, c.input, c.dir, deny, why, c.deny)
+		}
+	}
+}
+
+// Review round 21.
+func TestGrantPrefixRoundTwentyOne(t *testing.T) {
+	// A. A positive whitelist outside quotes.
+	for _, text := range []string{"git</dev/null status", "rg</dev/null token", "/usr/bin/g?t status", "cat ~/{.kube,x}/config",
+		"ls *.go", "echo a#b", "ls & git log", "ls [ab]", "echo ^x", "echo a!b", `cat "a\b"`, "ls |& cat"} {
+		if grantPrefixCovers(testAt, "Bash", text, text) {
+			t.Errorf("the exact grant %q covered itself", text)
+		}
+	}
+	for _, text := range []string{"ls && cat testdata/x", `grep 'a*b' testdata`, `cat "a b.txt"`, "go test ./...", "npm run lint",
+		"ls || ls -la", "ls | wc -l", "ls; ls", "git log --format=%h -n 5", "cat a+b,c@d:e"} {
+		if !grantPrefixCovers(testAt, "Bash", text, text) {
+			t.Errorf("the exact grant %q no longer covers itself", text)
+		}
+	}
+	// B. git: options and assignments that point git at another repository or program.
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	at := grantPlace{project: repo, cwd: repo}
+	for _, text := range []string{"git --git-dir=/x log", "git --git-dir /x log", "git --work-tree=/x status", "git --work-tree /x status",
+		"git --namespace=x log", "git --exec-path=/x log", "git --git-d=/x log", "GIT_DIR=/x git log", "GIT_WORK_TREE=/x git status",
+		"GIT_CONFIG_GLOBAL=/x git log", "GIT_EXEC_PATH=/x git log", "export GIT_DIR=/x; git log"} {
+		if grantPrefixCovers(at, "Bash", text, text) {
+			t.Errorf("the exact grant %q covered itself", text)
+		}
+	}
+	if !grantPrefixCovers(at, "Bash", "git log -5", "git log -5") || !grantPrefixCovers(at, "Bash", "git log ", "git log --oneline") {
+		t.Error("plain git log is no longer covered")
+	}
+	for _, p := range []string{"git --git-dir=/x log ", "git --work-tree /x ", "git --namespace=x ", "GIT_DIR=/x git log "} {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("BroadGrantPrefix(%q) granted git pointed elsewhere", p)
+		}
+	}
+	// C. An exact Grep, Glob or LS grant with a relative or missing path is judged from where it runs now.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	for _, d := range []string{filepath.Join(project, "src"), filepath.Join(outside, "src")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in, out, unknown := grantPlace{project: project, cwd: project}, grantPlace{project: project, cwd: outside}, grantPlace{project: project}
+	for _, c := range []struct {
+		at    grantPlace
+		tool  string
+		input map[string]any
+		want  bool
+	}{
+		{in, "Grep", map[string]any{"pattern": "x", "path": "src"}, true},
+		{in, "Grep", map[string]any{"pattern": "x"}, true},
+		{in, "LS", map[string]any{"path": "src"}, true},
+		{in, "Glob", map[string]any{"pattern": "*.go"}, true},
+		{out, "Grep", map[string]any{"pattern": "x", "path": "src"}, false},
+		{out, "Grep", map[string]any{"pattern": "x"}, false},
+		{out, "LS", map[string]any{}, false},
+		{out, "Glob", map[string]any{"pattern": "*.go"}, false},
+		{unknown, "Grep", map[string]any{"pattern": "x", "path": "src"}, false},
+		{unknown, "Glob", map[string]any{"pattern": "*.go"}, false},
+		{in, "Glob", map[string]any{"pattern": "../../**"}, false},
+		{in, "Grep", map[string]any{"pattern": "x", "path": ".ssh"}, false},
+		{unknown, "Grep", map[string]any{"pattern": "x", "path": filepath.Join(outside, "src")}, true},
+	} {
+		text := ActionText(c.tool, c.input)
+		if got := grantPrefixCovers(c.at, c.tool, text, text); got != c.want {
+			t.Errorf("at %+v the exact grant %q covered itself = %v, want %v", c.at, text, got, c.want)
 		}
 	}
 }

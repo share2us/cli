@@ -275,3 +275,25 @@ func TestGuardedRelativeGrepPathUsesTheCurrentFolder(t *testing.T) {
 		t.Errorf("Grep path pkg from %s (inside the project) was refused: %q", sub, out)
 	}
 }
+
+// Review round 21: a guarded turn whose bindings cannot be read is refused, not judged from the hook's cwd.
+func TestGuardedToolUseRefusesWhenBindingsAreUnreadable(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path, err := daemon.BindingsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	f := &fakeApprovalDaemon{decision: "allow"}
+	(app{stdout: &buf}).guardedToolUse(hookInput{SessionID: "sess-4", CWD: t.TempDir(), ToolName: "Bash",
+		ToolInput: map[string]any{"command": "ls"}}, false, "req-1", withGuardHolder, 0, f.call, false, nil)
+	if !strings.Contains(buf.String(), `"permissionDecision":"deny"`) {
+		t.Fatalf("a guarded turn with unreadable bindings was not refused: %q", buf.String())
+	}
+}

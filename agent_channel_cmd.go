@@ -281,10 +281,17 @@ func (a app) guardedToolUse(in hookInput, strict bool, request string, holder fu
 	// The bound project is the root; the hook's cwd is only the folder the command runs in (after a `cd /etc`,
 	// nothing there is inside the project). An unbound session keeps its cwd as the root.
 	root := in.CWD
-	if list, err := daemon.LoadBindings(); err == nil {
-		if b, ok := daemon.BindingForSession(list, in.SessionID); ok && b.Project != "" {
-			root = b.Project
+	list, err := daemon.LoadBindings()
+	if err != nil {
+		// Without the bindings the project is unknown: refused, not judged from wherever the session is.
+		if denied != nil {
+			denied("")
 		}
+		fmt.Fprintln(a.stdout, hookDeny("Share2Us could not read this agent's bindings, so this is refused ("+err.Error()+")."))
+		return
+	}
+	if b, ok := daemon.BindingForSession(list, in.SessionID); ok && b.Project != "" {
+		root = b.Project
 	}
 	deny, reason := daemon.HookDecisionFrom(root, in.CWD, in.ToolName, in.ToolInput, strict)
 	if !deny {

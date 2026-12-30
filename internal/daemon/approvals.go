@@ -879,12 +879,53 @@ func exactActionAllowed(place grantPlace, tool, text string) bool {
 	case "WebFetch", "WebSearch":
 		return true
 	}
+	if tool == "Grep" || tool == "Glob" || tool == "LS" {
+		return exactSearchStays(place, tool, text)
+	}
 	p, ok := strings.CutPrefix(text, tool+" ")
 	if !ok || strings.HasPrefix(p, "{") {
-		return true // a whole-input action (Glob, Grep, LS, MCP tools): the input itself is what was approved
+		return true // a whole-input action (MCP tools): the input itself is what was approved
 	}
 	p = strings.TrimSpace(contentSuffix.ReplaceAllString(p, ""))
 	return exactPathStays(place, filepath.FromSlash(p))
+}
+
+// exactSearchStays: an exact Grep, Glob or LS grant. Its path, when relative or missing, is where the session is now:
+// unknown, it is not covered; known, the hook's read-tool rules apply to it (inside the project, or a file in a read
+// folder; no tree walk outside the project; no `..` or absolute Glob pattern). A private path is never covered.
+func exactSearchStays(place grantPlace, tool, text string) bool {
+	input := map[string]any{}
+	if raw, ok := strings.CutPrefix(text, tool+" "); ok {
+		if json.Unmarshal([]byte(raw), &input) != nil {
+			return false
+		}
+	} else if text != tool {
+		return false
+	}
+	p, _ := input["path"].(string)
+	if p != "" && privatePathWord(place, p) {
+		return false
+	}
+	if p != "" && (filepath.IsAbs(p) || strings.HasPrefix(p, "~")) {
+		return true // the owner saw this folder
+	}
+	if place.cwd == "" || place.project == "" {
+		return false
+	}
+	path := place.cwd
+	if p != "" {
+		path = filepath.Join(place.cwd, p)
+	}
+	if !insideDir(place.project, path) && (tool != "Grep" || isDirectory(path) || !readableBy(place.project, readDirsFor(place.project, false), path)) {
+		return false
+	}
+	if tool == "Glob" {
+		pat, _ := input["pattern"].(string)
+		if strings.ContainsAny(pat, "{}()\\") || globEscapes.MatchString(pat) || dotDotSegment.MatchString(pat) {
+			return false
+		}
+	}
+	return true
 }
 
 // placeAllowsBash: the checks that depend on where a command runs and what its paths lead to: a recursive search
@@ -909,9 +950,16 @@ func placeAllowsBash(place grantPlace, text string) bool {
 		// `X=1 cd`). A wrapper (`timeout 5 git ...`, `env rg ...`), a group or negation (`( git log )`, `{ ...; }`,
 		// `! x`) or a shell keyword (`if`, `while`, `for`...) hides the real program from the checks below: not
 		// covered by an exact grant.
-		words, ok := grantWords(part, true)
+		words, ok := grantWords(part, false)
 		if !ok {
 			return false
+		}
+		for _, w := range words {
+			if strings.HasPrefix(w, "GIT_") && strings.Contains(w, "=") {
+				// GIT_DIR, GIT_WORK_TREE, GIT_CONFIG*, GIT_EXEC_PATH...: assigned, exported or passed to env, they
+				// point git at another repository or program.
+				return false
+			}
 		}
 		for len(words) > 0 && assignmentWord.MatchString(words[0]) {
 			words = words[1:]
@@ -965,8 +1013,11 @@ func simpleCommandPlaceAllowed(place grantPlace, text string) bool {
 	return true
 }
 
-// shellTextReadable: no expansion, line continuation or open quote outside single quotes. In double quotes `$`, a
-// backtick and backslash-newline count too.
+// shellTextReadable: a positive whitelist of text whose words the guard reads exactly as the shell does. Outside
+// quotes only shellPlainChar, whitespace and the separators `&&`, `||`, `;`, `|` and a newline; anything else (`<`,
+// `>`, `*`, `?`, `[`, `]`, `{`, `}`, `#`, `!`, `^`, `&` alone, `(`, `)`, `$`, a backquote, a backslash) refuses.
+// Inside double quotes anything but `$`, a backquote or a backslash; inside single quotes anything. The portal
+// mirrors this rule.
 func shellTextReadable(s string) bool {
 	rs := []rune(s)
 	var quote rune
@@ -977,24 +1028,36 @@ func shellTextReadable(s string) bool {
 			if r == '\'' {
 				quote = 0
 			}
-		case r == '$' || r == '`':
-			return false
-		case r == '\\':
-			if i+1 >= len(rs) || rs[i+1] == '\n' {
-				return false
-			}
-			i++
 		case quote == '"':
-			if r == '"' {
+			switch r {
+			case '"':
 				quote = 0
+			case '$', '`', '\\':
+				return false
 			}
 		case r == '\'' || r == '"':
 			quote = r
-		case (r == '<' || r == '>') && i+1 < len(rs) && rs[i+1] == '(':
+		case shellPlainChar(r), r == ' ', r == '\t', r == '\n', r == ';':
+		case r == '|':
+			if i+1 < len(rs) && rs[i+1] == '|' {
+				i++
+			}
+		case r == '&':
+			if i+1 >= len(rs) || rs[i+1] != '&' {
+				return false // `&` alone runs in the background; `|&` and `&>` redirect
+			}
+			i++
+		default:
 			return false
 		}
 	}
 	return quote == 0
+}
+
+// shellPlainChar: the characters an exact grant may hold outside quotes, besides whitespace and separators:
+// [A-Za-z0-9_./:=@%+,~-].
+func shellPlainChar(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./:=@%+,~-", r)
 }
 
 // shellKeywords: words that start a compound command when they come first.
@@ -1734,6 +1797,11 @@ func gitRunsInProject(place grantPlace, words []string) bool {
 	usedC := false
 	for i := 1; i < len(words); i++ {
 		w := words[i]
+		// --git-dir, --work-tree, --namespace, --exec-path (with `=` or a separate value, or shortened): another
+		// repository, work tree or program set.
+		if strings.HasPrefix(w, "--") && blockedOption(w, gitRepoOptions) {
+			return false
+		}
 		if strings.HasPrefix(w, "-C") {
 			if w != "-C" || i+1 >= len(words) {
 				return false
@@ -1784,6 +1852,9 @@ func gitRunsInProject(place grantPlace, words []string) bool {
 func bareRepoLayout(d string) bool {
 	return isFile(filepath.Join(d, "HEAD")) && isDirectory(filepath.Join(d, "objects")) && isDirectory(filepath.Join(d, "refs"))
 }
+
+// gitRepoOptions: git's global options that choose another repository, work tree, ref namespace or program set.
+var gitRepoOptions = []string{"git-dir", "work-tree", "namespace", "exec-path"}
 
 func isFile(p string) bool {
 	info, err := os.Stat(p)
@@ -1991,7 +2062,7 @@ func BroadGrantPrefix(prefix string) string {
 			if !strings.HasPrefix(w, "-") {
 				break
 			}
-			if strings.HasPrefix(w, "-c") || strings.HasPrefix(w, "--config") || strings.HasPrefix(w, "--exec-path") {
+			if strings.HasPrefix(w, "-c") || strings.HasPrefix(w, "--config") || strings.HasPrefix(w, "--") && blockedOption(w, gitRepoOptions) {
 				return why()
 			}
 		}
