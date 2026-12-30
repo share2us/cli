@@ -261,8 +261,10 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	saved := loadChannelHolds()
 	rt.hub().restoreEnded(saved.Ended)
 	restoredHolds := rt.hub().restore(saved.Holds, processAlive, processStartTime)
-	// Typed leases too: their markers are written again (and dead windows' leases end) before any hook is answered.
+	// Typed leases too, in memory only (dead windows' leases end): their markers and file are written only once this
+	// process holds the lock (enablePersist below), so a second daemon that loses it never touches them.
 	rt.leases().setBridge(nil, false, deps.logf)
+	rt.leases().holdPersist()
 	restoredLeases := rt.leases().restore()
 
 	// Hosted sessions (ADR-062): configured before the control endpoint answers, and their ops wait until the saved
@@ -282,6 +284,7 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		return err
 	}
 	defer closer.Close()
+	rt.leases().enablePersist() // the restored markers are written again before the sweep or a delivery runs
 	rt.hub().enablePersist(func(f holdsFile) {
 		if err := saveChannelHolds(f); err != nil {
 			deps.logf("agent-bridge: could not save the held requests (a restart would lift their guard): %v", err)

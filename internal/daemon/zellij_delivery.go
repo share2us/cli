@@ -84,8 +84,8 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if err != nil {
 		return false
 	}
-	busy := turnRunning(before)
-	judged := before // the screen as read; `before` may be blanked below when it only holds a suggestion
+	busy := windowBusy(before) // as the sweep reads it: a queued owner prompt makes the window busy too
+	judged := before           // the screen as read; `before` may be blanked below when it only holds a suggestion
 	suggestion := false
 	var stash setAside // the owner's stale draft, set aside just before the paste and typed back after
 	staleText := ""
@@ -215,16 +215,34 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 			return pasteNotTyped
 		}
 		staleText := ""
+		suggestion := false
 		if st := parseClaudeScreen(screen); !pasteableInput(screen) && claudeUIReady(screen) && !st.Dialog && !st.InputEmpty {
-			draft, stale := rt.staleDraft(req.TargetSessionID, screen)
-			if !stale {
-				return pasteNotTyped
+			// Text in the input: Claude's own ghost suggestion (the paste replaces it; it is never set aside or typed
+			// back as real text), or the owner's draft. Only a draft proven by the probe is ever set aside.
+			if rt.inputIsSuggestion(ctx, z, now, req.TargetSessionID, screen, false, false) {
+				suggestion = true // already known to be a suggestion (the sweep probed it)
+			} else {
+				draft, stale := rt.staleDraft(req.TargetSessionID, screen)
+				if !stale {
+					return pasteNotTyped
+				}
+				if !rt.draftProven(req.TargetSessionID, draft) {
+					// Stable for draftStaleAfter but never probed: it may be a suggestion. One key typed and removed
+					// tells (a draft is left exactly as it was and recorded as one).
+					if rt.probeSuggestion(ctx, z, now, req.TargetSessionID, screen) {
+						suggestion = true
+					} else if !rt.draftProven(req.TargetSessionID, draft) {
+						return pasteNotTyped // the probe could not tell: later
+					}
+				}
+				if !suggestion {
+					staleText = draft
+				}
 			}
-			staleText = draft
 		} else if !pasteableInput(screen) {
 			return pasteNotTyped
 		}
-		if !liveScreenAgreesFor(ctx, z, now, screen, false, true) {
+		if !liveScreenAgreesFor(ctx, z, now, screen, suggestion, true) {
 			return pasteNotTyped
 		}
 		var later setAside
@@ -308,14 +326,17 @@ func (rt *Runtime) pasteTask(ctx context.Context, z zellijDriver, pane resolvedZ
 		rt.notify("Share2Us", fmt.Sprintf("A prompt reached your open %s input (%d/%d typed deliveries this hour)", req.Tool, count, typedDeliveryCap))
 	}
 	// An errored paste may still land late (zellij queues it; Claude draws a bracketed paste late): it is watched for
-	// up to pasteErrSettle, kept well inside the lease machine's PasteTimeout.
+	// up to pasteErrSettle (inside pasteTaskMax, itself inside the lease machine's PasteTimeout). Only reads of the
+	// live screen across all of it can show that it never landed.
 	var settle time.Duration
+	var watch *landWatch
 	if err != nil {
-		settle = min(pasteErrSettle, pasteTaskMax/2)
+		settle = pasteErrSettle // the whole of it: a paste is retyped only after it provably never landed
+		watch = &landWatch{}
 	}
 	started := time.Now()
-	if (err != nil || !waitForPastedClaudeInput(ctx, z, pane, visible)) && !recheckOurInput(ctx, z, pane, visible, settle) {
-		if err != nil && pasteNeverLanded(ctx, z, pane, current) {
+	if (err != nil || !waitForPastedClaudeInput(ctx, z, pane, visible)) && !recheckOurInput(ctx, z, pane, visible, settle, watch) {
+		if err != nil && pasteNeverLanded(ctx, z, pane, current, watch, started) {
 			// The paste errored and, after the whole settle time, the same Claude pane is idle with a provably empty
 			// input: nothing landed, so nothing was typed. The owner's draft goes back and the lease may type the
 			// task again later. Text that may have landed stays unconfirmed (never typed twice).
@@ -375,21 +396,48 @@ func (rt *Runtime) pasteTask(ctx context.Context, z zellijDriver, pane resolvedZ
 	return pasteConfirmed
 }
 
-// pasteNeverLanded: after an errored paste's settle time, the pane is still the same Claude, idle (no turn running or
-// queued, no dialog) with an empty input. Then the text did not land and no one submitted it.
-func pasteNeverLanded(ctx context.Context, z zellijDriver, pane resolvedZellijPane, current func() (resolvedZellijPane, error)) bool {
-	if ctx.Err() != nil {
+// landWatch records, for an errored paste, what every recheck read of the live screen showed: whether each one was
+// the idle Claude with an empty input, how many there were, and when the last one ran.
+type landWatch struct {
+	reads    int
+	notEmpty bool // some read showed text, a turn, a queued prompt or a dialog (or could not be read)
+	last     time.Time
+}
+
+func (w *landWatch) see(screen string, err error) {
+	if w == nil {
+		return
+	}
+	w.reads++
+	w.last = time.Now()
+	if err != nil || !idleEmpty(screen) {
+		w.notEmpty = true
+	}
+}
+
+// idleEmpty: Claude's input is empty, with no dialog, no running turn and no queued prompt.
+func idleEmpty(screen string) bool {
+	return pasteableInput(screen) && !windowBusy(screen)
+}
+
+// landWatchMinReads is how many live-screen reads must all show an idle, empty input before an errored paste counts
+// as never landed (one read is never proof).
+const landWatchMinReads = 3
+
+// pasteNeverLanded: an errored paste provably did not land and no one submitted it. Every live-screen read across
+// the whole pasteErrSettle since the paste (at least landWatchMinReads of them) showed the same Claude pane idle with
+// an empty input, and a last read now says the same. Anything less (fewer reads, a shorter watch cut by the paste's
+// budget, one read with text) leaves it unconfirmed: never typed twice.
+func pasteNeverLanded(ctx context.Context, z zellijDriver, pane resolvedZellijPane, current func() (resolvedZellijPane, error), w *landWatch, pasted time.Time) bool {
+	if ctx.Err() != nil || w == nil || w.notEmpty || w.reads < landWatchMinReads || w.last.Sub(pasted) < pasteErrSettle {
 		return false
 	}
 	if cur, err := current(); err != nil || cur != pane {
 		return false
 	}
+	toLiveScreen(ctx, z, pane)
 	screen, err := z.Dump(ctx, pane.Session, pane.Pane)
-	if err != nil {
-		return false
-	}
-	st := parseClaudeScreen(screen)
-	return pasteableInput(screen) && !st.Busy && !turnRunning(screen) && !queuedPrompts(screen)
+	return err == nil && idleEmpty(screen)
 }
 
 // recheckOurInput re-reads the input a few times after a paste that could not be confirmed at once (Claude can take a
@@ -397,7 +445,10 @@ func pasteNeverLanded(ctx context.Context, z zellijDriver, pane resolvedZellijPa
 // exactly the text Share2Us typed. It follows unverifiedRecheck, then recheckEvery, for at least settle, all cut to the
 // paste's budget (recheckEnd): a recheck that would fall past the end runs AT the end instead, so the last one always
 // runs.
-func recheckOurInput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, visible string, settle time.Duration) bool {
+//
+// watch, when set (an errored paste), scrolls to the live screen before each read and records what each read showed
+// (pasteNeverLanded).
+func recheckOurInput(ctx context.Context, z zellijDriver, pane resolvedZellijPane, visible string, settle time.Duration, watch *landWatch) bool {
 	start := time.Now()
 	end := recheckEnd(ctx, start, settle)
 	at := start
@@ -418,7 +469,12 @@ func recheckOurInput(ctx context.Context, z zellijDriver, pane resolvedZellijPan
 			timer.Stop()
 			return false
 		}
-		if screen, err := z.Dump(ctx, pane.Session, pane.Pane); err == nil && ourInputExactly(screen, visible, true) {
+		if watch != nil {
+			toLiveScreen(ctx, z, pane)
+		}
+		screen, err := z.Dump(ctx, pane.Session, pane.Pane)
+		watch.see(screen, err)
+		if err == nil && ourInputExactly(screen, visible, true) {
 			return true
 		}
 		if last {
@@ -580,6 +636,13 @@ func (rt *Runtime) probeSuggestion(ctx context.Context, z zellijDriver, pane res
 }
 
 var suggestionProbeWait = 300 * time.Millisecond
+
+// draftProven: the probe showed that text in the session's input is the owner's draft, not a suggestion.
+func (rt *Runtime) draftProven(session, text string) bool {
+	rt.typedBlockMu.Lock()
+	defer rt.typedBlockMu.Unlock()
+	return text != "" && rt.draftKnown[session] == text
+}
 
 // currentTypedBinding reloads a session's binding for a deferred paste. why is set when typed delivery can never
 // happen for it (turned off, or the binding is gone); ok is false when the bindings could not be read (try later).

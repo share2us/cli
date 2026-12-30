@@ -136,12 +136,19 @@ type typedLeases struct {
 	// idle sweep) writes nothing.
 	dirty   bool
 	savedFP [sha256.Size]byte
-	saveCh  chan struct{}
-	saveMu  sync.Mutex
-	evq     []func() // hook events, applied in order by one worker after the daemon has replied
-	evBusy  bool
-	netq    []func(context.Context) // calls to the server, in order, off the effect worker (postNet)
-	netBusy bool
+	// persistOff: nothing is written to disk yet (no lease file, no guard markers). Run sets it before restoring and
+	// clears it (enablePersist) only once this process holds the single-instance lock, so a second daemon that loses
+	// the lock never rewrites the running one's files. What the restore would have written waits in
+	// pendingMarks/pendingEffs.
+	persistOff   bool
+	pendingMarks []func()
+	pendingEffs  []lease.Effect
+	saveCh       chan struct{}
+	saveMu       sync.Mutex
+	evq          []func() // hook events, applied in order by one worker after the daemon has replied
+	evBusy       bool
+	netq         []func(context.Context) // calls to the server, in order, off the effect worker (postNet)
+	netBusy      bool
 
 	// finals: each request's final status for the sender, kept to retry a failed send and to send it again when an
 	// ended request is handed over again (lease_finals.go). finalsBusy: a retry pass runs (flush waits for it).
@@ -151,6 +158,7 @@ type typedLeases struct {
 
 	logf     func(string, ...any)
 	lastPoll map[string]time.Time // request -> last cancel poll
+	polling  map[string]bool      // request -> a cancel poll is queued or running (pollCancel)
 
 	qmu     sync.Mutex
 	qcond   *sync.Cond
@@ -161,7 +169,7 @@ type typedLeases struct {
 func newTypedLeases(rt *Runtime) *typedLeases {
 	t := &typedLeases{
 		rt: rt, m: lease.NewManager(time.Now), dels: map[string]*leaseDelivery{}, denied: map[string][]string{},
-		awaiting: map[string][]string{}, pasting: map[string]string{}, lastPoll: map[string]time.Time{},
+		awaiting: map[string][]string{}, pasting: map[string]string{}, lastPoll: map[string]time.Time{}, polling: map[string]bool{},
 		unread: map[string]int{}, injecting: map[string]bool{}, goneAt: map[string]time.Time{}, finals: map[string]*finalRecord{}, saveCh: make(chan struct{}, 1), logf: func(string, ...any) {},
 	}
 	t.qcond = sync.NewCond(&t.qmu)
@@ -246,7 +254,7 @@ func (t *typedLeases) fire(ev func(*lease.Manager) []lease.Effect) {
 // machine to bump it, and one missed would leave a change off the disk; the fingerprint also sees changes that come
 // with time alone (an ended id ageing out, a late follow-up no longer kept).
 func (t *typedLeases) saveLocked() {
-	if t.path == "" {
+	if t.path == "" || t.persistOff {
 		return
 	}
 	fp := t.snapshotFP()
@@ -657,7 +665,20 @@ func (t *typedLeases) pasteDone(req, session string, out pasteOutcome) {
 		}
 		return append(effs, m.PasteResult(req, out == pasteConfirmed)...)
 	})
+	// Nothing was typed and the lease ended on it (cancelled or past its deadline while the paste was handed off):
+	// the hourly slot it took goes back. (A pending lease that ends here is refunded by its failed status.)
+	var refund func()
+	if out == pasteNotTyped || out == pasteRefused {
+		if l, ok := t.m.Get(req); (!ok || l.State == lease.Ended) && !l.PasteSent {
+			if d := t.dels[req]; d != nil {
+				refund = d.refund
+			}
+		}
+	}
 	t.mu.Unlock()
+	if refund != nil {
+		refund()
+	}
 	t.saveSync() // how the paste ended is on disk before anything else runs
 	t.enqueue(effs...)
 }
@@ -806,7 +827,7 @@ func (t *typedLeases) sweep(ctx context.Context) {
 		if d != nil && d.client != nil {
 			client = d.client
 		}
-		poll := now.Sub(t.lastPoll[l.Request]) >= time.Duration(cancelPoll.Load())
+		poll := now.Sub(t.lastPoll[l.Request]) >= time.Duration(cancelPoll.Load()) && !t.polling[l.Request]
 		if poll {
 			t.lastPoll[l.Request] = now
 		}
@@ -816,12 +837,29 @@ func (t *typedLeases) sweep(ctx context.Context) {
 			t.fire(func(m *lease.Manager) []lease.Effect { return m.Deadline(req) })
 			continue
 		}
-		if poll && client != nil && cancelledBySender(ctx, client, req) {
-			t.fire(func(m *lease.Manager) []lease.Effect { return m.Cancel(req) })
+		if poll && client != nil {
+			t.pollCancel(client, req)
 		}
 	}
 	t.fire(func(m *lease.Manager) []lease.Effect { m.Prune(); return m.Stale() })
 	t.forgetGone(now)
+}
+
+// pollCancel asks the server whether the sender cancelled req, on the net worker (bounded by statusSendTimeout), so
+// a server that does not answer never stalls the sweep. One poll per request at a time.
+func (t *typedLeases) pollCancel(client AgentClient, req string) {
+	t.mu.Lock()
+	t.polling[req] = true
+	t.mu.Unlock()
+	t.postNet(func(ctx context.Context) {
+		cancelled := cancelledBySender(ctx, client, req)
+		t.mu.Lock()
+		delete(t.polling, req)
+		t.mu.Unlock()
+		if cancelled {
+			t.fire(func(m *lease.Manager) []lease.Effect { return m.Cancel(req) })
+		}
+	})
 }
 
 // leaseDeliveryKeep: how long a delivery's runtime record outlives its lease in the machine. Its final status may
@@ -902,7 +940,7 @@ func (t *typedLeases) sweepWindow(ctx context.Context, win string, open []lease.
 	delete(t.unread, win)
 	t.mu.Unlock()
 	st := parseClaudeScreen(screen)
-	busy := st.Busy || turnRunning(screen) || queuedPrompts(screen)
+	busy := windowBusy(screen)
 	t.fire(func(m *lease.Manager) []lease.Effect { return m.Screen(win, busy, st.Dialog) })
 	t.watchApprovals(ctx, win, st.Dialog)
 	if busy || st.Dialog || !claudeUIReady(screen) {
@@ -930,6 +968,12 @@ func (t *typedLeases) mayRemind(win string) bool {
 		}
 	}
 	return false
+}
+
+// windowBusy: the screen shows a running turn, or prompts queued behind one. The sweep and a delivery read a window
+// the same way: a busy window's paste can never own a turn (it may be the owner's queued one).
+func windowBusy(screen string) bool {
+	return parseClaudeScreen(screen).Busy || turnRunning(screen) || queuedPrompts(screen)
 }
 
 // queuedPrompts: Claude lists prompts queued behind the running turn ("⎿ Queued"); the window is busy then.
@@ -1030,10 +1074,13 @@ func (t *typedLeases) restore() int {
 	t.mu.Lock()
 	effs := t.m.Restore(snap, func(l lease.Lease) bool { return leaseProcessAlive(l.PID, l.ProcStart) })
 	n := 0
+	var marks []func()
 	for _, l := range t.m.Open() {
-		if err := AddTypedGuard(l.Session, l.Request, l.PID); err != nil {
-			t.logf("agent-bridge: could not restore the guard marker of request %s: %v", l.Request, err)
-		}
+		marks = append(marks, func() {
+			if err := AddTypedGuard(l.Session, l.Request, l.PID); err != nil {
+				t.logf("agent-bridge: could not restore the guard marker of request %s: %v", l.Request, err)
+			}
+		})
 		// Its text was never typed and is not kept on disk: it waits for the server's next hand-over (or its
 		// deadline, which ends it as not started).
 		if l.State == lease.Pending && !l.PasteSent {
@@ -1043,13 +1090,51 @@ func (t *typedLeases) restore() int {
 	}
 	for _, l := range snap.Leases {
 		if got, ok := t.m.Get(l.Request); !ok || got.State == lease.Ended {
-			_ = EndTypedGuard(l.Session, l.Request)
+			marks = append(marks, func() { _ = EndTypedGuard(l.Session, l.Request) })
 		}
+	}
+	if t.persistOff {
+		// Memory only: written by enablePersist once this process holds the lock.
+		t.pendingMarks = append(t.pendingMarks, marks...)
+		t.pendingEffs = append(t.pendingEffs, effs...)
+		t.mu.Unlock()
+		return n
+	}
+	for _, mark := range marks {
+		mark()
 	}
 	t.saveLocked()
 	t.mu.Unlock()
 	t.enqueue(effs...)
 	return n
+}
+
+// holdPersist keeps everything in memory (no lease file, no guard markers) until enablePersist. Run calls it before
+// restoring, while another daemon may still hold the lock.
+func (t *typedLeases) holdPersist() {
+	t.mu.Lock()
+	t.persistOff = true
+	t.mu.Unlock()
+}
+
+// enablePersist starts writing: the restored leases' guard markers, the lease file, and the restore's effects. Run
+// calls it once daemonctl.Listen succeeded (this process holds the single-instance lock).
+func (t *typedLeases) enablePersist() {
+	t.mu.Lock()
+	if !t.persistOff {
+		t.mu.Unlock()
+		return
+	}
+	t.persistOff = false
+	marks, effs := t.pendingMarks, t.pendingEffs
+	t.pendingMarks, t.pendingEffs = nil, nil
+	for _, mark := range marks {
+		mark()
+	}
+	t.dirty = true // the restore's result is written once, whatever the fingerprint says
+	t.saveLocked()
+	t.mu.Unlock()
+	t.enqueue(effs...)
 }
 
 // --- carrying out effects ---
@@ -1272,9 +1357,10 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 	client := t.client
 	// The lease facts come from the status (stamped when it was created): the lease may be pruned by now. Only the
 	// reminder's outcome is read live, since a reminder that could not be typed (ReminderFailed) clears it after.
-	reminded, enter := s.Reminded, s.Entered
+	reminded, enter, pasteSent := s.Reminded, s.Entered, s.PasteSent
 	if l, ok := t.m.Get(s.Request); ok {
-		reminded, enter = l.Reminded, l.Entered
+		// Live where the lease still exists: a paste handed off when the cancel came may have been skipped since.
+		reminded, enter, pasteSent = l.Reminded, l.Entered, l.PasteSent
 	}
 	denied, awaiting := t.denied[s.Request], t.awaiting[s.Request]
 	if d != nil {
@@ -1339,10 +1425,10 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 		// owner's to clear.
 		hop.Status = "cancelled"
 		_ = AppendHop(hop)
-		if !s.PasteSent && d != nil && d.refund != nil {
+		if !pasteSent && d != nil && d.refund != nil {
 			d.refund() // cancelled before its text was ever typed
 		}
-		if enter == lease.EnterNo && s.PasteSent { // unknown (a paste a crash cut off): nothing is claimed
+		if enter == lease.EnterNo && pasteSent { // unknown (a paste a crash cut off): nothing is claimed
 			t.rt.notify("Share2Us", "A prompt in your "+hop.Tool+" input was cancelled by its sender and was NOT submitted. You can clear it.")
 		}
 	case s.Status == lease.StatusWaiting:

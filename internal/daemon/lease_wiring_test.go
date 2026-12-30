@@ -40,6 +40,8 @@ type leaseClient struct {
 	stall chan struct{}
 	// onStatusCheck, when set, runs (unlocked) at each AgentInjectStatus.
 	onStatusCheck func(id string)
+	// statusStall, when set, makes every AgentInjectStatus wait for it to close (or for the call's context to end).
+	statusStall chan struct{}
 }
 
 func (c *leaseClient) AgentReportResult(ctx context.Context, id, status, result string) error {
@@ -69,10 +71,17 @@ func (c *leaseClient) AgentReportResult(ctx context.Context, id, status, result 
 	return nil
 }
 
-func (c *leaseClient) AgentInjectStatus(_ context.Context, id string) (clicore.AgentInjectState, error) {
+func (c *leaseClient) AgentInjectStatus(ctx context.Context, id string) (clicore.AgentInjectState, error) {
 	c.mu.Lock()
-	hook := c.onStatusCheck
+	hook, stall := c.onStatusCheck, c.statusStall
 	c.mu.Unlock()
+	if stall != nil {
+		select {
+		case <-stall:
+		case <-ctx.Done():
+			return clicore.AgentInjectState{}, ctx.Err()
+		}
+	}
 	if hook != nil {
 		hook(id)
 	}

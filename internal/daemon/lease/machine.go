@@ -24,9 +24,10 @@ const (
 
 // PasteTimeout: an in-flight paste with no PasteResult this long after the caller started it (PasteStarted) counts
 // as unconfirmed. PasteQueueTimeout bounds a Paste the caller never started (it waits behind other windows' pastes
-// on the caller's one worker, each bounded inside PasteTimeout): only a lost effect gets that far.
+// on the caller's one worker, each bounded inside PasteTimeout): only a lost effect gets that far. PasteTimeout is long
+// enough for the caller's paste budget (half of it) to hold a whole errored-paste watch (30 s) and what follows it.
 const (
-	PasteTimeout      = 30 * time.Second
+	PasteTimeout      = 90 * time.Second
 	PasteQueueTimeout = 10 * time.Minute
 )
 
@@ -1050,9 +1051,19 @@ func (m *Manager) EndedRecently(req string) bool {
 // Abandon: the caller can no longer type a pending lease's text at all (typed delivery was turned off for the
 // session, or its binding is gone). A lease whose text was never typed ends as not started, with reason and one
 // final status. A lease whose paste may have landed is left to the usual rows.
+//
+// A lease that went final while its paste was handed off (cancelled or past its deadline: lingering, or already
+// ended) is no longer pending: nothing was typed for it, so it is handled as a skipped paste (the in-flight flags
+// clear, a lingering lease ends) rather than left in flight to time out as unconfirmed.
 func (m *Manager) Abandon(req, reason string) []Effect {
 	l, ok := m.leases[req]
-	if !ok || !l.open() || l.State != Pending {
+	if !ok {
+		return nil
+	}
+	if !l.open() || l.State != Pending {
+		if l.PasteInFlight {
+			return m.PasteSkipped(req)
+		}
 		return nil
 	}
 	if l.PasteInFlight {

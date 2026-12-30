@@ -67,6 +67,7 @@ type liveInput struct {
 	// replaces it; erasing back to empty shows it again.
 	suggestion bool
 	ghost      string
+	queued     string // a prompt Claude lists as queued behind the running turn ("⎿ Queued"), shown above the input
 }
 
 func (l *liveInput) screen() string {
@@ -74,6 +75,9 @@ func (l *liveInput) screen() string {
 		return claudeFixture("Do you want to proceed?\n│ ❯ 1. Yes │\n  2. No\nEsc to cancel")
 	}
 	s := "│ ❯ " + l.text + " │"
+	if l.queued != "" {
+		s = "  ⎿ Queued: " + l.queued + "\n" + s
+	}
 	if l.busy {
 		s += "\nesc to interrupt"
 	}
