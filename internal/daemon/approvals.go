@@ -898,20 +898,29 @@ func placeAllowsBash(place grantPlace, text string) bool {
 		return false
 	}
 	for i, part := range parts {
-		// A wrapper (`timeout 5 git ...`, `env rg ...`, `( git log )`) hides the real program from the checks below:
-		// a wrapped command is not covered by an exact grant.
-		words := strings.Fields(part)
+		// The program as the shell sees it: quotes, escapes and leading assignments removed (`'cd'`, `c\d`,
+		// `X=1 cd`). A wrapper (`timeout 5 git ...`, `env rg ...`), a group or negation (`( git log )`, `{ ...; }`,
+		// `! x`) or a shell keyword (`if`, `while`, `for`...) hides the real program from the checks below: not
+		// covered by an exact grant.
+		words, ok := grantWords(part, true)
+		if !ok {
+			return false
+		}
 		for len(words) > 0 && assignmentWord.MatchString(words[0]) {
 			words = words[1:]
 		}
-		if len(words) == 0 || strings.ContainsAny(words[0][:1], "({!") || commandRunners[programName(words[0])] {
+		if len(words) == 0 || words[0] == "" || strings.ContainsAny(words[0][:1], "({!") || shellKeywords[words[0]] {
+			return false
+		}
+		prog := programName(words[0])
+		if commandRunners[prog] {
 			return false
 		}
 		if !simpleCommandPlaceAllowed(place, part) {
 			return false
 		}
-		if w := strings.Fields(part); i < len(parts)-1 && len(w) > 0 {
-			switch programName(strings.TrimLeft(w[0], "({")) {
+		if i < len(parts)-1 {
+			switch prog {
 			case "cd", "pushd", "popd", "chdir":
 				return false
 			}
@@ -948,6 +957,11 @@ func simpleCommandPlaceAllowed(place grantPlace, text string) bool {
 	}
 	return true
 }
+
+// shellKeywords: words that start a compound command when they come first.
+var shellKeywords = map[string]bool{"if": true, "then": true, "else": true, "elif": true, "fi": true, "do": true,
+	"done": true, "while": true, "until": true, "for": true, "case": true, "esac": true, "select": true,
+	"function": true, "[[": true, "]]": true, "coproc": true, "time": true, "}": true, ")": true}
 
 // commandRunners: programs that run another program named in their arguments.
 var commandRunners = map[string]bool{"env": true, "xargs": true, "sudo": true, "doas": true, "eval": true, "exec": true,

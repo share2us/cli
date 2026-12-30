@@ -215,3 +215,35 @@ func TestGuardedToolUseJudgesFromTheBoundProject(t *testing.T) {
 		}
 	}
 }
+
+// Review round 19: Grep, Glob and LS with no path search the session's current folder, not the bound project.
+func TestGuardedSearchWithNoPathUsesTheCurrentFolder(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	if _, _, err := daemon.BindSessionInPane(project, "claude", "", "sess-2", nil); err != nil {
+		t.Fatal(err)
+	}
+	run := func(cwd, tool string, input map[string]any) string {
+		var buf bytes.Buffer
+		f := &fakeApprovalDaemon{decision: "deny"}
+		(app{stdout: &buf}).guardedToolUse(hookInput{SessionID: "sess-2", CWD: cwd, ToolName: tool, ToolInput: input},
+			false, "req-1", withGuardHolder, 0, f.call, false, nil)
+		return buf.String()
+	}
+	denied := func(s string) bool { return strings.Contains(s, `"permissionDecision":"deny"`) }
+	for _, c := range []struct {
+		tool  string
+		input map[string]any
+	}{
+		{"Grep", map[string]any{"pattern": "password"}},
+		{"Glob", map[string]any{"pattern": "*.conf"}},
+		{"LS", map[string]any{}},
+	} {
+		if out := run(outside, c.tool, c.input); !denied(out) {
+			t.Errorf("%s with no path from %s (outside the project) was allowed: %q", c.tool, outside, out)
+		}
+		if out := run(project, c.tool, c.input); denied(out) {
+			t.Errorf("%s with no path in the project was refused: %q", c.tool, out)
+		}
+	}
+}

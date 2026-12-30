@@ -1371,3 +1371,50 @@ func TestGrantPrefixRoundEighteen(t *testing.T) {
 		}
 	}
 }
+
+// Review round 19: each part's program is found from its shell words (quotes, escapes and assignments removed),
+// shell keywords are refused like ( { !, and a backslash escape does not hide a separator.
+func TestGrantPrefixRoundNineteen(t *testing.T) {
+	for _, text := range []string{
+		"'cd' sub && git log",
+		"X=1 cd sub && git log",
+		`c\d sub && git log`,
+		`"timeout" 5 git log`,
+		"if true; then cd sub; fi; git log",
+		"while true; do git log; done",
+		"for x in a; do git log; done",
+		"[[ -d x ]] && git log",
+		"function f { git log; }",
+		`cat \' ; cd sub ; git log \'`,
+	} {
+		if grantPrefixCovers(testAt, "Bash", text, text) {
+			t.Errorf("the exact grant %q covered itself", text)
+		}
+	}
+	for _, text := range []string{"ls && cat testdata/x", `grep 'a\.b' testdata`, `cat "a b.txt"`} {
+		if !grantPrefixCovers(testAt, "Bash", text, text) {
+			t.Errorf("the exact grant %q no longer covers itself", text)
+		}
+	}
+	// splitShellQuoted keeps an escaped separator in its part.
+	if parts, ok := splitShellQuoted(`cat \; ls`); !ok || len(parts) != 1 {
+		t.Errorf("splitShellQuoted split at an escaped ;: %q %v", parts, ok)
+	}
+	if parts, ok := splitShellQuoted(`echo "a\"b" ; ls`); !ok || len(parts) != 2 {
+		t.Errorf("splitShellQuoted misread an escaped quote: %q %v", parts, ok)
+	}
+}
+
+// Round 19: with the folder unknown, a search with no path is asked, not judged from the project root.
+func TestSearchWithNoPathAndNoFolderIsAsked(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	for _, tool := range []string{"Grep", "Glob", "LS"} {
+		if deny, why := HookDecisionFrom(project, "", tool, map[string]any{"pattern": "x"}, false); !deny || !strings.Contains(why, "name the folder it searches") {
+			t.Errorf("%s with no path and no folder: deny=%v %q, want it asked for the folder", tool, deny, why)
+		}
+		if deny, why := HookDecisionFrom(project, project, tool, map[string]any{"pattern": "x"}, false); deny {
+			t.Errorf("%s with no path in the project was refused: %s", tool, why)
+		}
+	}
+}

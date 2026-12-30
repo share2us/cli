@@ -125,7 +125,12 @@ func HookDecisionFrom(cwd, dir, tool string, input map[string]any, forceRestrict
 	case readToolPathKey[tool] != "":
 		path, _ := input[readToolPathKey[tool]].(string)
 		if path == "" && tool != "Read" && tool != "NotebookRead" {
-			path = cwd
+			// Grep, Glob and LS with no path search the folder the session is in, not the project root; unknown, it
+			// is asked.
+			if dir == "" {
+				return true, "Share2Us: a delivered prompt must name the folder it searches here."
+			}
+			path = dir
 		}
 		// Grep searches a whole folder: outside the project it may name a file only (see readCommandInside).
 		// Claude's Glob runs ripgrep --files --glob, where even a pattern without a slash (`*.conf`, `*`) matches at
@@ -462,9 +467,26 @@ func splitShellQuoted(cmd string) ([]string, bool) {
 		}
 		b.Reset()
 	}
-	for _, r := range cmd {
+	rs := []rune(cmd)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
 		switch {
-		case quote != 0:
+		case quote == '\'':
+			// Inside single quotes a backslash is a plain character.
+			if r == quote {
+				quote = 0
+			}
+			b.WriteRune(r)
+		case r == '\\':
+			// Outside single quotes a backslash escapes the next character: `\;` is no separator and `"\""` no
+			// closing quote. Both are kept, for the part's own word splitting.
+			if i+1 >= len(rs) {
+				return nil, false
+			}
+			b.WriteRune(r)
+			i++
+			b.WriteRune(rs[i])
+		case quote == '"':
 			if r == quote {
 				quote = 0
 			}
