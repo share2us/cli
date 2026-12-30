@@ -19,7 +19,7 @@ func TestClearOrphanTypedGuard(t *testing.T) {
 	if TypedGuardRequest(session) != request {
 		t.Fatal("fresh marker lost")
 	}
-	path, _ := terminalGuardPath(session, "active")
+	path, _ := typedGuardPath(session, request)
 	old := time.Now().Add(-OrphanGuardAgeDaemonUp - time.Minute)
 	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatal(err)
