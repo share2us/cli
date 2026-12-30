@@ -288,3 +288,66 @@ func TestPlaceholderMarkerIsNeverAbandoned(t *testing.T) {
 		t.Fatal("the placeholder marker was removed")
 	}
 }
+
+// A Stop whose last_assistant_message is empty in a window with a typed task sends the transcript's last reply of the
+// turn (the daemon scans it like any text for a sender).
+func TestStopFallsBackToTheTranscriptsLastReply(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(t.TempDir(), "t.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"type":"user","message":{"role":"user","content":"[Share2Us] from device d, request request-1:\n\nip?"}}`+"\n"+
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"LAN 192.0.2.10/24"}]}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var sent []daemonctl.Request
+	old := stopLeaseCall
+	stopLeaseCall = func(req daemonctl.Request) (daemonctl.Response, bool) {
+		sent = append(sent, req)
+		return daemonctl.Response{OK: true}, true
+	}
+	t.Cleanup(func() { stopLeaseCall = old })
+	previous := os.Stdin
+	defer func() { os.Stdin = previous }()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewEncoder(writer).Encode(hookInput{SessionID: "session-1", PromptID: "p1", TranscriptPath: transcript}); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	os.Stdin = reader
+	(app{stdout: &bytes.Buffer{}}).agentHook([]string{"stop"})
+	reader.Close()
+	if len(sent) != 1 || sent[0].Args["event"] != "stop" || sent[0].Args["last_message"] != "LAN 192.0.2.10/24" {
+		t.Fatalf("sent %+v", sent)
+	}
+}
+
+// SessionEnd removes the exiting process's markers only when the daemon answered that it holds no typed task there;
+// a failed or timed-out call, or an error answer, keeps them (fail closed).
+func TestSessionEndKeepsMarkersUnlessTheDaemonAnswers(t *testing.T) {
+	for name, c := range map[string]struct {
+		resp   daemonctl.Response
+		ok     bool
+		marker bool
+	}{
+		"no daemon or timeout": {daemonctl.Response{}, false, true},
+		"error answer":         {daemonctl.Response{Err: "busy"}, true, true},
+		"daemon holds leases":  {daemonctl.Response{OK: true}, true, true},
+		"daemon holds none":    {daemonctl.Response{OK: false}, true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
+				t.Fatal(err)
+			}
+			endTerminalSessionWith("session-1", 123, func(daemonctl.Request) (daemonctl.Response, bool) { return c.resp, c.ok })
+			if got := daemon.TypedGuardRequest("session-1") != ""; got != c.marker {
+				t.Fatalf("marker kept = %v, want %v", got, c.marker)
+			}
+		})
+	}
+}

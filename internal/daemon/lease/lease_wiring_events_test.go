@@ -123,3 +123,19 @@ func TestLease_TurnNamesTheRunningTurn(t *testing.T) {
 		t.Fatalf("turn = %q", h.m.Turn(W))
 	}
 }
+
+// An unreadable window ends its leases, each with one final status: a held report with the note, the rest failed.
+func TestLease_UnreadableEndsTheWindowsLeases(t *testing.T) {
+	h := newHarness(t)
+	h.reported("A")
+	h.typedBusy("B")
+	effs := h.do(h.m.Unreadable(W))
+	wantOneFinal(t, effs, "A", StatusDone, true)
+	if f := wantOneFinal(t, effs, "B", StatusFailed, false); f.Reason != ReasonWindowUnreadable {
+		t.Fatalf("reason = %q", f.Reason)
+	}
+	h.wantGuard(W, false)
+	if effs := h.do(h.m.Unreadable(W)); len(effs) != 0 {
+		t.Fatalf("second pass: %+v", effs)
+	}
+}

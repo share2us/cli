@@ -61,6 +61,10 @@ type liveInput struct {
 	text   string
 	busy   bool
 	dialog bool // Claude's approval dialog shows instead of the input
+	// suggestion: text is Claude's ghost suggestion (the dump cannot tell it from a draft). A typed key or a paste
+	// replaces it; erasing back to empty shows it again.
+	suggestion bool
+	ghost      string
 }
 
 func (l *liveInput) screen() string {
@@ -159,6 +163,9 @@ func (f *fakeZellij) Paste(_ context.Context, _, _, text string) error {
 	}
 	if f.live != nil {
 		f.mu.Lock()
+		if f.live.suggestion {
+			f.live.ghost, f.live.text, f.live.suggestion = f.live.text, "", false
+		}
 		if failed && f.pasteLate > 0 {
 			f.late = text // lands a few reads later
 		} else {
@@ -207,8 +214,14 @@ func (f *fakeZellij) Key(_ context.Context, _, _, key string) error {
 			}
 		default:
 			if len([]rune(key)) == 1 {
+				if f.live.suggestion {
+					f.live.ghost, f.live.text, f.live.suggestion = f.live.text, "", false
+				}
 				f.live.text += key
 			}
+		}
+		if f.live.text == "" && f.live.ghost != "" {
+			f.live.text, f.live.ghost, f.live.suggestion = f.live.ghost, "", true
 		}
 	}
 	return nil

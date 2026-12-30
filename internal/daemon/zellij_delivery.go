@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -177,22 +178,51 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	}
 	d := &leaseDelivery{req: req, client: client, logf: deps.logf, shown: shown, waited: waited,
 		deadline: requestDeadline(req), strict: strict}
+	if reserved {
+		var once sync.Once
+		d.refund = func() { once.Do(func() { rt.refundTypedDelivery(req.TargetSessionID) }) }
+	}
 	d.paste = func(ctx context.Context, deferred bool) pasteOutcome {
 		if !deferred {
 			return rt.pasteTask(ctx, z, pane, current, client, deps, req, visible, stash, force, count)
 		}
-		// Pumped later than this delivery's checks: the window is checked again, as for a new delivery, and the task
-		// is typed only into an empty input of the same Claude pane (no draft is set aside now: one typed by the owner
-		// since then holds it back until a later try).
+		// Pumped later than this delivery's checks: the window is checked again, as for a new delivery. An owner
+		// draft that has stayed the same for draftStaleAfter is set aside and put back after, as on the immediate
+		// path; a fresher one holds the task back until a later try.
 		now, err := current()
 		if err != nil {
 			return pasteNotTyped
 		}
 		screen, err := z.Dump(ctx, now.Session, now.Pane)
-		if err != nil || !pasteableInput(screen) || !liveScreenAgreesFor(ctx, z, now, screen, false, true) {
+		if err != nil {
 			return pasteNotTyped
 		}
-		return rt.pasteTask(ctx, z, now, current, client, deps, req, visible, setAside{}, force, count)
+		staleText := ""
+		if st := parseClaudeScreen(screen); !pasteableInput(screen) && claudeUIReady(screen) && !st.Dialog && !st.InputEmpty {
+			draft, stale := rt.staleDraft(req.TargetSessionID, screen)
+			if !stale {
+				return pasteNotTyped
+			}
+			staleText = draft
+		} else if !pasteableInput(screen) {
+			return pasteNotTyped
+		}
+		if !liveScreenAgreesFor(ctx, z, now, screen, false, true) {
+			return pasteNotTyped
+		}
+		var later setAside
+		if staleText != "" {
+			kept, err := saveDraftStash(req.TargetSessionID, staleText)
+			if err != nil {
+				return pasteNotTyped
+			}
+			later = kept
+			if !clearClaudeInput(ctx, z, now) {
+				rt.putBackDraft(ctx, z, now, req, later)
+				return pasteNotTyped
+			}
+		}
+		return rt.pasteTask(ctx, z, now, current, client, deps, req, visible, later, force, count)
 	}
 	switch rt.leases().deliver(ctx, d, session.PID, busy) {
 	case deliverQueued:
@@ -200,6 +230,15 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		if stash.text != "" {
 			rt.putBackDraft(ctx, z, pane, req, stash)
 		}
+	case deliverDropped:
+		// Nothing was typed and nothing will be: the request ended here recently, or another process's lease holds
+		// it. Give back what this attempt took; there is nothing to wait for.
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
+		notTyped("")
+		deps.logf("agent-bridge: not typing %s: it already ended here, or another window's task holds it", req.ID)
+		return true
 	case deliverBusy:
 		if stash.text != "" {
 			rt.putBackDraft(ctx, z, pane, req, stash)
@@ -452,6 +491,32 @@ func (rt *Runtime) probeSuggestion(ctx context.Context, z zellijDriver, pane res
 }
 
 var suggestionProbeWait = 300 * time.Millisecond
+
+// inputIsSuggestion: the text in Claude's input is its own ghost suggestion, not anyone's draft (zellij's dump drops
+// the dim colour that tells them apart). A text already probed is answered from memory; a stable new one is probed
+// (one key typed and removed) only when probe is set, and the answer is kept, so each text is probed at most once.
+func (rt *Runtime) inputIsSuggestion(ctx context.Context, z zellijDriver, pane resolvedZellijPane, session, screen string, probe bool) bool {
+	text := strings.TrimSpace(parseClaudeScreen(screen).Input)
+	if text == "" {
+		return false
+	}
+	rt.typedBlockMu.Lock()
+	known := rt.suggestionKnown != nil && rt.suggestionKnown[session] == text
+	rt.typedBlockMu.Unlock()
+	if known {
+		return true
+	}
+	if !probe || !rt.suggestionCandidate(session, screen) || !rt.probeSuggestion(ctx, z, pane, session, screen) {
+		return false
+	}
+	rt.typedBlockMu.Lock()
+	if rt.suggestionKnown == nil {
+		rt.suggestionKnown = map[string]string{}
+	}
+	rt.suggestionKnown[session] = text
+	rt.typedBlockMu.Unlock()
+	return true
+}
 
 func (rt *Runtime) noteTypedBlock(id, reason string) {
 	if reason == "" {

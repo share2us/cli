@@ -134,6 +134,7 @@ type Runtime struct {
 	// inputSeen / draftKnown: per session, the input text last seen and the text found to be
 	// a real draft (inputIsOnlySuggestion).
 	inputSeen, draftKnown map[string]string
+	suggestionKnown       map[string]string // session -> the input text a probe showed to be Claude's own ghost suggestion
 	// draftSeen: per session, the owner's draft and since when it has stayed the same
 	// (staleDraft).
 	draftSeen map[string]seenDraft
@@ -362,6 +363,8 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	case <-holdDone:
 	case <-time.After(3 * time.Second):
 	}
+	// The typed leases are saved off the reply path: write the newest state before the process exits.
+	rt.leases().saveNow()
 	// Open terminal sessions close themselves when ctx ends (ADR-059 step 4); give them a moment to
 	// tell the relay, so an owner's browser does not sit on a dead terminal.
 	termDone := make(chan struct{})

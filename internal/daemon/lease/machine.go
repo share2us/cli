@@ -42,6 +42,7 @@ const (
 	ReasonInterrupted        = "interrupted"
 	ReasonNoReport           = "the agent did not report a result; ask the owner"
 	ReasonWindowClosed       = "the window closed before the task reported"
+	ReasonWindowUnreadable   = "the window can no longer be read, so Share2Us cannot tell whether the task runs"
 	ReasonReleased           = "released by the owner before it reported"
 	ReasonDeadline           = "stays read-only in that window until the task's turn ends"
 	ReasonLateCancelled      = "arrived after the task was cancelled"
@@ -868,6 +869,21 @@ func (m *Manager) ProcessGone(win string, pid int, procStart int64) []Effect {
 	if !m.pasteLocked(win) {
 		delete(m.windows, win)
 	}
+	return effs
+}
+
+// Unreadable: the caller could no longer find or read the window (its pane is gone or unreachable for several
+// sweeps in a row) while its process may live on. Every open lease there ends as if ended early (a held report goes
+// out with the note; anything else fails with ReasonWindowUnreadable), each with one final status, so the window's
+// guard does not hold the owner's turns for hours on a window nobody can see. An in-flight paste keeps its lock until
+// its result.
+func (m *Manager) Unreadable(win string) []Effect {
+	var effs []Effect
+	m.holdPumps++
+	for _, l := range m.inWindow(win) {
+		effs = m.endEarly(l, ReasonWindowUnreadable, effs)
+	}
+	m.holdPumps--
 	return effs
 }
 

@@ -174,7 +174,12 @@ func (a app) agentHook(args []string) int {
 		// Channel requests the agent reported complete at the end of their turn; typed tasks are leases, ended by the
 		// daemon from their own report (this Stop and its last message are one of its signals).
 		completeHookTurn(in.SessionID, daemonctl.Call)
-		leaseHook("stop", in, daemonctl.Call)
+		if strings.TrimSpace(in.LastAssistantMessage) == "" && len(daemon.TypedGuardRequests(in.SessionID)) > 0 {
+			// Claude can run Stop before its last message is in the hook's input: a typed task's window falls back
+			// to the transcript's last reply in this turn. The daemon scans it like any text for a sender.
+			in.LastAssistantMessage = stopHookReply(in)
+		}
+		leaseHook("stop", in, stopLeaseCall)
 	case daemon.InterruptHook:
 		// An Esc ended a turn (Claude runs no Stop for it): a signal for the typed tasks' leases.
 		leaseHook("interrupt", in, daemonctl.Call)
@@ -314,8 +319,36 @@ func completeHookTurn(session string, call daemon.ChannelCaller) bool {
 	return ok && resp.OK
 }
 
-// leaseHook hands a window hook to the daemon's typed-lease manager (guard lease, slice 2). The Stop hook's
-// last_assistant_message goes along: the daemon scans it before it can reach a sender. No transcript is read.
+// stopHookReply is the turn's last reply from the transcript, for a Stop whose last_assistant_message is empty (the
+// final message can reach the transcript just after the hook starts). It waits for the reply to stay the same over
+// two reads, at most stopReplyTries reads. The transcript is read from its tail only (bounded).
+func stopHookReply(in hookInput) string {
+	last, stable := "", 0
+	for i := 0; i < stopReplyTries; i++ {
+		r := daemon.TranscriptTurnLastReply(in.TranscriptPath)
+		if r != "" && r == last {
+			if stable++; stable >= 2 {
+				return r
+			}
+		} else {
+			stable = 0
+		}
+		last = r
+		time.Sleep(stopReplyWait)
+	}
+	return last
+}
+
+var (
+	stopReplyTries = 12
+	stopReplyWait  = 250 * time.Millisecond
+	// stopLeaseCall sends the Stop hook's lease event (a test records it).
+	stopLeaseCall daemon.ChannelCaller = daemonctl.Call
+)
+
+// leaseHook hands a window hook to the daemon's typed-lease manager (guard lease, slice 2). The Stop hook's last
+// message goes along (from the transcript when the hook's own field is empty): the daemon scans it before it can
+// reach a sender.
 func leaseHook(event string, in hookInput, call daemon.ChannelCaller) bool {
 	args := map[string]string{"event": event, "session": in.SessionID, "prompt_id": in.PromptID}
 	switch event {
@@ -449,18 +482,25 @@ func (a app) proveTerminalPromptHook(sessionID string) {
 }
 
 // endTerminalSession: SessionEnd. The daemon checks whether the window's process is gone and ends its tasks' leases
-// (and their markers) then; until it says so, the markers stay. Without the daemon, the exiting process's markers go
-// (nothing else would ever clear them).
+// (and their markers) then; until it says so, the markers stay.
 func (a app) endTerminalSession(sessionID string) {
 	s, err := daemon.FindOwnSession(context.Background())
 	if err != nil || s.Tool != "claude" || s.SessionID != sessionID {
 		return
 	}
-	if leaseHook("session-end", hookInput{SessionID: sessionID}, daemonctl.Call) {
-		daemon.EndTerminalProof(sessionID, s.PID)
+	endTerminalSessionWith(sessionID, s.PID, daemonctl.Call)
+}
+
+// endTerminalSessionWith: the exiting process's markers are removed only when the daemon ANSWERED that it holds no
+// typed task in the session (nothing else would ever clear them). A call that fails or times out keeps them (fail
+// closed: the orphan clearing lifts them later), and so does any answer while the daemon holds leases there.
+func endTerminalSessionWith(sessionID string, pid int, call daemon.ChannelCaller) {
+	resp, answered := call(daemonctl.Request{Op: "lease-hook", Args: map[string]string{"event": "session-end", "session": sessionID}})
+	if answered && !resp.OK && resp.Err == "" {
+		daemon.EndTerminalSession(sessionID, pid)
 		return
 	}
-	daemon.EndTerminalSession(sessionID, s.PID)
+	daemon.EndTerminalProof(sessionID, pid)
 }
 
 // codexPreToolUse guards a headless Codex run the daemon started: the rules of a delivered

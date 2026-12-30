@@ -4,10 +4,12 @@
 package daemon
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -592,6 +594,84 @@ func capTo(s string, n int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+// transcriptTailMax bounds how much of a transcript TranscriptTurnLastReply reads (its tail).
+const transcriptTailMax = 4 << 20
+
+// TranscriptTurnLastReply returns the agent's last text reply in the transcript's latest turn (after the last prompt a
+// person or Share2Us typed; tool results do not count as prompts). Only the transcript's last transcriptTailMax bytes
+// are read. Empty when there is none.
+func TranscriptTurnLastReply(path string) string {
+	if path == "" {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var r io.Reader = f
+	skipFirst := false
+	if info, err := f.Stat(); err == nil && info.Size() > transcriptTailMax {
+		if _, err := f.Seek(info.Size()-transcriptTailMax, io.SeekStart); err != nil {
+			return ""
+		}
+		skipFirst = true // starts mid-line
+	}
+	reply := ""
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 8<<20)
+	for scanner.Scan() {
+		if skipFirst {
+			skipFirst = false
+			continue
+		}
+		var entry struct {
+			Type    string `json:"type"`
+			IsMeta  bool   `json:"isMeta"`
+			Message struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &entry) != nil || entry.IsMeta {
+			continue
+		}
+		text := transcriptText(entry.Message.Content)
+		switch {
+		case entry.Type == "user" && entry.Message.Role == "user":
+			if strings.TrimSpace(text) != "" && !strings.Contains(string(entry.Message.Content), `"tool_result"`) {
+				reply = "" // a new prompt: the turn's replies start after it
+			}
+		case entry.Type == "assistant" && strings.TrimSpace(text) != "":
+			reply = strings.TrimSpace(text)
+		}
+	}
+	return reply
+}
+
+// transcriptText joins the text blocks of a transcript message (a plain string or an array of content blocks; tool
+// calls and results are skipped).
+func transcriptText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return ""
+	}
+	var parts []string
+	for _, b := range blocks {
+		if b.Type == "text" && b.Text != "" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 // Orphaned typed guards (RCA 2026-12-11, a session whose every tool call was blocked for hours). The marker file
