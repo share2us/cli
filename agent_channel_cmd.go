@@ -57,6 +57,9 @@ type hookInput struct {
 	ToolTargetIsRemote bool `json:"tool_target_is_remote"`
 	// LastAssistantMessage: newer Claude Code passes the turn's final text to Stop hooks.
 	LastAssistantMessage string `json:"last_assistant_message"`
+	// strict: the guard runs with the agent's strict override (set by s2u, never read from the hook's stdin); sent
+	// with an approval check so a grant judges read folders the same way.
+	strict bool
 }
 
 // stopHookReply is a typed request's reply for its sender. Claude can run the Stop hook
@@ -299,6 +302,7 @@ func (a app) guardedToolUse(in hookInput, strict bool, request string, holder fu
 	}
 	reason = holder(reason, request)
 	awaiting := ""
+	in.strict = strict
 	if !daemon.SelfProtected(root, in.ToolName, in.ToolInput) {
 		allowed, why, url := askOwner(in, reason, hold, call, time.Sleep)
 		if allowed {
@@ -477,8 +481,11 @@ func askOwnerOnce(in hookInput, reason string, hold time.Duration, call func(dae
 	// The guard's message speaks to the agent ("run it yourself"); the owner sees the why only.
 	ownerReason := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(reason, "Share2Us: "), " Run it yourself if you want it."))
 	ownerReason = strings.ReplaceAll(ownerReason, ", or ask with s2u agent suggest-run.", ".")
-	resp, ok := call(daemonctl.Request{Op: "approval-check", Args: map[string]string{
-		"session": in.SessionID, "tool": in.ToolName, "text": text, "reason": ownerReason, "cwd": in.CWD}})
+	args := map[string]string{"session": in.SessionID, "tool": in.ToolName, "text": text, "reason": ownerReason, "cwd": in.CWD}
+	if in.strict {
+		args["strict"] = "1"
+	}
+	resp, ok := call(daemonctl.Request{Op: "approval-check", Args: args})
 	var check struct {
 		Decision, ID, URL, Display, Error string
 	}
@@ -617,7 +624,7 @@ func (a app) codexPreToolUse(in hookInput, call func(daemonctl.Request) (daemonc
 			return
 		}
 		one := in
-		one.ToolName, one.ToolInput, one.CWD = c.Tool, c.Input, dir
+		one.ToolName, one.ToolInput, one.CWD, one.strict = c.Tool, c.Input, dir, strict
 		hold := time.Until(deadline)
 		if hold < approvalPoll {
 			fmt.Fprintln(a.stdout, hookDeny(reason))

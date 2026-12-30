@@ -115,9 +115,15 @@ func readCommandInsideFrom(cwd, dir string, readDirs []string, part string) bool
 	// recursive: a search that reads every file under a folder stays inside the project; outside it (the owner's
 	// read folders) a delivered prompt may read named files and list folders, not sweep a tree for secrets.
 	recursive := false
+	// readsFolder: with no path the command reads the folder it runs in (`ls`, `grep -r x`, `git status`); any other
+	// command given no path reads its stdin (`wc -l`, `ps aux | head -n 5`), which is no file at all.
+	readsFolder := false
 	paths := func(items []string) bool {
 		if len(items) == 0 {
-			items = []string{"."} // the folder the command runs in (`ls`, `grep -r x`)
+			if !readsFolder {
+				return true
+			}
+			items = []string{"."}
 		}
 		for _, path := range items {
 			if path == "-" { // stdin is not an outside file
@@ -166,6 +172,7 @@ func readCommandInsideFrom(cwd, dir string, readDirs []string, part string) bool
 	case "uptime":
 		return len(args) == 0
 	case "ls":
+		readsFolder = true
 		for _, a := range args {
 			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "R") {
 				recursive = true // a recursive listing stays inside the project, like a recursive search
@@ -219,6 +226,7 @@ func readCommandInsideFrom(cwd, dir string, readDirs []string, part string) bool
 			}
 			args = args[1:] // the pattern
 		}
+		readsFolder = recursive
 		return paths(args)
 	case "git":
 		if len(args) == 0 {
@@ -228,6 +236,7 @@ func readCommandInsideFrom(cwd, dir string, readDirs []string, part string) bool
 		args = args[1:]
 		switch sub {
 		case "status":
+			readsFolder = true
 			files, ok := peelFlags(map[string]bool{"--short": true, "--porcelain": true, "--branch": true, "-sb": true})
 			return ok && paths(files)
 		case "blame":

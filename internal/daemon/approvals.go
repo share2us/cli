@@ -608,7 +608,10 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 	if !bound || b.AgentID == "" {
 		return jsonResp(map[string]string{"decision": "deny"})
 	}
-	if rt.grantCovers(ctx, b.AgentID, grantPlace{project: b.Project, cwd: args["cwd"]}, tool, text) {
+	// Strict when the hook says so or a hop in this session is strict (either only narrows what a grant covers).
+	_, hopStrict := rt.hub().guarded(session)
+	place := grantPlace{project: b.Project, cwd: args["cwd"], strict: hopStrict || args["strict"] == "1"}
+	if rt.grantCovers(ctx, b.AgentID, place, tool, text) {
 		return jsonResp(map[string]string{"decision": "allow"})
 	}
 	ac, client, ok := rt.approvalAPI()
@@ -916,7 +919,7 @@ func exactSearchStays(place grantPlace, tool, text string) bool {
 	if p != "" {
 		path = filepath.Join(place.cwd, p)
 	}
-	if !insideDir(place.project, path) && (tool != "Grep" || isDirectory(path) || !readableBy(place.project, readDirsFor(place.project, false), path)) {
+	if !insideDir(place.project, path) && (tool != "Grep" || isDirectory(path) || !readableBy(place.project, readDirsFor(place.project, place.strict), path)) {
 		return false
 	}
 	if tool == "Glob" {
@@ -1015,7 +1018,9 @@ func simpleCommandPlaceAllowed(place grantPlace, text string) bool {
 
 // shellTextReadable: a positive whitelist of text whose words the guard reads exactly as the shell does. Outside
 // quotes only shellPlainChar, whitespace and the separators `&&`, `||`, `;`, `|` and a newline; anything else (`<`,
-// `>`, `*`, `?`, `[`, `]`, `{`, `}`, `#`, `!`, `^`, `&` alone, `(`, `)`, `$`, a backquote, a backslash) refuses.
+// `>`, `*`, `?`, `[`, `]`, `{`, `}`, `#`, `!`, `^`, `&` alone, `(`, `)`, `$`, a backquote, a backslash) refuses, and
+// so does an unquoted `=` that starts a word or follows another `=` (zsh expands `=ls` to a program's path, and
+// `a==ls` too with MAGIC_EQUAL_SUBST); `=` elsewhere in a word (`--format=%h`) is fine.
 // Inside double quotes anything but `$`, a backquote or a backslash; inside single quotes anything. The portal
 // mirrors this rule.
 func shellTextReadable(s string) bool {
@@ -1037,6 +1042,8 @@ func shellTextReadable(s string) bool {
 			}
 		case r == '\'' || r == '"':
 			quote = r
+		case r == '=' && (i == 0 || strings.ContainsRune(" \t\n;|&=", rs[i-1])):
+			return false
 		case shellPlainChar(r), r == ' ', r == '\t', r == '\n', r == ';':
 		case r == '|':
 			if i+1 < len(rs) && rs[i+1] == '|' {
@@ -1139,7 +1146,11 @@ func exactPathStays(place grantPlace, p string) bool {
 }
 
 // grantPlace: where the command runs: the bound project's root and the hook's working folder (empty when unknown).
-type grantPlace struct{ project, cwd string }
+// strict: the agent's strict override is on (read folders do not apply).
+type grantPlace struct {
+	project, cwd string
+	strict       bool
+}
 
 func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 	if tool == "Bash" {
@@ -1236,6 +1247,10 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 		return text == pattern
 	}
 	rest := text[len(pattern):]
+	// The whole command passes the same whitelist as an exact grant (no zsh `^` or `=word` glob through the rest).
+	if !shellTextReadable(text) {
+		return false
+	}
 	if rest == "" {
 		return placeAllowsBash(place, text)
 	}

@@ -218,3 +218,54 @@ func TestApprovalCheckJudgesExactGrantsWhereTheyRun(t *testing.T) {
 		}
 	}
 }
+
+// An exact Grep grant outside the project reaches a read folder only without the strict override: the hook's
+// strict flag or a strict hop in the session turns it on.
+func TestApprovalCheckHonoursStrict(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg := t.TempDir()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return cfg, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	project, outside := t.TempDir(), t.TempDir()
+	file := filepath.Join(outside, "app.conf")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteEnforcedReadPaths(project, []string{outside}); err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := BindSessionInPane(project, "claude", "", "win-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(project, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := ActionText("Grep", map[string]any{"pattern": "x", "path": rel}) // relative: an absolute path is as approved
+	runtime := rt()
+	future := time.Now().Add(time.Hour)
+	runtime.setApprovalBridge(&approvalsFake{grants: []clicore.ActionGrant{
+		{AgentID: b.AgentID, Scope: "command", CommandHash: ActionHash("Grep", text), ExpiresAt: &future},
+	}}, nil, keyedDeps())
+	check := func(strict string) string {
+		resp := runtime.approvalCheck(context.Background(), map[string]string{"session": "win-1", "tool": "Grep", "text": text,
+			"reason": "guard", "cwd": project, "strict": strict})
+		var out map[string]string
+		_ = json.Unmarshal(resp.Data, &out)
+		return out["decision"]
+	}
+	if got := check(""); got != "allow" {
+		t.Fatalf("without strict: %s, want allow", got)
+	}
+	if got := check("1"); got == "allow" {
+		t.Errorf("with the hook's strict flag the grant used a read folder")
+	}
+	if _, _, ok := runtime.hub().beginTyped("win-1", ChannelDelivery{RequestID: "r1", Strict: true}); !ok {
+		t.Fatal("no strict hop")
+	}
+	if got := check(""); got == "allow" {
+		t.Errorf("during a strict hop the grant used a read folder")
+	}
+}

@@ -109,7 +109,8 @@ func HookDecisionFrom(cwd, dir, tool string, input map[string]any, forceRestrict
 		}
 		cmd, _ := input["command"].(string)
 		readDirs := readDirsFor(cwd, forceRestricted)
-		if unsafeReadShell(cmd) {
+		// unsafeReadShell and the exact-grant whitelist both: no zsh `^` or `=word` glob gets past the read check.
+		if unsafeReadShell(cmd) || !shellTextReadable(cmd) {
 			return true, "Share2Us: delivered prompts may run only plain read commands without shell expansion, substitution, backgrounding or redirection."
 		}
 		parts, ok := splitShellQuoted(cmd)

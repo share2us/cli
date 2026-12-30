@@ -297,3 +297,27 @@ func TestGuardedToolUseRefusesWhenBindingsAreUnreadable(t *testing.T) {
 		t.Fatalf("a guarded turn with unreadable bindings was not refused: %q", buf.String())
 	}
 }
+
+// Review round 22: the Claude guard passes its strict override to the grant check.
+func TestGuardedToolUseSendsStrict(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	if _, _, err := daemon.BindSessionInPane(project, "claude", "", "sess-s", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, strict := range []bool{false, true} {
+		var buf bytes.Buffer
+		f := &fakeApprovalDaemon{decision: "deny"}
+		(app{stdout: &buf}).guardedToolUse(hookInput{SessionID: "sess-s", CWD: project, ToolName: "Bash",
+			ToolInput: map[string]any{"command": "ip -4 addr"}}, strict, "req-1", withGuardHolder, 0, f.call, false, nil)
+		got := "<not asked>"
+		for i, op := range f.calls {
+			if op == "approval-check" {
+				got = f.args[i]["strict"]
+			}
+		}
+		if want := map[bool]string{false: "", true: "1"}[strict]; got != want {
+			t.Errorf("strict %v: the grant check got strict %q, want %q", strict, got, want)
+		}
+	}
+}

@@ -1562,3 +1562,75 @@ func TestGrantPrefixRoundTwentyOne(t *testing.T) {
 		}
 	}
 }
+
+// Review round 22.
+func TestGrantPrefixRoundTwentyTwo(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	// 1+2. One whitelist for a command's words: the hook's read check and prefix grants too. A word starting with
+	// `=` (zsh's =cmd) is refused; `=` mid-word is fine.
+	for _, cmd := range []string{"cat /etc/^passwd", "cat =ls", "ls ^x", "grep -n foo =ls"} {
+		if deny, _ := HookDecisionFrom(project, project, "Bash", map[string]any{"command": cmd}, false); !deny {
+			t.Errorf("the read check allowed %q", cmd)
+		}
+	}
+	for _, c := range []struct{ pattern, text string }{{"cat ", "cat /etc/^hosts"}, {"cat ", "cat =ls"}, {"ls ", "ls -la =x"}} {
+		if grantPrefixCovers(testAt, "Bash", c.pattern, c.text) {
+			t.Errorf("%q covered %q", c.pattern, c.text)
+		}
+	}
+	if grantPrefixCovers(testAt, "Bash", "cat =ls", "cat =ls") {
+		t.Error("the exact grant `cat =ls` covered itself")
+	}
+	for _, c := range []struct{ pattern, text string }{{"git log ", "git log --format=%h -n 5"}, {"cat ", "cat testdata/x"},
+		{"grep ", "grep -rn 'a^b' testdata"}} {
+		if !grantPrefixCovers(testAt, "Bash", c.pattern, c.text) {
+			t.Errorf("%q no longer covers %q", c.pattern, c.text)
+		}
+	}
+	for _, cmd := range []string{"cat README.md", "grep -n 'a^b' README.md", "ls -la", "head -n 5 README.md"} {
+		if deny, why := HookDecisionFrom(project, project, "Bash", map[string]any{"command": cmd}, false); deny {
+			t.Errorf("the read check refused %q: %s", cmd, why)
+		}
+	}
+	// 3. Only a command that reads a folder with no path reads the current folder; a stdin reader does not.
+	for _, dir := range []string{outside, ""} {
+		for _, cmd := range []string{"wc -l", "cat", "head -n 5", "grep err", "cat " + filepath.Join(project, "README.md") + " | grep x"} {
+			if deny, why := HookDecisionFrom(project, dir, "Bash", map[string]any{"command": cmd}, false); deny {
+				t.Errorf("the stdin reader %q from %q was refused: %s", cmd, dir, why)
+			}
+		}
+		for _, cmd := range []string{"ls", "ls -la", "grep -r err", "grep -rn err"} {
+			if deny, _ := HookDecisionFrom(project, dir, "Bash", map[string]any{"command": cmd}, false); !deny {
+				t.Errorf("%q from %q (folder outside the project or unknown) was allowed", cmd, dir)
+			}
+		}
+	}
+}
+
+// Nit: an exact Grep grant judges read folders with the agent's strict override.
+func TestExactSearchHonoursStrict(t *testing.T) {
+	cfg := t.TempDir()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return cfg, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	project, outside := t.TempDir(), t.TempDir()
+	file := filepath.Join(outside, "app.conf")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteEnforcedReadPaths(project, []string{outside}); err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(project, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := ActionText("Grep", map[string]any{"pattern": "x", "path": rel})
+	if !grantPrefixCovers(grantPlace{project: project, cwd: project}, "Grep", text, text) {
+		t.Fatalf("the exact grant %q is not covered with its read folder", text)
+	}
+	if grantPrefixCovers(grantPlace{project: project, cwd: project, strict: true}, "Grep", text, text) {
+		t.Errorf("the exact grant %q used a read folder under the strict override", text)
+	}
+}

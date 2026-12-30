@@ -180,3 +180,27 @@ func TestCodexHookUsesTheCommandsFolder(t *testing.T) {
 		t.Errorf("a patch to a relative path inside the project was refused: %q", out)
 	}
 }
+
+// The Codex hook passes its strict override to the grant check.
+func TestCodexHookSendsStrict(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	in := hookInput{SessionID: "x", CWD: project, ToolName: "Bash", ToolInput: map[string]any{"command": "ip -4 addr"}}
+	for _, strict := range []string{"0", "1"} {
+		t.Setenv(daemon.CodexGuardProjectEnv, project)
+		t.Setenv(daemon.CodexGuardSessionEnv, "codex-thread")
+		t.Setenv(daemon.CodexGuardStrictEnv, strict)
+		f := &fakeApprovalDaemon{decision: "deny"}
+		var out bytes.Buffer
+		(app{stdout: &out}).codexPreToolUse(in, f.call, func(time.Duration) {})
+		got := "<not asked>"
+		for i, op := range f.calls {
+			if op == "approval-check" {
+				got = f.args[i]["strict"]
+			}
+		}
+		if want := map[string]string{"0": "", "1": "1"}[strict]; got != want {
+			t.Errorf("strict env %s: the grant check got strict %q, want %q", strict, got, want)
+		}
+	}
+}
