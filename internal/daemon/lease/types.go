@@ -132,6 +132,8 @@ type Lease struct {
 	turnEnded   bool      // reported, and a turn end was seen since with no new turn after it
 	force       bool      // Force send: skip the dialog wait
 	notBefore   time.Time // a paste the caller could not start (PasteSkipped) is not pumped again before this
+	begun       bool      // a turn carrying its task started (ReasonTurnStarted sent once)
+	begunEarly  bool      // that turn started while its paste was still in flight (told at a confirming PasteResult)
 }
 
 // open reports whether the lease still holds its window's guard.

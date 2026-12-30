@@ -216,6 +216,7 @@ func TestLeaseReview6_KilledBeforeTheBackgroundSaveNeverRetypes(t *testing.T) {
 	r.z.onPaste = func() { midPaste, midErr = os.ReadFile(path) } // killed while the text lands
 	r.rt.handleInject(context.Background(), r.c, typedRunner(r.dir), keyedDeps(),
 		signedReq(t, clicore.AgentRequest{ID: "req-a", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "task req-a"}))
+	r.waitPastes()
 	r.z.onPaste = nil
 	if r.pastes("request req-a:") != 1 || r.z.enters() == 0 {
 		t.Fatalf("not typed and submitted (pastes %d)", r.pastes("request req-a:"))

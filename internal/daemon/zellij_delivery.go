@@ -54,7 +54,8 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if binding.TypedDeliveryDisabled || binding.Zellij == nil || !TerminalTypedReady(req.TargetSessionID, session.PID) {
 		return false
 	}
-	held, claimed := rt.leases().claimInject(req.ID)
+	cont := req.SenderDeviceID == approvalContinuationSender
+	held, claimed := rt.leases().claimInject(req.ID, cont)
 	if held {
 		return true // already typed here, or waiting its turn to be (its lease owns it): never typed twice
 	}
@@ -183,14 +184,16 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		return resolveZellijPaneWith(ctx, z, binding, session, processPane)
 	}
 	d := &leaseDelivery{req: req, client: client, logf: deps.logf, shown: shown, waited: waited,
-		deadline: requestDeadline(req), strict: strict, project: binding.Project}
+		deadline: requestDeadline(req), strict: strict, project: binding.Project, continuation: cont, visible: visible}
 	if reserved {
 		var once sync.Once
 		d.refund = func() { once.Do(func() { rt.refundTypedDelivery(req.TargetSessionID) }) }
 	}
 	d.paste = func(ctx context.Context, deferred bool) pasteOutcome {
 		if !deferred {
-			return rt.pasteTask(ctx, z, pane, current, client, deps, req, visible, stash, force, count)
+			out := rt.pasteTask(ctx, z, pane, current, client, deps, req, visible, stash, force, count, busy)
+			d.queuedEnter = busy && out == pasteConfirmed
+			return out
 		}
 		// Pumped later than this delivery's checks: the window is checked again, as for a new delivery, starting
 		// with the session's binding as it is now. An owner draft that has stayed the same for draftStaleAfter is set
@@ -257,7 +260,10 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 				return pasteNotTyped
 			}
 		}
-		return rt.pasteTask(ctx, z, now, current, client, deps, req, visible, later, force, count)
+		queued := windowBusy(screen)
+		out := rt.pasteTask(ctx, z, now, current, client, deps, req, visible, later, force, count, queued)
+		d.queuedEnter = queued && out == pasteConfirmed
+		return out
 	}
 	switch rt.leases().deliver(ctx, d, session.PID, busy) {
 	case deliverQueued:
@@ -301,6 +307,11 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 			rt.putBackDraft(ctx, z, pane, req, stash)
 		}
 		return notTyped("another task is being typed into that window")
+	case deliverLater:
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
+		return notTyped("the task it continues is still open in that window")
 	case deliverRefused:
 		if stash.text != "" {
 			rt.putBackDraft(ctx, z, pane, req, stash)
@@ -323,8 +334,12 @@ func pasteableInput(screen string) bool {
 // unconfirmed (the text may have landed) and the lease manager takes it from there. A paste that reports an error
 // may still land (zellij v0.46.1 gives up on every action after 1 s while the queued paste still arrives), so the
 // input is re-read for a short while before it is called unconfirmed. Bounded well inside lease.PasteTimeout.
+//
+// queued: the window's turn is running (or prompts are queued behind it), so Enter queues the task rather than starting
+// it. No "running" claim is made then: the sender may still cancel it while it waits, and the lease claims "running"
+// when its turn starts (lease.ReasonTurnStarted). Only a cancel already made stops it before Enter.
 func (rt *Runtime) pasteTask(ctx context.Context, z zellijDriver, pane resolvedZellijPane, current func() (resolvedZellijPane, error),
-	client AgentClient, deps Deps, req clicore.AgentRequest, visible string, stash setAside, force bool, count int) pasteOutcome {
+	client AgentClient, deps Deps, req clicore.AgentRequest, visible string, stash setAside, force bool, count int, queued bool) pasteOutcome {
 	keepDraft := func() {
 		if stash.text != "" {
 			rt.notify("Share2Us", "Your unsent text in the "+req.Tool+" window was set aside for a prompt and was not put back. It is saved in "+stash.file+".")
@@ -381,9 +396,15 @@ func (rt *Runtime) pasteTask(ctx context.Context, z zellijDriver, pane resolvedZ
 		keepDraft()
 		return pasteUnconfirmed
 	}
-	// Claim "running" BEFORE Enter: the server refuses it once the sender cancelled, and refuses a cancel once it is
-	// running, so the two can never both win.
-	if isCancelledErr(client.AgentReportResult(ctx, req.ID, "running", typedDeliveredMsg(req.Tool))) {
+	// Into an idle window: claim "running" BEFORE Enter: the server refuses it once the sender cancelled, and refuses a
+	// cancel once it is running, so the two can never both win. Into a busy one the task only queues: it stays
+	// "waiting" (cancellable) until its turn starts, so only a cancel already made is checked.
+	if queued && cancelledBySender(ctx, client, req.ID) {
+		deps.logf("agent-bridge: inject %s cancelled by its sender before submission", req.ID)
+		keepDraft()
+		return pasteCancelled
+	}
+	if !queued && isCancelledErr(client.AgentReportResult(ctx, req.ID, "running", typedDeliveredMsg(req.Tool))) {
 		deps.logf("agent-bridge: inject %s cancelled by its sender before submission", req.ID)
 		keepDraft()
 		return pasteCancelled

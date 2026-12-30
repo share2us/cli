@@ -51,6 +51,9 @@ func (rt *Runtime) consentRequestOp(ctx context.Context, args map[string]string)
 		return daemonctl.Response{Err: "the background service isn't signed in to Share2Us yet"}
 	}
 	requestID := rt.hub().activeRequest(session)
+	if requestID == "" {
+		requestID = rt.leases().turnOwner(session, "") // a typed task's turn
+	}
 	s := rt.approvals()
 	s.mu.Lock()
 	if requestID == "" {

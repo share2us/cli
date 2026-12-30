@@ -66,6 +66,7 @@ func TestLiveS2UClaudeHopIsTypedAndReported(t *testing.T) {
 	runtime.handleInject(context.Background(), c, r, deps,
 		signedReq(t, clicore.AgentRequest{ID: "req-typed", Tool: "claude", TargetSessionID: "win-1",
 			SealedPrompt: `{"prompt":"inspect the file","file_name":"note.txt","sender_device_name":"jarvis"}`, SealedFileKey: "sealed-key", HasFile: true}))
+	runtime.leases().flush()
 	if len(z.pasted) != 1 || !strings.Contains(z.pasted[0], `[Share2Us] from device "jarvis" (`+bridgeSender.id+`), request req-typed:`) || !strings.Contains(z.pasted[0], "inspect the file") {
 		t.Fatalf("pasted = %q", z.pasted)
 	}
@@ -160,6 +161,7 @@ func TestZellijFallbackUsesHookPaneWhenServiceCannotReadProcessEnvironment(t *te
 	defer cancel()
 	runtime.handleInject(ctx, &fakeAgentClient{}, typedRunner(dir), keyedDeps(),
 		signedReq(t, clicore.AgentRequest{ID: "req-hook-pane", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "safe text"}))
+	runtime.leases().flush()
 	if len(z.pasted) != 1 || z.enters() != 1 {
 		t.Fatalf("hook-proven pane: paste=%q enter=%d", z.pasted, z.enters())
 	}
@@ -206,6 +208,7 @@ func TestClaudeExitAfterPasteNeverPressesEnter(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	runtime.handleInject(ctx, &fakeAgentClient{}, typedRunner(dir), keyedDeps(),
 		signedReq(t, clicore.AgentRequest{ID: "req-exit", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "safe text"}))
+	runtime.leases().flush()
 	cancel()
 	if len(z.pasted) != 1 || z.enters() != 0 {
 		t.Fatalf("Claude exit race: paste=%q enter=%d", z.pasted, z.enters())
@@ -222,6 +225,7 @@ func TestOwnerInputRaceNeverPressesEnterAndKeepsGuard(t *testing.T) {
 	c := &fakeAgentClient{}
 	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
 		signedReq(t, clicore.AgentRequest{ID: "req-race", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "remote text"}))
+	runtime.leases().flush()
 	if len(z.pasted) != 1 || z.enters() != 0 {
 		t.Fatalf("paste=%q enter=%d", z.pasted, z.enters())
 	}

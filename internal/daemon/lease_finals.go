@@ -30,6 +30,28 @@ type finalRecord struct {
 	Attempts int       `json:"attempts,omitempty"`
 	Next     time.Time `json:"next,omitempty"` // when an unsent one is tried again
 	At       time.Time `json:"at"`
+	// Late: the request's one late follow-up, kept beside its final (never in its place) and sent only once the
+	// final itself has been sent.
+	Late bool `json:"late,omitempty"`
+}
+
+// key is the record's key in typedLeases.finals: the request id, or for a late follow-up a key of its own.
+func (r *finalRecord) key() string { return finalKey(r.Request, r.Late) }
+
+func finalKey(req string, late bool) string {
+	if late {
+		return req + "\x00late"
+	}
+	return req
+}
+
+// waitsForFinal: r is a late follow-up whose request's final is still unsent (it goes out after it). Under mu.
+func (t *typedLeases) waitsForFinal(r *finalRecord) bool {
+	if !r.Late {
+		return false
+	}
+	f := t.finals[r.Request]
+	return f != nil && !f.Sent
 }
 
 var (
@@ -59,11 +81,24 @@ func typedFinalsPath(leases string) string {
 	return filepath.Join(filepath.Dir(leases), "typed-finals.json")
 }
 
-// sendFinal sends a final status now and records it (retried later if the server did not take it).
-func (t *typedLeases) sendFinal(ctx context.Context, client AgentClient, req, status, text string) {
-	err := sendFinalOnce(ctx, client, req, status, text)
+// sendFinal sends a final status now and records it (retried later if the server did not take it). A late follow-up
+// (late) is recorded under a key of its own, so it never replaces a final the server has not taken yet; it is sent
+// only after that final was.
+func (t *typedLeases) sendFinal(ctx context.Context, client AgentClient, req, status, text string, late bool) {
 	now := time.Now()
-	rec := &finalRecord{Request: req, Status: status, Text: text, At: now.UTC()}
+	rec := &finalRecord{Request: req, Status: status, Text: text, At: now.UTC(), Late: late}
+	t.mu.Lock()
+	wait := t.waitsForFinal(rec)
+	if wait {
+		t.finals[rec.key()] = rec // due once the final before it is sent (retryFinals)
+	}
+	t.mu.Unlock()
+	if wait {
+		t.logf("agent-bridge: the late follow-up of %s waits for its final status to be sent first", req)
+		t.saveFinals()
+		return
+	}
+	err := sendFinalOnce(ctx, client, req, status, text)
 	switch {
 	case finalTaken(err):
 		rec.Sent = true
@@ -75,9 +110,13 @@ func (t *typedLeases) sendFinal(ctx context.Context, client AgentClient, req, st
 		t.logf("agent-bridge: the %s status of %s was not taken (it is sent again later): %v", status, req, err)
 	}
 	t.mu.Lock()
-	t.finals[req] = rec
+	t.finals[rec.key()] = rec
+	followUp := !late && rec.Sent && t.finals[finalKey(req, true)] != nil && !t.finals[finalKey(req, true)].Sent
 	t.mu.Unlock()
 	t.saveFinals()
+	if followUp {
+		t.kickFinals(ctx) // a late follow-up waited for this final
+	}
 }
 
 func sendFinalOnce(ctx context.Context, client AgentClient, req, status, text string) error {
@@ -100,7 +139,7 @@ func (t *typedLeases) finalsDue(now time.Time) bool {
 		return false
 	}
 	for _, r := range t.finals {
-		if !r.Sent && !now.Before(r.Next) {
+		if !r.Sent && !now.Before(r.Next) && !t.waitsForFinal(r) {
 			return true
 		}
 	}
@@ -146,17 +185,30 @@ func (t *typedLeases) retryFinals(ctx context.Context) {
 	if len(due) == 0 || client == nil {
 		return
 	}
-	sort.Slice(due, func(i, j int) bool { return due[i].At.Before(due[j].At) })
+	// Oldest first, and a request's final before its late follow-up.
+	sort.Slice(due, func(i, j int) bool {
+		if due[i].Request == due[j].Request && due[i].Late != due[j].Late {
+			return !due[i].Late
+		}
+		return due[i].At.Before(due[j].At)
+	})
 	for _, r := range due {
 		if ctx.Err() != nil {
 			break
 		}
+		t.mu.Lock()
+		cur := t.finals[r.key()]
+		wait := cur != nil && t.waitsForFinal(cur)
+		t.mu.Unlock()
+		if wait {
+			continue // its final is still unsent: the follow-up goes out only after it
+		}
 		err := sendFinalOnce(ctx, client, r.Request, r.Status, r.Text)
 		t.mu.Lock()
-		cur := t.finals[r.Request]
+		cur = t.finals[r.key()]
 		if cur == nil || cur.At != r.At {
 			t.mu.Unlock()
-			continue // replaced meanwhile (a late follow-up): that one is sent on its own
+			continue // replaced meanwhile: that one is sent on its own
 		}
 		switch {
 		case finalTaken(err):
@@ -185,6 +237,12 @@ func (t *typedLeases) resendEnded(ctx context.Context, req string) bool {
 	if r != nil {
 		r.Sent, r.Attempts, r.Next = false, 0, time.Time{}
 	}
+	if l := t.finals[finalKey(req, true)]; l != nil {
+		if r == nil {
+			r = l
+		}
+		l.Sent, l.Attempts, l.Next = false, 0, time.Time{} // sent again too, after the final
+	}
 	t.mu.Unlock()
 	if r == nil {
 		t.logf("agent-bridge: request %s already ended here and has no final status to send again; not typed", req)
@@ -210,9 +268,9 @@ func (t *typedLeases) saveFinals() {
 	path := typedFinalsPath(t.path)
 	cut := time.Now().Add(-lease.EndedKeep)
 	list := make([]finalRecord, 0, len(t.finals))
-	for req, r := range t.finals {
+	for k, r := range t.finals {
 		if r.Sent && r.At.Before(cut) {
-			delete(t.finals, req)
+			delete(t.finals, k)
 			continue
 		}
 		list = append(list, *r)
@@ -220,7 +278,7 @@ func (t *typedLeases) saveFinals() {
 	sort.Slice(list, func(i, j int) bool { return list[i].At.After(list[j].At) })
 	if len(list) > maxFinalRecords {
 		for _, r := range list[maxFinalRecords:] {
-			delete(t.finals, r.Request)
+			delete(t.finals, r.key())
 		}
 		list = list[:maxFinalRecords]
 	}
@@ -268,7 +326,7 @@ func (t *typedLeases) loadFinals() {
 		if !r.Sent {
 			r.Next = time.Time{} // a restart is a good moment: tried again at once (its count still bounds it)
 		}
-		t.finals[r.Request] = &r
+		t.finals[r.key()] = &r
 	}
 	t.mu.Unlock()
 }

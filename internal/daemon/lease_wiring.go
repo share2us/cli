@@ -110,6 +110,17 @@ type leaseDelivery struct {
 	refused string
 	// approvalShowing / approvalSeen: Claude's approval dialog during the task (said to the sender, noted on done).
 	approvalShowing, approvalSeen bool
+	// continuation: the text continues a request whose task the owner unblocked by an approval (continueAfterApproval);
+	// it may open a lease again for a request that ended here (lease.Manager.Continue).
+	continuation bool
+	// visible: the exact text typed (a cancel while it is queued clears it only when the input holds exactly this).
+	visible string
+	// queuedEnter: the paste pressed Enter with a turn running, so Claude queued the task behind it and no "running"
+	// claim was made. Set and read on the goroutine that ran the paste (pasteDone turns it into runningDue).
+	queuedEnter bool
+	// runningDue: the task waits in Claude's queue; "running" is claimed when its turn starts (lease.ReasonTurnStarted).
+	// Until then the sender may still cancel it. Under typedLeases.mu.
+	runningDue bool
 }
 
 // typedLeases owns the lease machine for typed Claude windows. Events are applied under mu; effects run outside it,
@@ -123,7 +134,7 @@ type typedLeases struct {
 	dels      map[string]*leaseDelivery
 	denied    map[string][]string
 	awaiting  map[string][]string
-	pasting   map[string]string    // window -> request whose paste runs now (no second paste starts meanwhile)
+	pasting   map[string]string    // session -> request whose paste (or reminder) runs now (no second one starts meanwhile)
 	client    AgentClient          // the bridge's client: statuses of restored leases
 	strict    bool                 // the bridge runs agents read-only (--agent-strict)
 	held      []lease.SendStatus   // statuses with no client yet (restored before the bridge started): sent by setBridge
@@ -151,6 +162,7 @@ type typedLeases struct {
 	evBusy       bool
 	netq         []func(context.Context) // calls to the server, in order, off the effect worker (postNet)
 	netBusy      bool
+	pastes       int // delivery pastes running on their own goroutines (deliver); flush waits for them
 
 	// finals: each request's final status for the sender, kept to retry a failed send and to send it again when an
 	// ended request is handed over again (lease_finals.go). finalsBusy: a retry pass runs (flush waits for it).
@@ -452,10 +464,13 @@ func (t *typedLeases) known(req string) bool {
 // claimInject is the start of one typed attempt for req: held when a lease already owns it (nothing to do), claimed
 // when this attempt may go on. Checked and claimed under one lock, so two attempts for the same request never run
 // at once (the second sees held or busy). releaseInject ends a claim.
-func (t *typedLeases) claimInject(req string) (held, claimed bool) {
+//
+// A continuation (cont) is never held by an ended lease of its request (it opens it again); an open one holds it
+// until it ends.
+func (t *typedLeases) claimInject(req string, cont bool) (held, claimed bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if l, ok := t.m.Get(req); ok && !l.Detached && l.State != lease.Ended {
+	if l, ok := t.m.Get(req); ok && !l.Detached && l.State != lease.Ended && !cont {
 		return true, false
 	}
 	if t.injecting[req] {
@@ -531,6 +546,47 @@ func (t *typedLeases) lease(req string) (lease.Lease, bool) {
 	return t.m.Get(req)
 }
 
+// turnOwner names the typed request whose task owns the session's running turn, for what that turn asks its owner
+// (an approval, a consent, a suggested command): the sender label, the "waiting on approval" status and the
+// continuation after a late approval all follow it. With the hook's prompt id, it is the open lease that proved that
+// turn its own (OwnedPromptID); without one, the lease that owns its window's running turn. When no open lease in the
+// session has proven a turn at all, the session's sole open typed lease (its text typed, still unfinished) is taken.
+// "" when none: the owner's own turn, or one no lease can be tied to.
+func (t *typedLeases) turnOwner(session, promptID string) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	var typed []string
+	proven, running := false, ""
+	runningN := 0
+	for _, l := range t.m.Open() {
+		if l.Session != session || l.Detached || !t.holdsWindowLocked(l, now) {
+			continue
+		}
+		if l.OwnedPromptID != "" {
+			proven = true
+			if promptID != "" && l.OwnedPromptID == promptID {
+				return l.Request
+			}
+			if promptID == "" && t.m.Turn(l.Window) == l.OwnedPromptID {
+				running = l.Request
+				runningN++
+			}
+		}
+		switch l.State {
+		case lease.Typed, lease.Owned, lease.Interrupted, lease.Reminded, lease.Reported:
+			typed = append(typed, l.Request)
+		}
+	}
+	if runningN == 1 {
+		return running
+	}
+	if !proven && len(typed) == 1 {
+		return typed[0]
+	}
+	return ""
+}
+
 // recordDenied notes a tool use the guard refused, said to its sender, against the lease that owns the running turn
 // (its proven prompt id), and no other: a refusal in the owner's own turn, or in a turn no lease owns, never reaches
 // a remote sender.
@@ -581,11 +637,16 @@ const (
 	// deliverAlready: a lease already owns the request (another attempt typed or queued it). Nothing was typed by
 	// this one; it gives back what it took (draft, slot) but leaves the request's start record to that lease.
 	deliverAlready
+	// deliverLater: a continuation whose request's lease is still open (or cancelled, or its paste in flight): nothing
+	// was typed; it waits and is tried again.
+	deliverLater
 )
 
 // deliver opens a lease for a task about to be typed into an open Claude window and types it at once (rows 1, 2:
 // busy windows included, owner 2026-12-30). Every check that can refuse the paste has already passed; the marker is
-// written before the lease exists, so the hook guards before any text can land.
+// written before the lease exists, so the hook guards before any text can land. It returns once the lease exists:
+// the paste runs on a goroutine of its own (the session's paste lock held until pasteDone), so a slow or uncertain
+// paste never holds up the caller (the bridge's receive loop).
 func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, busy bool) deliverResult {
 	session := d.req.TargetSessionID
 	win := leaseWin(session, pid)
@@ -594,6 +655,9 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 		start = int64(st)
 	}
 	t.mu.Lock()
+	if d.continuation {
+		return t.deliverContinuation(ctx, d, win, pid, start, busy)
+	}
 	l, ok := t.m.Get(d.req.ID)
 	// A detached lease (restored without its text, never pasted) in another process window of the same session and
 	// project moves to this window: the session was resumed in a new Claude process, and nothing was ever typed.
@@ -656,6 +720,13 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 		}
 		rest = append(rest, e)
 	}
+	return t.startDelivered(ctx, d, rest, mine)
+}
+
+// startDelivered finishes a delivery under mu (released here): the paste this delivery runs itself (mine) is marked
+// started, the lease is saved, the other effects are queued and the paste starts on its own goroutine.
+func (t *typedLeases) startDelivered(ctx context.Context, d *leaseDelivery, effs []lease.Effect, mine bool) deliverResult {
+	session := d.req.TargetSessionID
 	if mine {
 		t.pasting[session] = d.req.ID
 		if l, ok := t.m.Get(d.req.ID); ok {
@@ -664,15 +735,83 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 	}
 	t.mu.Unlock()
 	t.saveSync() // the new lease is on disk before any of its text can land
-	t.enqueue(rest...)
+	t.enqueue(effs...)
 	if !mine {
 		return deliverQueued
 	}
-	pctx, cancel := context.WithTimeout(ctx, pasteTaskMax)
-	out := d.paste(pctx, false)
-	cancel()
-	t.pasteDone(d.req.ID, session, out)
+	t.qmu.Lock()
+	t.pastes++
+	t.qmu.Unlock()
+	t.rt.holding.Add(1)
+	base := context.WithoutCancel(ctx) // the caller returns now; the paste has its own bound
+	if t.rt.life != nil {
+		base = t.rt.life
+	}
+	go func() {
+		defer t.rt.holding.Add(-1)
+		pctx, cancel := context.WithTimeout(base, pasteTaskMax)
+		out := d.paste(pctx, false)
+		cancel()
+		t.pasteDone(d.req.ID, session, out)
+		t.qmu.Lock()
+		t.pastes--
+		t.qcond.Broadcast()
+		t.qmu.Unlock()
+	}()
 	return deliverTaken
+}
+
+// deliverContinuation is deliver for a continuation (d.continuation), called under mu (released here). An ended lease
+// of the request opens again in this window (lease.Manager.Continue); an open one makes it wait (deliverLater).
+func (t *typedLeases) deliverContinuation(ctx context.Context, d *leaseDelivery, win string, pid int, start int64, busy bool) deliverResult {
+	session := d.req.TargetSessionID
+	if l, ok := t.m.Get(d.req.ID); ok && (l.State != lease.Ended || l.PasteInFlight || l.Final != lease.FinalNone || l.Session != session) {
+		t.mu.Unlock()
+		return deliverLater
+	}
+	if t.pasting[session] != "" {
+		t.mu.Unlock()
+		return deliverBusy
+	}
+	if t.client == nil {
+		t.client = d.client
+	}
+	if err := AddTypedGuard(session, d.req.ID, pid); err != nil {
+		t.mu.Unlock()
+		return deliverRefused
+	}
+	prev, hadPrev := t.dels[d.req.ID]
+	t.dels[d.req.ID] = d
+	opened := false
+	effs := t.applyLocked(func(m *lease.Manager) []lease.Effect {
+		effs, ok := m.Continue(lease.Delivery{Request: d.req.ID, Session: session, Window: win, Agent: lease.Claude,
+			PID: pid, ProcStart: start, Busy: busy, Strict: d.strict || t.strict, Project: d.project})
+		opened = ok
+		return effs
+	})
+	if !opened {
+		if hadPrev {
+			t.dels[d.req.ID] = prev
+		} else {
+			delete(t.dels, d.req.ID)
+		}
+		_ = EndTypedGuard(session, d.req.ID)
+		t.mu.Unlock()
+		return deliverLater
+	}
+	delete(t.detachedAt, d.req.ID)
+	delete(t.denied, d.req.ID)
+	delete(t.awaiting, d.req.ID)
+	var mine bool
+	rest := effs[:0:0]
+	for _, e := range effs {
+		if p, ok := e.(lease.Paste); ok && p.Request == d.req.ID {
+			mine = true
+			continue
+		}
+		rest = append(rest, e)
+	}
+	return t.startDelivered(ctx, d, rest, mine)
 }
 
 // pasteDone feeds a paste's outcome to the machine (rows 3, 4). A cancel the server reported at the running claim is
@@ -684,6 +823,7 @@ func (t *typedLeases) pasteDone(req, session string, out pasteOutcome) {
 	}
 	if d := t.dels[req]; d != nil && out == pasteConfirmed {
 		d.entered = true
+		d.runningDue = d.queuedEnter // queued behind a running turn: "running" is claimed when its turn starts
 	}
 	why := ""
 	if d := t.dels[req]; d != nil {
@@ -977,8 +1117,16 @@ func (t *typedLeases) sweepWindow(ctx context.Context, win string, open []lease.
 		}
 		t.mu.Unlock()
 		if gone {
-			t.logf("agent-bridge: the window of session %s could not be read %d times in a row (%v); ending its typed tasks", session, typedDumpFailures, err)
-			t.fire(func(m *lease.Manager) []lease.Effect { return m.Unreadable(win) })
+			t.logf("agent-bridge: the window of session %s could not be read %d times in a row (%v)", session, typedDumpFailures, err)
+			effs := t.apply(func(m *lease.Manager) []lease.Effect { return m.Unreadable(win) })
+			for _, e := range effs {
+				// A task whose text was typed ended because nobody can see the window: it may still sit there and run.
+				if st, ok := e.(lease.SendStatus); ok && st.Reason == lease.ReasonWindowUnreadable && st.PasteSent {
+					t.logf("agent-bridge: ended typed request %s: the window of session %s could not be read", st.Request, session)
+					t.rt.notify("Share2Us", "A task typed into your Claude window was ended: Share2Us could not read that window for a long time. Its text may still be there and run; you can remove it.")
+				}
+			}
+			t.enqueue(effs...)
 		}
 		return
 	}
@@ -1286,7 +1434,7 @@ func (t *typedLeases) work() {
 // flush waits until every queued effect has run (tests, and the sweep's own ordering).
 func (t *typedLeases) flush() {
 	t.qmu.Lock()
-	for t.working || len(t.queue) > 0 || t.evBusy || len(t.evq) > 0 || t.finalsBusy || t.netBusy || len(t.netq) > 0 {
+	for t.working || len(t.queue) > 0 || t.evBusy || len(t.evq) > 0 || t.finalsBusy || t.netBusy || len(t.netq) > 0 || t.pastes > 0 {
 		t.qcond.Wait()
 	}
 	t.qmu.Unlock()
@@ -1363,14 +1511,37 @@ func (t *typedLeases) windowPID(win string) int {
 	return pid
 }
 
-// typeReminder types the one reminder for an unreported lease (row 17) into the empty input and submits it. The
-// window is read again first: it must show Claude's input, empty, with no dialog and no running turn. When nothing
-// was typed the machine is told (ReminderFailed), so the lease is not counted as reminded.
+// reminderLock prefixes the session paste lock (typedLeases.pasting) while Share2Us types something other than a
+// task into the window (a reminder, or clears a cancelled queued task): no task paste starts meanwhile.
+const reminderLock = "\x00typing:"
+
+// typeReminder types the one reminder for an unreported lease (row 17) into the empty input and submits it. It holds
+// the session's paste lock throughout (a task's paste never runs into it; a delivery meanwhile is busy), and fails
+// when another paste holds it. The window is read again first: it must show Claude's input, empty, with no dialog and
+// no running turn. When nothing was typed the machine is told (ReminderFailed), so the lease is not counted as
+// reminded.
 func (t *typedLeases) typeReminder(ctx context.Context, e lease.TypeText) {
 	failed := func(why string, args ...any) {
 		t.logf("agent-bridge: report reminder for %s not typed: "+why, append([]any{e.Request}, args...)...)
 		t.fire(func(m *lease.Manager) []lease.Effect { return m.ReminderFailed(e.Request) })
 	}
+	session := winSession(e.Window)
+	key := reminderLock + e.Request
+	t.mu.Lock()
+	if t.pasting[session] != "" {
+		t.mu.Unlock()
+		failed("another paste runs in the window")
+		return
+	}
+	t.pasting[session] = key
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		if t.pasting[session] == key {
+			delete(t.pasting, session)
+		}
+		t.mu.Unlock()
+	}()
 	pid := t.windowPID(e.Window)
 	pane, err := t.rt.leaseWindowPane(ctx, winSession(e.Window), pid)
 	if err != nil {
@@ -1420,12 +1591,34 @@ func (t *typedLeases) typeReminder(ctx context.Context, e lease.TypeText) {
 	}
 }
 
-// pressEsc presses Escape once in the window (row 36: a cancelled task that owns the window's running turn).
+// pressEsc presses Escape once in the window (row 36: a cancelled task that owns the window's running turn). The
+// machine decided it when the cancel came; by the time the effect runs that turn may have ended and the owner's own
+// one begun. So right before the key, the window's running turn must still be the lease's proven one (under mu), and
+// a fresh read of the screen must still show a turn running; otherwise no Esc is sent.
 func (t *typedLeases) pressEsc(ctx context.Context, e lease.PressEsc) {
 	session := winSession(e.Window)
+	ownsTurn := func() bool {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		l, ok := t.m.Get(e.Request)
+		return ok && l.State != lease.Ended && l.OwnedPromptID != "" && t.m.Turn(e.Window) == l.OwnedPromptID
+	}
+	if !ownsTurn() {
+		t.logf("agent-bridge: cancelled request %s no longer owns the running turn of session %s; no Esc", e.Request, session)
+		return
+	}
 	zs, zp := "", ""
 	if pane, err := t.rt.leaseWindowPane(ctx, session, t.windowPID(e.Window)); err == nil {
 		zs, zp = pane.Session, pane.Pane
+		screen, derr := t.rt.paneDriver().Dump(ctx, zs, zp)
+		if derr != nil || !(parseClaudeScreen(screen).Busy || turnRunning(screen)) {
+			t.logf("agent-bridge: cancelled request %s: no running turn shows in session %s; no Esc", e.Request, session)
+			return
+		}
+	}
+	if !ownsTurn() {
+		t.logf("agent-bridge: cancelled request %s no longer owns the running turn of session %s; no Esc", e.Request, session)
+		return
 	}
 	if t.rt.pressEscape(ctx, session, zs, zp) {
 		t.logf("agent-bridge: interrupted cancelled request %s in session %s", e.Request, session)
@@ -1461,6 +1654,12 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 		// Live where the lease still exists: a paste handed off when the cancel came may have been skipped since.
 		reminded, enter, pasteSent = l.Reminded, l.Entered, l.PasteSent
 	}
+	// A task queued behind a running turn: its turn starting claims "running" (once); a cancel before that is a
+	// cancel of text that was submitted but never started.
+	runningDue := false
+	if d != nil && (s.Reason == lease.ReasonTurnStarted || s.Status == lease.StatusCancelled) {
+		runningDue, d.runningDue = d.runningDue, false
+	}
 	denied, awaiting := t.denied[s.Request], t.awaiting[s.Request]
 	if d != nil && d.entered {
 		enter = lease.EnterYes // this daemon pressed Enter on the confirmed text (otherwise the lease's record holds)
@@ -1491,7 +1690,7 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 	switch {
 	case s.LateFollowUp:
 		text := "(Share2Us: this answer " + s.Reason + ".)\n\n" + s.Text
-		t.sendFinal(ctx, client, s.Request, "done", capReply(text))
+		t.sendFinal(ctx, client, s.Request, "done", capReply(text), true)
 	case s.Status == lease.StatusDone:
 		out := s.Text
 		if strings.TrimSpace(out) == "" {
@@ -1509,14 +1708,14 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 		}
 		hop.Status = "done"
 		_ = AppendHop(hop)
-		t.sendFinal(ctx, client, s.Request, "done", out)
+		t.sendFinal(ctx, client, s.Request, "done", out, false)
 	case s.Status == lease.StatusFailed:
 		if !s.PasteSent && d != nil && d.refund != nil {
 			d.refund() // never typed (deadline, or typed delivery turned off): the hourly slot it took is given back
 		}
 		hop.Status = "failed"
 		_ = AppendHop(hop)
-		t.sendFinal(ctx, client, s.Request, "failed", leaseFailedText(s.Reason))
+		t.sendFinal(ctx, client, s.Request, "failed", leaseFailedText(s.Reason), false)
 	case s.Status == lease.StatusCancelled:
 		// The server already has the cancel; nothing to report. A task whose text sits unsent in the input is the
 		// owner's to clear.
@@ -1527,6 +1726,18 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 		}
 		if enter == lease.EnterNo && pasteSent { // unknown (a paste a crash cut off): nothing is claimed
 			t.rt.notify("Share2Us", "A prompt in your "+hop.Tool+" input was cancelled by its sender and was NOT submitted. You can clear it.")
+		}
+		if runningDue && d != nil {
+			t.cancelQueued(ctx, s, d, hop.Tool)
+		}
+	case s.Status == lease.StatusWaiting && s.Reason == lease.ReasonTurnStarted:
+		if !runningDue {
+			return // typed into an idle window ("running" was claimed before Enter), or cancelled while it queued
+		}
+		if isCancelledErr(client.AgentReportResult(ctx, s.Request, "running", typedDeliveredMsg(hop.Tool))) {
+			// Cancelled at the server while it queued, and it has just started: a cancel of a task that runs now.
+			req := s.Request
+			t.fire(func(m *lease.Manager) []lease.Effect { return m.Cancel(req) })
 		}
 	case s.Status == lease.StatusWaiting:
 		if s.Reason == "" {
@@ -1555,6 +1766,49 @@ func leaseFailedText(reason string) string {
 		return "The typed task did not finish."
 	}
 	return strings.ToUpper(reason[:1]) + reason[1:] + "."
+}
+
+// cancelQueued handles a cancel of a task that was submitted into a busy window but never started (it waits in
+// Claude's queue, or still sits in the input). Text is cleared only when the input holds exactly the task Share2Us
+// typed (provably ours, never an owner draft) and no other paste runs in the window; otherwise the owner is told it
+// may still run.
+func (t *typedLeases) cancelQueued(ctx context.Context, s lease.SendStatus, d *leaseDelivery, tool string) {
+	session := winSession(s.Window)
+	t.mu.Lock()
+	free := t.pasting[session] == ""
+	if free {
+		t.pasting[session] = reminderLock + s.Request
+	}
+	t.mu.Unlock()
+	cleared := false
+	if free {
+		if pane, err := t.rt.leaseWindowPane(ctx, session, winPID(s.Window)); err == nil {
+			z := t.rt.paneDriver()
+			if screen, err := z.Dump(ctx, pane.Session, pane.Pane); err == nil && d.visible != "" && ourInputExactly(screen, d.visible, false) {
+				cleared = clearClaudeInput(ctx, z, pane)
+			}
+		}
+		t.mu.Lock()
+		if t.pasting[session] == reminderLock+s.Request {
+			delete(t.pasting, session)
+		}
+		t.mu.Unlock()
+	}
+	if cleared {
+		t.logf("agent-bridge: cleared cancelled request %s from the input of session %s before it started", s.Request, session)
+		return
+	}
+	t.rt.notify("Share2Us", "A prompt queued in your "+tool+" window was cancelled by its sender before it started. It may still run there; you can remove it.")
+}
+
+// winPID is the Claude process of a machine window (leaseWin).
+func winPID(win string) int {
+	if i := strings.LastIndexByte(win, '|'); i >= 0 {
+		if pid, err := strconv.Atoi(win[i+1:]); err == nil {
+			return pid
+		}
+	}
+	return 0
 }
 
 // --- the daemon ops the window's hooks call ---

@@ -27,8 +27,9 @@ func TestBusyWindowIsTypedIntoAndForceSendPressesEnterTwice(t *testing.T) {
 	sess := DiscoveredSession{SessionID: "win-1", Tool: "claude", Project: dir, PID: 123, Status: "available", Live: true}
 	c := &fakeAgentClient{reportNotify: make(chan struct{}, 8)}
 	req := signedReq(t, clicore.AgentRequest{ID: "req-busy", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "ping"})
-	if !runtime.typedInject(ctx, c, typedRunner(dir), keyedDeps(), req, b, sess, "ping", "ping", "sender", dir, time.Hour, false) ||
-		z.enters() != 1 || !TypedGuardOpen("win-1", "req-busy") {
+	typed := runtime.typedInject(ctx, c, typedRunner(dir), keyedDeps(), req, b, sess, "ping", "ping", "sender", dir, time.Hour, false)
+	runtime.leases().flush() // the paste runs on its own goroutine
+	if !typed || z.enters() != 1 || !TypedGuardOpen("win-1", "req-busy") {
 		t.Fatalf("a busy window was not typed into: enters %d", z.enters())
 	}
 	z.mu.Lock()
@@ -39,6 +40,7 @@ func TestBusyWindowIsTypedIntoAndForceSendPressesEnterTwice(t *testing.T) {
 	if !runtime.typedInject(ctx, c, typedRunner(dir), keyedDeps(), req, b, sess, "ping", "ping", "sender", dir, 0, true) {
 		t.Fatal("force send did not deliver to the idle window")
 	}
+	runtime.leases().flush()
 	if z.enters() != 3 {
 		t.Fatalf("Enter pressed %d times, want 1 + 2", z.enters())
 	}

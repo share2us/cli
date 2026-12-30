@@ -617,6 +617,9 @@ func (rt *Runtime) approvalCheck(ctx context.Context, args map[string]string) da
 		requestID = explicit
 	} else {
 		requestID = rt.hub().activeRequest(session)
+		if requestID == "" {
+			requestID = rt.leases().turnOwner(session, args["prompt_id"]) // a typed task's turn
+		}
 		s.mu.Lock()
 		if requestID == "" {
 			requestID = s.headless[session]
@@ -807,6 +810,9 @@ func (rt *Runtime) checkParked(ctx context.Context, p parkedApproval) {
 	}
 }
 
+// approvalContinuationSender is the sender of a continuation after an owner's approval (continueAfterApproval).
+const approvalContinuationSender = "share2us-approval"
+
 // continueAfterApproval delivers a local continuation into the session that was blocked, as
 // part of the same request, so its answer goes back to the original sender.
 func (rt *Runtime) continueAfterApproval(ctx context.Context, client AgentClient, session, requestID string, st clicore.ApprovalState) {
@@ -829,7 +835,7 @@ func (rt *Runtime) continueAfterApproval(ctx context.Context, client AgentClient
 	if note := strings.TrimSpace(st.Note); note != "" {
 		text += " Your owner's note: " + note
 	}
-	req := clicore.AgentRequest{ID: requestID, Tool: b.Tool, TargetSessionID: session, SenderDeviceID: "share2us-approval"}
+	req := clicore.AgentRequest{ID: requestID, Tool: b.Tool, TargetSessionID: session, SenderDeviceID: approvalContinuationSender}
 	rt.holdInject(ctx, client, runner, deps, req, text, text, "Share2Us (owner approval)", b.Project)
 }
 

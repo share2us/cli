@@ -144,6 +144,9 @@ func (rt *Runtime) runRequestOp(ctx context.Context, args map[string]string) dae
 	}
 	minutes = min(minutes, runMaxExpiry)
 	requestID := rt.hub().activeRequest(session)
+	if requestID == "" {
+		requestID = rt.leases().turnOwner(session, "") // a typed task's turn
+	}
 	s := rt.approvals()
 	s.mu.Lock()
 	if requestID == "" {
