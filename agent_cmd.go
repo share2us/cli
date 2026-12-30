@@ -165,6 +165,7 @@ func (a app) agentUsage() int {
 	fmt.Fprintf(a.stderr, "  goal <new|list|show|close|wait>            a unit of autonomous work, with a budget\n")
 	fmt.Fprintf(a.stderr, "  rules [--project DIR]                      show which .s2u.rules are hard-enforced vs advisory\n")
 	fmt.Fprintf(a.stderr, "  policy [--project DIR] [LEVEL]             show or set this agent's privilege\n")
+	fmt.Fprintf(a.stderr, "  policy reads [add|remove FOLDER]           folders outside the project it may read without asking\n")
 	fmt.Fprintf(a.stderr, "  mentions <on|off> [--project DIR]          take tasks from @mentions in sharenet projects (default on)\n")
 	fmt.Fprintf(a.stderr, "                                             (restricted | standard | privileged)\n")
 	return 2

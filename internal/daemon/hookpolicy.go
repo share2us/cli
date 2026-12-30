@@ -101,6 +101,7 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 			allowed = hopReadOnly
 		}
 		cmd, _ := input["command"].(string)
+		readDirs := EnforcedReadPaths(cwd)
 		if unsafeReadShell(cmd) {
 			return true, "Share2Us: delivered prompts may run only plain read commands without shell expansion, substitution, backgrounding or redirection."
 		}
@@ -109,7 +110,7 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 			return true, "Share2Us: delivered prompts may run only plain read commands; this one has an unbalanced quote."
 		}
 		for _, part := range parts {
-			if !anyRuleMatches(allowed, "Bash", map[string]any{"command": part}) || !readCommandInside(cwd, part) {
+			if !anyRuleMatches(allowed, "Bash", map[string]any{"command": part}) || !readCommandInside(cwd, readDirs, part) {
 				return true, "Share2Us: a delivered prompt may run only read-only commands (ls, cat, grep and similar; not git status, which can run repository-configured programs); `" + part + "` would need your approval, or ask with s2u agent suggest-run. Run it yourself if you want it."
 			}
 		}
@@ -119,8 +120,10 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 		if path == "" && tool != "Read" && tool != "NotebookRead" {
 			path = cwd
 		}
-		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || !insideDir(cwd, path) {
-			return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ")."
+		// Grep searches a whole folder: outside the project it may name a file only (see readCommandInside).
+		searchesTree := tool == "Grep" && !insideDir(cwd, path) && isDirectory(path)
+		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || searchesTree || !readableBy(cwd, EnforcedReadPaths(cwd), path) {
+			return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ") and the folders its owner allowed (s2u agent policy reads)."
 		}
 		// Glob's pattern is matched from its path, but an absolute, home or `..` pattern reaches past it
 		// (`/etc/**`, `../../**`) and lists names outside the project.

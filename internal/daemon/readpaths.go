@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hassan Khurram
+
+package daemon
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// readableBy says whether a delivered prompt may read path: inside the project, or inside one of the owner's read
+// folders (EnforcedReadPaths) when it is not a sensitive path. The path is resolved (symlinks followed) before the
+// sensitive check, so a link inside /etc to ~/.ssh is still refused.
+func readableBy(cwd string, readDirs []string, path string) bool {
+	if insideDir(cwd, path) {
+		return true
+	}
+	if len(readDirs) == 0 || !filepath.IsAbs(path) {
+		return false
+	}
+	resolved, err := resolvedOrParent(path)
+	if err != nil || sensitiveReadPath(filepath.Clean(path)) || sensitiveReadPath(resolved) {
+		return false
+	}
+	for _, d := range readDirs {
+		if insideDir(d, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// sensitiveDirs: folders (anywhere in a path) that hold keys, tokens or Share2Us's own state. A read folder never
+// opens them up.
+var sensitiveDirs = map[string]bool{
+	".ssh": true, ".gnupg": true, ".aws": true, ".azure": true, ".kube": true, ".docker": true, ".password-store": true,
+	"gcloud": true, "share2us": true, ".terraform.d": true, "keyrings": true, "private": true,
+}
+
+// sensitiveFiles: file names that hold secrets wherever they are.
+var sensitiveFiles = map[string]bool{
+	"shadow": true, "shadow-": true, "gshadow": true, "gshadow-": true, "sudoers": true, ".netrc": true,
+	".git-credentials": true, ".pgpass": true, ".my.cnf": true, "credentials": true, "credentials.json": true,
+	"id_rsa": true, "id_ecdsa": true, "id_ed25519": true, "id_dsa": true, "master.key": true, "secrets.yaml": true,
+	"secrets.yml": true, "secrets.json": true, "token": true, ".npmrc": true, ".pypirc": true,
+}
+
+// sensitiveReadPath refuses secret-shaped paths: the folders and files above, .env files, private keys and
+// certificates' keys, /proc and /sys (process environments), /root and /etc/sudoers.d, /etc/ssl/private.
+func sensitiveReadPath(p string) bool {
+	if p == "" {
+		return true
+	}
+	slash := filepath.ToSlash(p)
+	for _, prefix := range []string{"/proc", "/sys", "/root", "/etc/sudoers.d", "/etc/ssl/private", "/var/lib/sss", "/run/secrets"} {
+		if slash == prefix || strings.HasPrefix(slash, prefix+"/") {
+			return true
+		}
+	}
+	parts := strings.Split(strings.ToLower(slash), "/")
+	for i, part := range parts {
+		last := i == len(parts)-1
+		if sensitiveDirs[part] && !last {
+			return true
+		}
+		if !last {
+			continue
+		}
+		if sensitiveFiles[part] || sensitiveDirs[part] || part == ".env" || strings.HasPrefix(part, ".env.") ||
+			strings.HasSuffix(part, ".key") || strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".p12") ||
+			strings.HasSuffix(part, ".pfx") || strings.HasSuffix(part, ".kdbx") || strings.HasPrefix(part, "id_rsa") ||
+			strings.HasPrefix(part, "id_ed25519") || strings.HasPrefix(part, "id_ecdsa") {
+			return true
+		}
+	}
+	return false
+}
+
+// insideDirLexical: p is dir or below it, comparing cleaned spellings only (for validating a configured folder).
+func insideDirLexical(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "."
+}
+
+// isDirectory: path is an existing folder (a missing path is not one).
+func isDirectory(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}

@@ -84,6 +84,10 @@ type agentPolicyFile struct {
 	// apart; nothing reads it.
 	Project   string `yaml:"project,omitempty"`
 	Privilege string `yaml:"privilege"`
+	// ReadPaths are folders outside the project a delivered prompt may read without asking (owner, 2026-12-30):
+	// a homelab agent reads /etc or /var/log all the time. Only the enforced file is read for them (the in-repo file
+	// could widen what the agent may read), and sensitive paths stay refused inside them (sensitiveReadPath).
+	ReadPaths []string `yaml:"read_paths,omitempty"`
 }
 
 // EnforcedPolicyPath is where the policy the daemon OBEYS lives: outside the
@@ -190,12 +194,95 @@ func WriteEnforcedPolicy(projectDir string, p Privilege) (string, error) {
 	if aerr != nil {
 		abs = projectDir
 	}
-	out, err := yaml.Marshal(agentPolicyFile{Project: abs, Privilege: string(p)})
+	f := readEnforcedFile(path)
+	f.Project, f.Privilege = abs, string(p)
+	out, err := yaml.Marshal(f)
 	if err != nil {
 		return "", err
 	}
 	header := "# Share2Us agent policy (ADR-041 §6). The daemon reads this; the agent cannot.\n" +
 		"# privilege: restricted | standard | privileged\n"
+	if err := os.WriteFile(path, append([]byte(header), out...), 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// readEnforcedFile returns the enforced policy file's contents (zero value when missing or malformed).
+func readEnforcedFile(path string) agentPolicyFile {
+	var f agentPolicyFile
+	if raw, err := os.ReadFile(path); err == nil {
+		_ = yaml.Unmarshal(raw, &f)
+	}
+	return f
+}
+
+// EnforcedReadPaths returns the folders outside projectDir its agent may read without asking. Only absolute, clean
+// entries are kept; anything else in the file is ignored rather than guessed at.
+func EnforcedReadPaths(projectDir string) []string {
+	path, err := EnforcedPolicyPath(projectDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, p := range readEnforcedFile(path).ReadPaths {
+		if filepath.IsAbs(p) && filepath.Clean(p) == p && ReadPathRefused(p) == "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ReadPathRefused says why dir may not be added as a read folder ("" when it may).
+func ReadPathRefused(dir string) string {
+	if !filepath.IsAbs(dir) {
+		return "use an absolute path"
+	}
+	clean := filepath.Clean(dir)
+	if clean == filepath.VolumeName(clean)+string(filepath.Separator) {
+		return "the whole disk is too broad; name the folders, for example /etc or /var/log"
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if h := filepath.Clean(home); clean == h || insideDirLexical(clean, h) {
+			return "your home folder is too broad (it holds keys and tokens); name a folder inside it"
+		}
+	}
+	if sensitiveReadPath(clean) {
+		return "that folder holds secrets, so it stays refused"
+	}
+	return ""
+}
+
+// WriteEnforcedReadPaths stores the read folders for projectDir, keeping its privilege. The owner's act, from their
+// own shell, like WriteEnforcedPolicy.
+func WriteEnforcedReadPaths(projectDir string, dirs []string) (string, error) {
+	for _, d := range dirs {
+		if ReadPathRefused(d) != "" {
+			return "", os.ErrInvalid
+		}
+	}
+	path, err := EnforcedPolicyPath(projectDir)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	f := readEnforcedFile(path)
+	if f.Privilege == "" {
+		f.Privilege = string(PrivilegeStandard)
+	}
+	if abs, aerr := filepath.Abs(projectDir); aerr == nil {
+		f.Project = abs
+	}
+	f.ReadPaths = dirs
+	out, err := yaml.Marshal(f)
+	if err != nil {
+		return "", err
+	}
+	header := "# Share2Us agent policy (ADR-041 §6). The daemon reads this; the agent cannot.\n" +
+		"# privilege: restricted | standard | privileged\n" +
+		"# read_paths: folders outside the project the agent may read without asking\n"
 	if err := os.WriteFile(path, append([]byte(header), out...), 0o600); err != nil {
 		return "", err
 	}

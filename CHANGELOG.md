@@ -12,6 +12,15 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Added
+
+- Agents: `s2u agent policy reads add FOLDER` lets an agent read a folder outside its project without asking each time, for example `/etc` or `/var/log` on a server. It may read named files and list folders there; keys, tokens, `.env` and other secret files stay refused, and a recursive search stays inside the project. `s2u agent policy reads` lists them and `remove FOLDER` takes one back. Only you can set this, from your own shell.
+
+### Changed
+
+- Agents: a delivered prompt's read command no longer needs your approval because of characters inside quotes. `grep -E 'a.*b'` or `grep -n "func (h"` runs like any other read; `$`, backquotes and backslashes inside double quotes still need it.
+
+
 ## [20261230070127] - 2026-12-30
 
 ### Fixed

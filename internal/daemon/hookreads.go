@@ -10,11 +10,57 @@ import (
 
 // An allowlisted verb is not sufficient: shell expansion can turn a read into
 // execution or a write before the hook sees the expanded arguments.
+//
+// Quoting is honoured the way the shell honours it, so a quoted search pattern is not refused for the characters a
+// search needs (`grep -E 'a.*b'`, `grep -n "func (h"`): inside single quotes nothing is special; inside double quotes
+// only `$`, a backquote and a backslash still are. A NUL or CR is refused anywhere, and an unbalanced quote is unsafe.
 func unsafeReadShell(cmd string) bool {
-	if strings.TrimSpace(cmd) == "" || strings.ContainsAny(cmd, "$`<>\\#()*?[]{}~\r\x00") {
+	if strings.TrimSpace(cmd) == "" || strings.ContainsAny(cmd, "\r\x00") {
 		return true
 	}
-	return strings.Contains(strings.ReplaceAll(cmd, "&&", ""), "&")
+	var quote rune
+	for _, r := range cmd {
+		switch {
+		case quote == '\'':
+			if r == '\'' {
+				quote = 0
+			}
+		case quote == '"':
+			switch r {
+			case '"':
+				quote = 0
+			case '$', '`', '\\':
+				return true
+			}
+		case r == '\'' || r == '"':
+			quote = r
+		case strings.ContainsRune("$`<>\\#()*?[]{}~", r):
+			return true
+		}
+	}
+	if quote != 0 {
+		return true
+	}
+	return strings.Contains(strings.ReplaceAll(unquoted(cmd), "&&", ""), "&")
+}
+
+// unquoted drops quoted spans (quotes included), leaving what the shell would read as operators.
+func unquoted(cmd string) string {
+	var b strings.Builder
+	var quote rune
+	for _, r := range cmd {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			}
+		case r == '\'' || r == '"':
+			quote = r
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // shellWords handles literal single/double quoted paths without evaluating
@@ -52,19 +98,25 @@ func shellWords(part string) ([]string, bool) {
 	return words, len(words) > 0
 }
 
-func readCommandInside(cwd, part string) bool {
+func readCommandInside(cwd string, readDirs []string, part string) bool {
 	words, ok := shellWords(part)
 	if !ok {
 		return false
 	}
 	verb := words[0]
 	args := words[1:]
+	// recursive: a search that reads every file under a folder stays inside the project; outside it (the owner's
+	// read folders) a delivered prompt may read named files and list folders, not sweep a tree for secrets.
+	recursive := false
 	paths := func(items []string) bool {
 		for _, path := range items {
 			if path == "-" { // stdin is not an outside file
 				continue
 			}
-			if path == "" || strings.HasPrefix(path, "-") || strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || !insideDir(cwd, path) {
+			if path == "" || strings.HasPrefix(path, "-") || strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") {
+				return false
+			}
+			if recursive && !insideDir(cwd, path) || !readableBy(cwd, readDirs, path) {
 				return false
 			}
 		}
@@ -125,6 +177,9 @@ func readCommandInside(cwd, part string) bool {
 			"-c": true, "-l": true, "-L": true, "-r": true, "-R": true, "-h": true, "-H": true, "-o": true, "-s": true, "-q": true}
 		patterns := 0
 		for len(args) > 0 && strings.HasPrefix(args[0], "-") && args[0] != "-" {
+			if !strings.HasPrefix(args[0], "--") && strings.ContainsAny(args[0][1:], "rR") && args[0] != "-e" {
+				recursive = true
+			}
 			switch {
 			case args[0] == "-e" && len(args) > 1:
 				patterns++
