@@ -41,6 +41,14 @@ var sensitiveDirs = map[string]bool{
 	"appdata": true, // Windows: app tokens and browser profiles
 }
 
+// secretStores: folders that are credential stores whoever named them; no grant opens one, above or below it. The
+// other sensitiveDirs (`secrets`, `credentials`, `appdata`) are judged only below a granted folder. The portal
+// mirrors this list.
+var secretStores = map[string]bool{".ssh": true, ".aws": true, ".gnupg": true, ".kube": true, ".docker": true,
+	".password-store": true, "gcloud": true, "keyrings": true, ".azure": true, ".terraform.d": true}
+
+func secretStoreDir(name string) bool { return secretStores[name] }
+
 // sensitiveFiles: file names that hold secrets wherever they are (best-effort, see sensitiveDirs).
 var sensitiveFiles = map[string]bool{
 	"shadow": true, "shadow-": true, "gshadow": true, "gshadow-": true, "sudoers": true, ".netrc": true,
@@ -212,6 +220,13 @@ func sensitivePathBelow(p, granted string) bool {
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		if refused(strings.ToLower(filepath.ToSlash(filepath.Join(filepath.Clean(home), "Library")))) {
+			return true
+		}
+	}
+	// A secret store (.ssh, .aws, .gnupg, gcloud, keyrings...) anywhere in the path, above or below the granted
+	// folder: no grant opens one (`Read ~/.ssh/` never reaches known_hosts or config).
+	for _, part := range strings.Split(trimmed, "/") {
+		if secretStoreDir(part) {
 			return true
 		}
 	}

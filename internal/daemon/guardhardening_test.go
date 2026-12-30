@@ -1252,3 +1252,55 @@ func TestReadPolicyProjectRelative(t *testing.T) {
 		}
 	}
 }
+
+// Round 17 follow-up: a secret store folder (.ssh, .aws, .gnupg, .kube, .docker, .password-store, gcloud, keyrings,
+// AppData, Share2Us's state) refuses whatever the grant, above or below it. The generic `secrets` and `credentials`
+// keep the below-only rule.
+func TestSecretStoreFoldersRefuseWhateverTheGrant(t *testing.T) {
+	for _, c := range []struct{ p, granted string }{
+		{"/home/u/.ssh/known_hosts", "/home/u/.ssh"},
+		{"/home/u/.ssh/sub/x", "/home/u/.ssh/sub"},
+		{"/home/u/.aws/config", "/home/u/.aws"},
+		{"/home/u/.gnupg/pubring.kbx", "/home/u/.gnupg"},
+		{"/home/u/.kube/config", "/home/u/.kube"},
+		{"/home/u/.docker/config.json", "/home/u/.docker"},
+		{"/home/u/.password-store/site.gpg", "/home/u/.password-store"},
+		{"/home/u/.config/gcloud/configurations/config_default", "/home/u/.config/gcloud"},
+		{"/home/u/.local/share/keyrings/x.txt", "/home/u/.local/share/keyrings"},
+		{"/home/u/.config/gcloud/x", "/home/u/.config"},
+		{"/home/u/.azure/msal_token_cache.json", "/home/u/.azure"},
+		{"/home/u/.terraform.d/plugins/x", "/home/u/.terraform.d"},
+	} {
+		if !sensitivePathBelow(c.p, c.granted) {
+			t.Errorf("sensitivePathBelow(%q, %q) = false: a secret store was opened by a grant", c.p, c.granted)
+		}
+	}
+	for _, c := range []struct{ p, granted string }{
+		{"/home/u/.config/nvim/init.lua", "/home/u/.config/nvim"},
+		{"/srv/secrets/proj/a.go", "/srv/secrets/proj"},
+		{"/srv/credentials/app/a.go", "/srv/credentials/app"},
+		{"/mnt/c/users/u/appdata/local/proj/a.go", "/mnt/c/users/u/appdata/local/proj"},
+	} {
+		if sensitivePathBelow(c.p, c.granted) {
+			t.Errorf("sensitivePathBelow(%q, %q) = true, want covered", c.p, c.granted)
+		}
+	}
+	if grantPrefixCovers(testAt, "Read", "Read /home/u/.ssh/", "Read /home/u/.ssh/known_hosts") {
+		t.Error("Read ~/.ssh/ covered known_hosts")
+	}
+	for _, p := range []string{"Read /home/u/.ssh/", "Read /home/u/.aws/", "Edit /home/u/.config/gcloud/", "Read /home/u/.kube/x/"} {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("BroadGrantPrefix(%q) granted a folder inside a secret store", p)
+		}
+	}
+	for _, d := range share2usStateDirs() {
+		if BroadGrantPrefix("Read "+filepath.ToSlash(d)+"/") == "" {
+			t.Errorf("BroadGrantPrefix granted the Share2Us state folder %s", d)
+		}
+	}
+	for _, p := range []string{"Edit /home/u/.config/nvim/", "Read /srv/secrets/proj/"} {
+		if why := BroadGrantPrefix(p); why != "" {
+			t.Errorf("BroadGrantPrefix(%q) = %q, want granted", p, why)
+		}
+	}
+}
