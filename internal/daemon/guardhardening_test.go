@@ -919,3 +919,36 @@ func TestGrantInsideRefusedSystemFolder(t *testing.T) {
 		}
 	}
 }
+
+// Review round 14: Claude's LS lists recursively, so outside the project it is a tree walk like Glob: refused even in
+// a read folder, and never covered by a folder grant.
+func TestLSOutsideTheProjectIsATreeWalk(t *testing.T) {
+	cfg := t.TempDir()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return cfg, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	project, outside := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(project, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteEnforcedReadPaths(project, []string{outside}); err != nil {
+		t.Fatal(err)
+	}
+	if deny, _ := HookDecision(project, "LS", map[string]any{"path": outside}, false); !deny {
+		t.Error("allowed LS of a read folder outside the project")
+	}
+	if deny, _ := HookDecision(project, "Read", map[string]any{"file_path": filepath.Join(outside, "a.txt")}, false); deny {
+		t.Error("the read folder did not apply to Read")
+	}
+	for _, p := range []string{"", project, filepath.Join(project, "src")} {
+		if deny, reason := HookDecision(project, "LS", map[string]any{"path": p}, false); deny {
+			t.Errorf("refused LS %q inside the project: %s", p, reason)
+		}
+	}
+	for _, p := range []string{"/etc", "/etc/ssh", "/etc/nginx/conf.d"} {
+		text := ActionText("LS", map[string]any{"path": p})
+		if grantPrefixCovers(testAt, "LS", "LS /etc/", text) {
+			t.Errorf("the folder grant LS /etc/ covered %q", text)
+		}
+	}
+}

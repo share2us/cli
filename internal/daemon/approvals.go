@@ -887,7 +887,8 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 	if tool != "Bash" {
 		pp, ok1 := strings.CutPrefix(pattern, tool+" ")
 		tp, ok2 := strings.CutPrefix(text, tool+" ")
-		// A whole-input action (a tool with neither a path nor a URL) is granted exactly, never by prefix.
+		// A whole-input action (a tool with neither a path nor a URL) is granted exactly, never by prefix: a Glob,
+		// Grep or LS action (wholeInputTools) is its JSON input, so a folder grant (`LS /etc/`) never covers one.
 		// A path-prefix grant covers any content under it: drop the edit's own content tag (only that exact
 		// suffix, only on a file edit) before comparing paths.
 		// A pattern that is itself a content-bound edit covers only that exact edit.
