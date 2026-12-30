@@ -19,3 +19,10 @@ func TestLeaseEndedEarlyNoteMatchesHub(t *testing.T) {
 		t.Fatalf("WithEndedEarlyNote = %q, typedReportForSender = %q", got, want)
 	}
 }
+
+// The lease machine caps a held report at the same size the hub caps a reported result.
+func TestLeaseReportCapMatchesHub(t *testing.T) {
+	if lease.MaxReportText != maxReportedResult {
+		t.Fatalf("lease.MaxReportText = %d, maxReportedResult = %d", lease.MaxReportText, maxReportedResult)
+	}
+}

@@ -42,6 +42,12 @@ func Save(path string, ls []Lease) error {
 		return err
 	}
 	tmpName := tmp.Name()
+	// The file holds report text: owner-only (CreateTemp already uses 0600; make it explicit).
+	if err := tmp.Chmod(0o600); err != nil && runtime.GOOS != "windows" {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		os.Remove(tmpName)

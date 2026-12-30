@@ -73,9 +73,11 @@ type Lease struct {
 	State         State     `json:"state"`
 	OwnedPromptID string    `json:"owned_prompt_id,omitempty"`
 	HasReport     bool      `json:"has_report,omitempty"`
-	Report        string    `json:"report,omitempty"` // raw report text; the caller scans it before sending
+	Report        string    `json:"report,omitempty"` // sender text, already scanned by the caller; capped at MaxReportText
 	Unverified    bool      `json:"unverified,omitempty"`
 	FinalSent     bool      `json:"final_sent,omitempty"`
+	FinalStatus   Status    `json:"final_status,omitempty"` // the final status sent (picks the late follow-up reason)
+	FinalReason   string    `json:"final_reason,omitempty"`
 	Reminded      bool      `json:"reminded,omitempty"`
 	Final         Final     `json:"final,omitempty"` // cancel/deadline kind
 	LateSent      bool      `json:"late_sent,omitempty"`
@@ -85,8 +87,9 @@ type Lease struct {
 	Seq           uint64    `json:"seq"`
 
 	// Runtime only (not persisted; a restore starts these from zero).
-	pasteSent     bool   // the task text was handed to the caller to paste (never twice)
-	pasteInFlight bool   // Paste emitted, PasteResult not yet seen: holds the window's paste lock
+	pasteSent     bool // the task text was handed to the caller to paste (never twice)
+	pasteInFlight bool // Paste emitted, PasteResult not yet seen: holds the window's paste lock, even once ended
+	pastedAt      time.Time
 	eligible      bool   // pasted into an idle window with no other open lease: may become owned
 	candidate     string // new prompt id seen before PasteResult confirmed the paste
 	turnEnded     bool   // reported, and a turn end was seen since with no new turn after it

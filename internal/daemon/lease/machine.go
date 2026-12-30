@@ -6,7 +6,12 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+// MaxReportText caps a held report. Same value as internal/daemon maxReportedResult (agentbridge.go); a test in
+// package daemon pins the two together.
+const MaxReportText = 4096
 
 // Default timings (design "Checks used by the table"; staleGuardAfter in internal/daemon/guardrelease.go).
 const (
@@ -17,14 +22,17 @@ const (
 
 // Reasons sent with statuses (design state table).
 const (
-	ReasonNotConfirmed  = "delivery not confirmed"
-	ReasonInterrupted   = "interrupted"
-	ReasonNoReport      = "the agent did not report a result; ask the owner"
-	ReasonWindowClosed  = "the window closed before the task reported"
-	ReasonReleased      = "released by the owner before it reported"
-	ReasonDeadline      = "stays read-only in that window until the task's turn ends"
-	ReasonLateCancelled = "arrived after the task was cancelled"
-	ReasonLateDeadline  = "arrived after the deadline"
+	ReasonNotConfirmed     = "delivery not confirmed"
+	ReasonInterrupted      = "interrupted"
+	ReasonNoReport         = "the agent did not report a result; ask the owner"
+	ReasonWindowClosed     = "the window closed before the task reported"
+	ReasonReleased         = "released by the owner before it reported"
+	ReasonDeadline         = "stays read-only in that window until the task's turn ends"
+	ReasonLateCancelled    = "arrived after the task was cancelled"
+	ReasonLateDeadline     = "arrived after the deadline"
+	ReasonLateFailed       = "arrived after the task was marked failed"
+	ReasonLateReleased     = "arrived after the task was released"
+	ReasonLateWindowClosed = "arrived after the window closed"
 )
 
 // Delivery is a request arriving for a window (rows 1, 2).
@@ -114,7 +122,7 @@ func (m *Manager) Open() []Lease {
 
 // Forget drops an ended lease (the caller prunes ended leases once a late follow-up can no longer matter).
 func (m *Manager) Forget(req string) {
-	if l, ok := m.leases[req]; ok && !l.open() {
+	if l, ok := m.leases[req]; ok && !l.open() && !l.pasteInFlight {
 		delete(m.leases, req)
 	}
 }
@@ -166,35 +174,55 @@ func (m *Manager) final(l *Lease, s SendStatus, effs []Effect) []Effect {
 		return effs
 	}
 	l.FinalSent = true
+	l.FinalStatus = s.Status
+	l.FinalReason = s.Reason
 	s.Request = l.Request
 	return append(effs, s)
 }
 
-// late sends a held report as the one late follow-up on an already final request.
+// lateAllowed: only a cancelled or failed final gets a late follow-up; a done final never does.
+func lateAllowed(l *Lease) bool {
+	return l.FinalSent && (l.FinalStatus == StatusCancelled || l.FinalStatus == StatusFailed)
+}
+
+// late sends a held report as the one late follow-up on an already final request, with a reason matching how
+// it went final.
 func (m *Manager) late(l *Lease, effs []Effect) []Effect {
-	if !l.HasReport || l.LateSent || !l.FinalSent {
+	if !l.HasReport || l.LateSent || !lateAllowed(l) {
 		return effs
 	}
 	l.LateSent = true
-	reason := ReasonLateCancelled
-	if l.Final == FinalDeadline {
+	var reason string
+	switch {
+	case l.FinalStatus == StatusCancelled:
+		reason = ReasonLateCancelled
+	case l.Final == FinalDeadline:
 		reason = ReasonLateDeadline
+	case l.FinalReason == ReasonReleased:
+		reason = ReasonLateReleased
+	case l.FinalReason == ReasonWindowClosed:
+		reason = ReasonLateWindowClosed
+	default:
+		reason = ReasonLateFailed
 	}
 	return append(effs, SendStatus{Request: l.Request, Status: StatusDone, Text: l.Report, Reason: reason, LateFollowUp: true})
 }
 
 func (m *Manager) end(l *Lease, effs []Effect) []Effect {
-	l.State = Ended
-	l.pasteInFlight = false
+	l.State = Ended // a paste still in flight keeps the window's paste lock until its PasteResult
 	effs = m.syncGuard(l.Window, effs)
 	return m.pump(l.Window, effs)
 }
 
 // endReported ends a reported lease with its report; note says it ended some other way than its own turn end.
-// A reported lease is never final yet, except one cancelled after it reported (row 38), which still gets the
-// report as its one final status.
+// A reported lease cancelled after it reported (row 38, owner 2026-12-30) already got "cancelled": its report goes
+// out as the late follow-up instead.
 func (m *Manager) endReported(l *Lease, note bool, effs []Effect) []Effect {
-	effs = m.final(l, SendStatus{Status: StatusDone, Text: l.Report, Note: note}, effs)
+	if l.FinalSent {
+		effs = m.late(l, effs)
+	} else {
+		effs = m.final(l, SendStatus{Status: StatusDone, Text: l.Report, Note: note}, effs)
+	}
 	return m.end(l, effs)
 }
 
@@ -222,12 +250,10 @@ func (m *Manager) endEarly(l *Lease, reason string, effs []Effect) []Effect {
 // skips the dialog). A lease is pasted at most once.
 func (m *Manager) pump(win string, effs []Effect) []Effect {
 	w := m.win(win)
-	open := m.inWindow(win)
-	for _, l := range open {
-		if l.pasteInFlight {
-			return effs
-		}
+	if m.pasteLocked(win) {
+		return effs
 	}
+	open := m.inWindow(win)
 	for _, l := range open {
 		if l.State != Pending || l.pasteSent {
 			continue
@@ -237,12 +263,24 @@ func (m *Manager) pump(win string, effs []Effect) []Effect {
 		}
 		l.pasteSent = true
 		l.pasteInFlight = true
+		l.pastedAt = m.now()
 		// Owned is possible only for a paste into an idle window: no turn running and no other open lease.
 		l.eligible = w.turn == "" && !w.busy && len(open) == 1
 		w.lastActivity = m.now()
 		return append(effs, Paste{Request: l.Request, Window: win})
 	}
 	return effs
+}
+
+// pasteLocked: a paste is running in the window. Ended leases count: the lock is held until that lease's
+// PasteResult, so the next lease is never pasted into the middle of a running paste.
+func (m *Manager) pasteLocked(win string) bool {
+	for _, l := range m.leases {
+		if l.Window == win && l.pasteInFlight {
+			return true
+		}
+	}
+	return false
 }
 
 // turnStarted records a new turn in the window (UserPromptSubmit with a new id, or an unannounced id seen on
@@ -357,12 +395,19 @@ func (m *Manager) PreToolUse(win, id string) []Effect {
 	return nil
 }
 
-// Report: rows 9 to 11. The text is held until the lease ends (owner 2026-12-30).
+// Report: rows 9 to 11. The text is held until the lease ends (owner 2026-12-30). text is the sender text the
+// caller has ALREADY secret-scanned (the machine and the lease file never see the raw report); it is stored capped
+// at MaxReportText on a rune boundary.
 func (m *Manager) Report(req, text string) []Effect {
 	l, ok := m.leases[req]
 	if !ok {
 		return nil
 	}
+	text = capText(text, MaxReportText)
+	w := m.win(l.Window)
+	// The report's own turn already ended: its own Stop came (row 13 pending), or no turn runs and a Stop was
+	// seen since the paste. Then the next quiet ends it as done without the ended-early note.
+	ended := l.ownStopped || (w.turn == "" && !w.lastStop.IsZero() && !w.lastStop.Before(l.pastedAt))
 	m.touch(l.Window)
 	switch l.State {
 	case Pending, Typed, Owned, Interrupted, Reminded:
@@ -370,18 +415,16 @@ func (m *Manager) Report(req, text string) []Effect {
 		l.HasReport = true
 		l.Report = text
 		l.ownStopped = false
-		l.turnEnded = false
-		l.pasteInFlight = false
-		effs := m.pump(l.Window, nil)
-		return effs
+		l.turnEnded = ended
+		return nil
 	case Lingering:
 		if !l.HasReport {
 			l.HasReport = true
 			l.Report = text
 		}
 	case Ended:
-		// Ended without a report after going final: the report is still the one late follow-up.
-		if !l.HasReport && l.Final != FinalNone {
+		// Ended without a report after a cancelled or failed final: the report is the one late follow-up.
+		if !l.HasReport && lateAllowed(l) {
 			l.HasReport = true
 			l.Report = text
 			return m.late(l, nil)
@@ -465,10 +508,8 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 	if folded || w.dialog || w.turn != "" || m.now().Sub(w.lastActivity) < m.IdleAfter {
 		return nil
 	}
-	for _, l := range m.inWindow(win) {
-		if l.pasteInFlight {
-			return nil
-		}
+	if m.pasteLocked(win) {
+		return nil
 	}
 	var effs []Effect
 	reminded := false
@@ -529,9 +570,15 @@ func (m *Manager) Interrupt(win, id string) []Effect {
 		switch l.State {
 		case Reported:
 			effs = m.endReported(l, true, effs)
-		case Typed, Owned, Reminded:
+		case Owned:
+			if l.ownStopped {
+				effs = m.quietLease(l, effs) // its own turn already ended: settle as row 13
+				continue
+			}
 			l.State = Interrupted
-			l.ownStopped = false
+			effs = append(effs, SendStatus{Request: l.Request, Status: StatusWaiting, Reason: ReasonInterrupted})
+		case Typed, Reminded:
+			l.State = Interrupted
 			effs = append(effs, SendStatus{Request: l.Request, Status: StatusWaiting, Reason: ReasonInterrupted})
 		case Lingering:
 			if id != "" && l.OwnedPromptID == id {
@@ -555,6 +602,11 @@ func (m *Manager) ProcessGone(win string) []Effect {
 	var effs []Effect
 	for _, l := range m.inWindow(win) {
 		effs = m.endEarly(l, ReasonWindowClosed, effs)
+	}
+	for _, l := range m.leases {
+		if l.Window == win {
+			l.pasteInFlight = false // the window is gone; no paste can still be landing in it
+		}
 	}
 	delete(m.windows, win)
 	return effs
@@ -612,7 +664,9 @@ func (m *Manager) Cancel(req string) []Effect {
 		}
 		return effs // row 37
 	case Reported:
-		return nil // row 38: done with the report when the lease ends
+		// Row 38, owner 2026-12-30: cancelled now (the request is final on the server); the held report goes out
+		// as the late follow-up when the lease ends.
+		return m.final(l, cancelled, nil)
 	}
 	return nil
 }
@@ -646,7 +700,7 @@ func (m *Manager) Stale() []Effect {
 			continue
 		}
 		switch l.State {
-		case Typed, Interrupted, Lingering, Reminded:
+		case Typed, Owned, Interrupted, Reported, Lingering, Reminded: // owner 2026-12-30: owned and reported too
 			l.ReleaseAsked = true
 			effs = append(effs, AskRelease{Request: l.Request, Window: l.Window})
 		}
@@ -693,4 +747,16 @@ func (m *Manager) Restore(ls []Lease, alive func(Lease) bool) []Effect {
 		}
 	}
 	return effs
+}
+
+// capText cuts s to at most n bytes on a rune boundary.
+func capText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

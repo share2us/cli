@@ -340,13 +340,17 @@ func TestLease_StateTable(t *testing.T) {
 		},
 			event: func(h *harness) []Effect { return h.do(h.m.Cancel("R")) },
 			state: Lingering, status: StatusCancelled, guard: true, check: noEsc},
+		// Owner 2026-12-30: cancelled at once; the held report is the late follow-up when the lease ends.
 		row{row: 38, name: "cancel, reported", setup: setupFor[Reported],
 			event: func(h *harness) []Effect { return h.do(h.m.Cancel("R")) },
-			state: Reported, guard: true,
+			state: Reported, status: StatusCancelled, guard: true,
 			check: func(t *testing.T, h *harness, _ []Effect) {
 				effs := stopQuiet("P0")(h)
 				h.wantState("R", Ended)
-				wantOneFinal(t, effs, "R", StatusDone, false)
+				wantNoFinal(t, effs, "R")
+				if len(latesFor(effs, "R")) != 1 {
+					t.Fatalf("no late follow-up: %+v", effs)
+				}
 			}},
 		row{row: 39, name: "deadline, reported", setup: setupFor[Reported],
 			event: func(h *harness) []Effect { return h.do(h.m.Deadline("R")) },
@@ -364,7 +368,8 @@ func TestLease_StateTable(t *testing.T) {
 			event: func(h *harness) []Effect { return h.do(h.m.Deadline("R")) },
 			state: Lingering, status: StatusFailed, reason: "stays read-only in that window until the task's turn ends", guard: true})
 	}
-	for _, from := range []State{Typed, Interrupted, Lingering, Reminded} {
+	// Owner 2026-12-30: owned and reported leases get the release ask too.
+	for _, from := range []State{Typed, Owned, Interrupted, Reported, Lingering, Reminded} {
 		rows = append(rows, row{row: 41, name: "stale, " + string(from), setup: setupFor[from],
 			event: func(h *harness) []Effect {
 				h.adv(11 * time.Minute)
