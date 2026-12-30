@@ -121,10 +121,9 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 			path = cwd
 		}
 		// Grep searches a whole folder: outside the project it may name a file only (see readCommandInside).
-		globPat, _ := input["pattern"].(string)
-		// `**` walks every depth even without a slash.
-		searchesTree := !insideDir(cwd, path) && (tool == "Grep" && isDirectory(path) ||
-			tool == "Glob" && (strings.ContainsAny(globPat, "/\\") || strings.Contains(globPat, "**")))
+		// Claude's Glob runs ripgrep --files --glob, where even a pattern without a slash (`*.conf`, `*`) matches at
+		// every depth: outside the project any Glob walks the whole folder, so it is refused there.
+		searchesTree := !insideDir(cwd, path) && (tool == "Grep" && isDirectory(path) || tool == "Glob")
 		if strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") || searchesTree || !readableBy(cwd, readDirsFor(cwd, forceRestricted), path) {
 			return true, "Share2Us: delivered prompts may read only inside this project (" + cwd + ") and the folders its owner allowed (s2u agent policy reads)."
 		}

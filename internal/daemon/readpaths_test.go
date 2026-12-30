@@ -248,8 +248,15 @@ func TestReadFoldersInDeliveredPrompts(t *testing.T) {
 			t.Errorf("allowed a Glob %q reaching into folders outside the project", pat)
 		}
 	}
-	if deny, _ := HookDecision(project, "Glob", map[string]any{"path": outside, "pattern": "*.conf"}, false); deny {
-		t.Error("refused a one-level Glob in an allowed folder")
+	// Claude's Glob runs ripgrep --files --glob, where a pattern without a slash (`*.conf`, `*`) matches at any depth:
+	// outside the project every Glob is a tree walk.
+	for _, pat := range []string{"*.conf", "*", "app.conf"} {
+		if deny, _ := HookDecision(project, "Glob", map[string]any{"path": outside, "pattern": pat}, false); !deny {
+			t.Errorf("allowed Glob %q in a read folder outside the project", pat)
+		}
+	}
+	if deny, _ := HookDecision(project, "Glob", map[string]any{"path": project, "pattern": "*.go"}, false); deny {
+		t.Error("refused a Glob inside the project")
 	}
 	// From a subfolder of the bound project (the session cd'ed), the owner's read folders still apply; a separate,
 	// unbound repo below another folder never inherits them.
