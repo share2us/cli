@@ -204,7 +204,11 @@ func TestBeginTypedGuardReplacesALeftover(t *testing.T) {
 
 // A config dir with glob characters in its path must not hide the markers (the guard would fail open).
 func TestTypedGuardsFoundUnderAGlobLikeConfigDir(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "[work]*?")
+	name := "[work]*?"
+	if runtime.GOOS == "windows" {
+		name = "[work]" // `*` and `?` are not allowed in Windows names; brackets still are a glob class
+	}
+	dir := filepath.Join(t.TempDir(), name)
 	old := userConfigDir
 	userConfigDir = func() (string, error) { return dir, nil }
 	t.Cleanup(func() { userConfigDir = old })
