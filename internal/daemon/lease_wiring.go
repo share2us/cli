@@ -547,49 +547,54 @@ func (t *typedLeases) lease(req string) (lease.Lease, bool) {
 }
 
 // turnOwner names the typed request whose task owns the session's running turn, for what that turn asks its owner
-// (an approval, a consent, a suggested command): the sender label, the "waiting on approval" status and the
-// continuation after a late approval all follow it. With the hook's prompt id, it is the open lease that proved that
-// turn its own (OwnedPromptID); without one, the lease that owns its window's running turn. When no open lease in the
-// session has proven a turn at all, the session's sole open typed lease (its text typed, still unfinished) is taken.
-// "" when none: the owner's own turn, or one no lease can be tied to.
+// (an approval, a consent, a suggested command, a refused tool use): the sender label, the "waiting on approval"
+// status and the continuation after a late approval all follow it.
+//
+// With the hook's prompt id, only a turn provably the task's counts: the open lease that owns it (OwnedPromptID) or
+// whose task began in it (BegunPromptID, a task queued in a busy window). Any other turn is "" (the owner's own, never
+// credited to a remote task). Without a prompt id (a command run inside the session), it is the lease whose owned or
+// begun turn is its window's running one; failing that, the session's only lease that is owned or begun. "" when
+// none.
 func (t *typedLeases) turnOwner(session, promptID string) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
-	var typed []string
-	proven, running := false, ""
-	runningN := 0
+	var running, proven []string
 	for _, l := range t.m.Open() {
 		if l.Session != session || l.Detached || !t.holdsWindowLocked(l, now) {
 			continue
 		}
-		if l.OwnedPromptID != "" {
-			proven = true
-			if promptID != "" && l.OwnedPromptID == promptID {
+		if promptID != "" {
+			if provesTurn(l, promptID) {
 				return l.Request
 			}
-			if promptID == "" && t.m.Turn(l.Window) == l.OwnedPromptID {
-				running = l.Request
-				runningN++
-			}
+			continue
 		}
-		switch l.State {
-		case lease.Typed, lease.Owned, lease.Interrupted, lease.Reminded, lease.Reported:
-			typed = append(typed, l.Request)
+		if l.OwnedPromptID == "" && !l.Begun {
+			continue
+		}
+		proven = append(proven, l.Request)
+		if turn := t.m.Turn(l.Window); turn != "" && provesTurn(l, turn) {
+			running = append(running, l.Request)
 		}
 	}
-	if runningN == 1 {
-		return running
-	}
-	if !proven && len(typed) == 1 {
-		return typed[0]
+	switch {
+	case len(running) == 1:
+		return running[0]
+	case len(running) == 0 && len(proven) == 1:
+		return proven[0]
 	}
 	return ""
 }
 
-// recordDenied notes a tool use the guard refused, said to its sender, against the lease that owns the running turn
-// (its proven prompt id), and no other: a refusal in the owner's own turn, or in a turn no lease owns, never reaches
-// a remote sender.
+// provesTurn: the turn with prompt id id is provably l's task (owned by it, or the one its queued task began in).
+func provesTurn(l lease.Lease, id string) bool {
+	return id != "" && (l.OwnedPromptID == id || (l.Begun && l.BegunPromptID == id))
+}
+
+// recordDenied notes a tool use the guard refused, said to its sender, against the lease whose task provably owns the
+// turn (provesTurn: owned, or begun in it), and no other: a refusal in the owner's own turn, or in a turn no lease
+// owns, never reaches a remote sender.
 func (t *typedLeases) recordDenied(win, promptID, what, approval string) {
 	if promptID == "" {
 		return
@@ -597,7 +602,7 @@ func (t *typedLeases) recordDenied(win, promptID, what, approval string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, l := range t.m.Open() {
-		if l.Window != win || l.OwnedPromptID != promptID {
+		if l.Window != win || !provesTurn(l, promptID) {
 			continue
 		}
 		if approval != "" {
@@ -1790,8 +1795,13 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 		if enter == lease.EnterNo && pasteSent { // unknown (a paste a crash cut off): nothing is claimed
 			t.rt.notify("Share2Us", "A prompt in your "+hop.Tool+" input was cancelled by its sender and was NOT submitted. You can clear it.")
 		}
-		if runningDue && d != nil {
+		switch {
+		case runningDue && d != nil:
 			t.cancelQueued(ctx, s, d, hop.Tool)
+		case enter == lease.EnterYes && pasteSent && !s.Begun && !s.Owned:
+			// Submitted, and whether its turn began is not known (a restart lost the queue's watch, or no hook told):
+			// it may be running. No Esc (no turn is provably its own); the owner decides.
+			t.rt.notify("Share2Us", "A prompt submitted to your "+hop.Tool+" window was cancelled by its sender, but it may already be running there. Stop it yourself if it should not finish.")
 		}
 	case s.Status == lease.StatusWaiting && s.Reason == lease.ReasonTurnStarted:
 		if !runningDue {

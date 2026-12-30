@@ -116,7 +116,11 @@ type Lease struct {
 	// Entered: whether Enter was pressed on the task (MarkEntered). Project: the project the window's session was
 	// bound to when the task was delivered (a late follow-up from a resumed process must come from the same one).
 	Entered EnterState `json:"entered,omitempty"`
-	Project string     `json:"project,omitempty"`
+	// Begun: a turn that carried the typed (not owned) task started, under BegunPromptID ("" when the hook had no id):
+	// its task runs (ReasonTurnStarted was sent once). Persisted, so a restart still knows it ran.
+	Begun         bool   `json:"begun,omitempty"`
+	BegunPromptID string `json:"begun_prompt_id,omitempty"`
+	Project       string `json:"project,omitempty"`
 	// Deadline: when the request's hold ends (from its CreatedAt), persisted so a restart keeps it.
 	Deadline time.Time `json:"deadline,omitempty"`
 	Opened   time.Time `json:"opened"`
@@ -124,18 +128,19 @@ type Lease struct {
 	Seq      uint64    `json:"seq"`
 
 	// Runtime only (not persisted; a restore starts these from zero).
-	pastedAt    time.Time // when the Paste was emitted, then when the caller started it (PasteStarted)
-	started     bool      // the caller started the in-flight paste: PasteTimeout runs from pastedAt only then
-	eligible    bool      // pasted into an idle window with no other open lease: may become owned
-	candidate   string    // new prompt id seen before PasteResult confirmed the paste
-	candStopped bool      // the candidate's Stop also came before PasteResult (applied when it becomes owned)
-	candCut     bool      // an Interrupt cut the candidate's turn before PasteResult: the confirmed paste is interrupted
-	candLastMsg string    // runtime only on purpose: a restored in-flight paste becomes typed + unverified, never owned
-	turnEnded   bool      // reported, and a turn end was seen since with no new turn after it
-	force       bool      // Force send: skip the dialog wait
-	notBefore   time.Time // a paste the caller could not start (PasteSkipped) is not pumped again before this
-	begun       bool      // a turn carrying its task started (ReasonTurnStarted sent once)
-	begunEarly  bool      // that turn started while its paste was still in flight (told at a confirming PasteResult)
+	pastedAt      time.Time // when the Paste was emitted, then when the caller started it (PasteStarted)
+	started       bool      // the caller started the in-flight paste: PasteTimeout runs from pastedAt only then
+	eligible      bool      // pasted into an idle window with no other open lease: may become owned
+	candidate     string    // new prompt id seen before PasteResult confirmed the paste
+	candStopped   bool      // the candidate's Stop also came before PasteResult (applied when it becomes owned)
+	candCut       bool      // an Interrupt cut the candidate's turn before PasteResult: the confirmed paste is interrupted
+	candLastMsg   string    // runtime only on purpose: a restored in-flight paste becomes typed + unverified, never owned
+	turnEnded     bool      // reported, and a turn end was seen since with no new turn after it
+	force         bool      // Force send: skip the dialog wait
+	notBefore     time.Time // a paste the caller could not start (PasteSkipped) is not pumped again before this
+	begunEarly    bool      // a turn carrying its task started while its paste was still in flight (told at PasteResult)
+	begunEarlyID  string    // that turn's prompt id
+	endAfterEnter bool      // a turn ended in the window after its Enter (the turn running then is over)
 }
 
 // open reports whether the lease still holds its window's guard.
@@ -163,6 +168,8 @@ type SendStatus struct {
 	Session, Window     string
 	PasteSent, Reminded bool
 	Entered             EnterState
+	// Begun: a turn carrying the task was seen to start (Lease.Begun). Owned: the lease proved a turn its own.
+	Begun, Owned bool
 }
 
 // Paste types the delivered task into the window (Enter included). Emitted at most once per request, except after

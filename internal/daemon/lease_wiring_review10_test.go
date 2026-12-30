@@ -78,12 +78,14 @@ func TestLeaseReview10_ApprovalIsFiledForTheTypedTaskThatOwnsTheTurn(t *testing.
 	}
 }
 
-// 1b. A consent request from inside a typed task's turn (no prompt id: the window's sole open typed lease, none of
-// them owned) is filed for that request.
+// 1b. A consent request from inside a typed task's turn (no prompt id: the queued task whose turn began, never owned)
+// is filed for that request.
 func TestLeaseReview10_ConsentIsFiledForTheTypedTask(t *testing.T) {
 	r := newLeaseRig(t)
 	r.busy(true)
 	r.deliver("req-a") // queued behind a running turn: never owned
+	r.stop("p0", "")
+	r.ups("p9", taskPrompt("req-a")) // its turn begins (round 12: only a begun or owned task is credited)
 	f := &consentFake{}
 	r.rt.setApprovalBridge(f, nil, keyedDeps())
 	resp, ok := r.rt.approvalControl(daemonctl.Request{Op: "consent-request", Args: map[string]string{

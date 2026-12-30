@@ -294,6 +294,7 @@ func stamp(l *Lease, s SendStatus) SendStatus {
 	s.Session, s.Window = l.Session, l.Window
 	s.PasteSent, s.Reminded = l.PasteSent, l.Reminded
 	s.Entered = l.Entered
+	s.Begun, s.Owned = l.Begun, l.OwnedPromptID != ""
 	return s
 }
 
@@ -597,11 +598,10 @@ func (m *Manager) PasteResult(req string, ok bool) []Effect {
 				l.LastMessage = l.candLastMsg
 			}
 		}
-		if ok && l.begunEarly && !l.begun && l.State == Typed {
-			l.begun = true // its turn started before the paste was confirmed
-			effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonTurnStarted}))
+		if ok && l.begunEarly && l.State == Typed {
+			effs = m.begin(l, l.begunEarlyID, effs) // its turn started before the paste was confirmed
 		}
-		l.begunEarly = false
+		l.begunEarly, l.begunEarlyID = false, ""
 	}
 	return m.pump(l.Window, effs)
 }
@@ -615,14 +615,18 @@ func (m *Manager) PasteResult(req string, ok bool) []Effect {
 func (m *Manager) UserPromptSubmit(win, id, prompt string, running bool) []Effect {
 	w := m.win(win)
 	m.touch(win)
+	// The hooks that start no new turn here (no id, text joining the running turn, a late hook of an older turn) still
+	// show a typed task's text running: it begins, whichever turn it joined.
+	early := id == "" || running || (w.turn != "" && id == w.turn) || w.seen[id]
+	effs := m.beginCarried(win, id, prompt, early)
 	if id == "" {
-		return nil // no prompt id: it can neither start a provable turn nor bind an owned lease
+		return effs // no prompt id: it can neither start a provable turn nor bind an owned lease
 	}
 	if running || (w.turn != "" && id == w.turn) {
-		return nil // row 6: text joined the running turn; not provable whose
+		return effs // row 6: text joined the running turn; not provable whose
 	}
 	if id != "" && w.seen[id] {
-		return nil // a late hook of an older turn: it must not restart that turn
+		return effs // a late hook of an older turn: it must not restart that turn
 	}
 	// Eligibility is spent on the first new turn after the paste, whether it carries the request id or not
 	// (review round 8): a later prompt with the id, such as the reminder, must never make the lease owned.
@@ -645,23 +649,56 @@ func (m *Manager) UserPromptSubmit(win, id, prompt string, running bool) []Effec
 			l.candidate = id // bound if PasteResult confirms the paste
 		}
 	}
-	// A new turn whose prompt carries a typed (not owned) lease's task started that task: a task queued behind a
-	// running turn can never be owned, so this is the only sign that it runs. Said once, so the caller can claim
-	// "running" for a task it queued. (An owned lease's task was typed into an idle window: claimed before Enter.)
+	return append(effs, m.beginCarried(win, id, prompt, true)...) // the leases not owned just now (still typed) begin
+}
+
+// beginCarried: a prompt carrying a typed (not owned) lease's task started that task. A task queued behind a running
+// turn can never be owned, so this is the sign that it runs; said once (ReasonTurnStarted), so the caller can claim
+// "running" for a task it queued. An eligible lease is left out unless all is set: it may become owned by this very
+// prompt (its "running" was claimed before Enter).
+func (m *Manager) beginCarried(win, id, prompt string, all bool) []Effect {
 	var effs []Effect
 	for _, l := range m.inWindow(win) {
-		if l.begun || l.Reminded || !strings.Contains(prompt, l.Request) {
+		if l.Begun || l.Reminded || !strings.Contains(prompt, l.Request) || (l.eligible && !all) {
 			continue
 		}
 		switch {
 		case l.State == Pending && l.PasteInFlight:
-			l.begunEarly = true // told when PasteResult confirms the paste
+			l.begunEarly, l.begunEarlyID = true, id // told when PasteResult confirms the paste
 		case l.PasteSent && !l.PasteInFlight && l.State == Typed:
-			l.begun = true
-			effs = append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonTurnStarted}))
+			effs = m.begin(l, id, effs)
 		}
 	}
 	return effs
+}
+
+// begin marks a typed lease's task as running under the turn id (once).
+func (m *Manager) begin(l *Lease, id string, effs []Effect) []Effect {
+	if l.Begun {
+		return effs
+	}
+	l.Begun, l.BegunPromptID = true, id
+	return append(effs, stamp(l, SendStatus{Status: StatusWaiting, Reason: ReasonTurnStarted}))
+}
+
+// beginUnannounced: a turn no UserPromptSubmit announced (a queued or merged prompt runs under a new id) started, or
+// ended, after a typed lease's queued Enter. Its prompt is not seen, but a task queued in a busy window runs in the
+// first turn after the one that was running at its Enter. So an entered typed lease not yet begun begins under it once
+// a turn end has been seen since its Enter (endAfterEnter): the turn running at the Enter (whose start this daemon may
+// never have seen) is over, and this one is new.
+func (m *Manager) beginUnannounced(win, id string) []Effect {
+	var effs []Effect
+	for _, l := range m.inWindow(win) {
+		if queuedEntered(l) && !l.Begun && l.endAfterEnter {
+			effs = m.begin(l, id, effs)
+		}
+	}
+	return effs
+}
+
+// queuedEntered: a typed (not owned) lease whose task Enter submitted.
+func queuedEntered(l *Lease) bool {
+	return l.State == Typed && !l.Reminded && l.PasteSent && !l.PasteInFlight && l.Entered == EnterYes
 }
 
 // PreToolUse: row 7, and row 8 when it shows a prompt id no UserPromptSubmit announced.
@@ -670,6 +707,7 @@ func (m *Manager) PreToolUse(win, id string) []Effect {
 	m.touch(win)
 	if id != "" && id != w.turn && !w.seen[id] { // a seen id that is not running is a late hook of an older turn
 		m.turnStarted(win, id)
+		return m.beginUnannounced(win, id)
 	}
 	return nil
 }
@@ -730,12 +768,22 @@ func (m *Manager) Stop(win, id, lastMessage string) []Effect {
 	// ends only a lease that owns that id. A Stop with an id never seen is the running turn's end (a queued or
 	// merged turn runs under an id no hook announced, live check 2026-12-30).
 	older := id != "" && w.turn != "" && id != w.turn && w.seen[id]
+	var effs []Effect
+	if id != "" && !w.seen[id] {
+		effs = m.beginUnannounced(win, id) // a turn no hook announced ran, and ended
+	}
+	if !older {
+		for _, l := range m.inWindow(win) {
+			if queuedEntered(l) {
+				l.endAfterEnter = true // the turn running at its Enter (or a later one) is over
+			}
+		}
+	}
 	if !older {
 		w.turn = ""
 		w.lastStop = m.now()
 	}
 	m.markSeen(w, id)
-	var effs []Effect
 	for _, l := range m.inWindow(win) {
 		own := id != "" && l.OwnedPromptID == id
 		if older && !own {
