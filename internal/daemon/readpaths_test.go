@@ -69,6 +69,8 @@ func TestSensitiveReadPath(t *testing.T) {
 		"/etc/postfix/sasl_passwd.db": true, "/var/lib/samba/private/secrets.tdb": true, "/etc/openvpn/client.conf": true,
 		"/var/lib/jenkins/.config/gh/hosts.yml": true, "/var/lib/jenkins/.bash_history": true, "/srv/app/.git/config": true,
 		"/opt/svc/.cache/x": true, "/var/lib/jenkins/jobs/x/log": false, "/etc/postfix/main.cf": false,
+		// review round 6
+		"/etc/master.passwd": true, "/etc/spwd.db": true, "/private/etc/pwd.db": true, "/etc/passwd": false,
 		// review round 5
 		"/mnt/c/Users/alice/AppData/Roaming/x.json": true, "/srv/win/appdata/local/x": true,
 	} {

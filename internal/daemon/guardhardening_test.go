@@ -111,7 +111,8 @@ func TestGrantPrefixCoversOnlyWhatItNames(t *testing.T) {
 		{"Edit", "Edit /proj", "Edit /project2/a.go", false},
 		{"Edit", "Edit /proj", "Edit /proj/../etc/x", false},
 		{"WebFetch", "WebFetch", "WebFetch", true},
-		{"Bash", "./scripts/", "./scripts/deploy.sh", true},
+		{"Bash", "./scripts/", "./scripts/deploy.sh", false}, // a folder grant would run any script the agent writes there
+		{"Bash", "./scripts/", "./scripts/", true},
 		{"Edit", `Edit C:\proj`, `Edit C:\proj\a.go`, true},
 		{"Edit", `Edit C:\proj`, `Edit C:\proj\..\x`, false},
 		// a grant already on file for a broad program covers only that exact text
@@ -139,7 +140,7 @@ func TestBroadGrantPrefixIsRefused(t *testing.T) {
 			t.Errorf("BroadGrantPrefix(%q) allowed a prefix that names no program", p)
 		}
 	}
-	for _, p := range []string{"/usr/bin/ls ", "FOO=1 make test", "./scripts/check.sh "} {
+	for _, p := range []string{"FOO=1 make test"} {
 		if why := BroadGrantPrefix(p); why != "" {
 			t.Errorf("BroadGrantPrefix(%q) = %q, want allowed", p, why)
 		}
@@ -314,8 +315,8 @@ func TestBroadGrantPrefixRefusesDotDotFolders(t *testing.T) {
 			t.Errorf("BroadGrantPrefix(%q) allowed a folder that leaves the project", p)
 		}
 	}
-	if why := BroadGrantPrefix("./scripts/"); why != "" {
-		t.Errorf("./scripts/ refused: %s", why)
+	if BroadGrantPrefix("./scripts/") == "" {
+		t.Error("./scripts/ allowed: the agent can write a script there and run it")
 	}
 }
 
@@ -383,6 +384,61 @@ func TestGitClusteredConfigOption(t *testing.T) {
 		{"git clone ", "git clone --co core.sshCommand=/tmp/x repo", false},
 		{"git clone ", "git clone -q --depth 1 repo", true},
 		{"git log ", "git log -nc 3", true}, // log's -c is a diff format, not config
+	}
+	for _, c := range cases {
+		if got := grantPrefixCovers("Bash", c.pattern, c.text); got != c.want {
+			t.Errorf("%q covers %q = %v, want %v", c.pattern, c.text, got, c.want)
+		}
+	}
+}
+
+// Review round 6.
+func TestGrantPrefixRoundSix(t *testing.T) {
+	// 1. quotes and backslashes in a prefix are not removed by a word split: exact only.
+	// 6. a folder, or a program named by a path (a script the agent can rewrite), is exact only.
+	for _, p := range []string{`'/usr/bin'/`, `"/usr"/bin/`, `FOO="a b" /usr/bin/`, `"bash" `, `ba\sh `, `'git' log `,
+		"./scripts/", "scripts/", "./run.sh ", "./run.sh", "/usr/bin/ls ", "bin/tool ", "FOO=1 ./run.sh ", `.\run.ps1 `} {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("BroadGrantPrefix(%q) allowed", p)
+		}
+	}
+	for _, p := range []string{"ls ", "go test ", "bash scripts/deploy.sh", "FOO=1 make test", "git log "} {
+		if why := BroadGrantPrefix(p); why != "" {
+			t.Errorf("BroadGrantPrefix(%q) refused: %s", p, why)
+		}
+	}
+	cases := []struct {
+		pattern, text string
+		want          bool
+	}{
+		{"./run.sh ", "./run.sh --evil", false},
+		{"./run.sh ", "./run.sh ", true},
+		{`"bash" `, `"bash" -c id`, false},
+		// 2. the shell joins the pattern's last word and the first word after it
+		{"git -C ./", "git -C ./repo clone -qc core.sshCommand=/tmp/x repo", false},
+		{"git -C ./", "git -C ./repo grep -n foo", true},
+		{"sort -", "sort -o /tmp/x in", false},
+		// 3. curl, wget and git archive options that write files or read a config
+		{"curl https://example.com/x ", "curl https://example.com/x -o /tmp/y", false},
+		{"curl https://example.com/x ", "curl https://example.com/x -sLo /tmp/y", false},
+		{"curl https://example.com/x ", "curl https://example.com/x -O", false},
+		{"curl https://example.com/x ", "curl https://example.com/x -K /tmp/cfg", false},
+		{"curl https://example.com/x ", "curl https://example.com/x --config /tmp/cfg", false},
+		{"curl https://example.com/x ", "curl https://example.com/x --output=/tmp/y", false},
+		{"curl https://example.com/x ", "curl https://example.com/x --remote-name", false},
+		{"curl https://example.com/x ", "curl https://example.com/x -sSL", true},
+		{"wget https://example.com/x ", "wget https://example.com/x -O /tmp/y", false},
+		{"wget https://example.com/x ", "wget https://example.com/x -qO/tmp/y", false},
+		{"wget https://example.com/x ", "wget https://example.com/x -o log", false},
+		{"wget https://example.com/x ", "wget https://example.com/x -P /tmp", false},
+		{"wget https://example.com/x ", "wget https://example.com/x -a log", false},
+		{"wget https://example.com/x ", "wget https://example.com/x --output-document=/tmp/y", false},
+		{"wget https://example.com/x ", "wget https://example.com/x --directory-prefix /tmp", false},
+		{"wget https://example.com/x ", "wget https://example.com/x --append-output=log", false},
+		{"wget https://example.com/x ", "wget https://example.com/x -q", true},
+		{"git archive ", "git archive -o /tmp/x.tar HEAD", false},
+		{"git archive ", "git archive -vo/tmp/x.tar HEAD", false},
+		{"git archive ", "git archive --format=tar HEAD", true},
 	}
 	for _, c := range cases {
 		if got := grantPrefixCovers("Bash", c.pattern, c.text); got != c.want {

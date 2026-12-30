@@ -46,7 +46,7 @@ var sensitiveFiles = map[string]bool{
 	"id_rsa": true, "id_ecdsa": true, "id_ed25519": true, "id_dsa": true, "master.key": true, "secrets.yaml": true,
 	"secrets.yml": true, "secrets.json": true, "token": true, ".npmrc": true, ".pypirc": true, "debian.cnf": true,
 	"opasswd": true, "chap-secrets": true, "pap-secrets": true, "tailscaled.state": true, ".htpasswd": true, "htpasswd": true,
-	"sasl_passwd": true, "sasl_passwd.db": true,
+	"sasl_passwd": true, "sasl_passwd.db": true, "master.passwd": true, "spwd.db": true, "pwd.db": true,
 }
 
 // sensitiveReadPath refuses secret-shaped paths: the folders and files above, .env files, private keys and

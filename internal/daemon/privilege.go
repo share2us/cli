@@ -6,6 +6,8 @@ package daemon
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -131,25 +133,72 @@ func repoPolicyPath(projectDir string) string {
 	return filepath.Join(projectDir, ".s2u", "policy.yaml")
 }
 
-// readPolicyFile returns the privilege declared by a policy file, or "" when the
-// file is missing, unreadable or malformed. Failing to a zero value matters: a
-// corrupt policy must not silently promote an agent, and tightest() treats the
-// empty value as absent, so the effective privilege falls back to the default.
-func readPolicyFile(path string) Privilege {
+// renameFile replaces a file by another (a variable so tests can make a write fail at the last step).
+var renameFile = os.Rename
+
+// writePolicyAtomic replaces path with data all at once: a temporary file in the same folder (created 0600) is
+// written, synced and renamed over it, and the folder is synced where the platform allows. os.WriteFile truncated
+// first, so a failed or concurrent write left an empty policy. On failure the old policy stays and the temp file goes.
+func writePolicyAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".policy-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	done := false
+	defer func() {
+		if !done {
+			_ = os.Remove(name)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := renameFile(name, path); err != nil {
+		return err
+	}
+	done = true
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync() // not supported on every platform (Windows); the rename has happened either way
+		_ = d.Close()
+	}
+	return nil
+}
+
+// readPolicyFile returns the privilege declared by a policy file, "" when the file is missing (or, unless required,
+// names no privilege). A file that exists but cannot be read, parsed or understood fails CLOSED to restricted: a
+// corrupt policy, or one emptied by a failed write, must not fall back to the standard default. The enforced file
+// is required to name its privilege (every write does); the in-repo file may leave it out.
+func readPolicyFile(path string, required bool) Privilege {
 	if path == "" {
 		return ""
 	}
 	raw, err := os.ReadFile(path)
-	if err != nil {
+	if errors.Is(err, fs.ErrNotExist) {
 		return ""
+	}
+	if err != nil {
+		return PrivilegeRestricted
 	}
 	var f agentPolicyFile
 	if err := yaml.Unmarshal(raw, &f); err != nil {
-		return ""
+		return PrivilegeRestricted
 	}
 	p := Privilege(strings.ToLower(strings.TrimSpace(f.Privilege)))
-	if !p.Valid() {
+	if p == "" && !required {
 		return ""
+	}
+	if !p.Valid() {
+		return PrivilegeRestricted
 	}
 	return p
 }
@@ -171,11 +220,11 @@ func AgentPolicy(projectDir string, forceRestricted bool) Privilege {
 	}
 	enforced := PrivilegeStandard
 	if path, err := EnforcedPolicyPath(projectDir); err == nil {
-		if p := readPolicyFile(path); p.Valid() {
+		if p := readPolicyFile(path, true); p.Valid() {
 			enforced = p
 		}
 	}
-	return tightest(enforced, readPolicyFile(repoPolicyPath(projectDir)))
+	return tightest(enforced, readPolicyFile(repoPolicyPath(projectDir), false))
 }
 
 // WriteEnforcedPolicy records an agent's privilege for projectDir. This is the
@@ -204,7 +253,7 @@ func WriteEnforcedPolicy(projectDir string, p Privilege) (string, error) {
 	}
 	header := "# Share2Us agent policy (ADR-041 §6). The daemon reads this; the agent cannot.\n" +
 		"# privilege: restricted | standard | privileged\n"
-	if err := os.WriteFile(path, append([]byte(header), out...), 0o600); err != nil {
+	if err := writePolicyAtomic(path, append([]byte(header), out...)); err != nil {
 		return "", err
 	}
 	return path, nil
@@ -352,8 +401,10 @@ func WriteEnforcedReadPaths(projectDir string, dirs []string) (string, error) {
 		return "", err
 	}
 	f := readEnforcedFile(path)
-	if f.Privilege == "" {
-		f.Privilege = string(PrivilegeStandard)
+	// Keep the privilege as it reads now: standard when there is no file yet, restricted when it is unreadable.
+	f.Privilege = string(PrivilegeStandard)
+	if p := readPolicyFile(path, true); p != "" {
+		f.Privilege = string(p)
 	}
 	if abs, aerr := filepath.Abs(projectDir); aerr == nil {
 		f.Project = abs
@@ -366,7 +417,7 @@ func WriteEnforcedReadPaths(projectDir string, dirs []string) (string, error) {
 	header := "# Share2Us agent policy (ADR-041 §6). The daemon reads this; the agent cannot.\n" +
 		"# privilege: restricted | standard | privileged\n" +
 		"# read_paths: folders outside the project the agent may read without asking\n"
-	if err := os.WriteFile(path, append([]byte(header), out...), 0o600); err != nil {
+	if err := writePolicyAtomic(path, append([]byte(header), out...)); err != nil {
 		return "", err
 	}
 	return path, nil
