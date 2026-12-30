@@ -891,7 +891,28 @@ func exactActionAllowed(place grantPlace, tool, text string) bool {
 // stays in the project, git runs in the project's own repository, and no word names a private path. An exact grant
 // (`git log`, `rg password`) gets them too: run from another folder, the same text reads something else.
 func placeAllowsBash(place grantPlace, text string) bool {
-	all, ok := grantWords(strings.TrimSuffix(text, outsideSandboxTag), true)
+	// Every simple command in it (`ls && git -C /x log`), split at unquoted ; | & and newlines. After a `cd`, later
+	// commands run in a folder the checks cannot know: not covered.
+	parts, ok := splitShellQuoted(strings.TrimSuffix(text, outsideSandboxTag))
+	if !ok || len(parts) == 0 {
+		return false
+	}
+	for i, part := range parts {
+		if !simpleCommandPlaceAllowed(place, part) {
+			return false
+		}
+		if w := strings.Fields(part); i < len(parts)-1 && len(w) > 0 {
+			switch programName(strings.TrimLeft(w[0], "({")) {
+			case "cd", "pushd", "popd", "chdir":
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func simpleCommandPlaceAllowed(place grantPlace, text string) bool {
+	all, ok := grantWords(text, true)
 	if !ok {
 		return false
 	}
@@ -944,8 +965,13 @@ func exactPathStays(place grantPlace, p string) bool {
 	if err != nil {
 		return false
 	}
+	// A link on a folder above the file (`sub -> ~` under `Write /proj/sub/.bashrc`) moves it elsewhere: the folder
+	// must resolve to itself, whatever the file is called. macOS's /tmp and /var -> /private/... is the same place.
+	if lexDir := filepath.Dir(lex); rDir != lexDir && rDir != filepath.Join("/private", lexDir) {
+		return false
+	}
 	if rt == filepath.Join(rDir, filepath.Base(lex)) {
-		return true // links only above the file
+		return true
 	}
 	rel, err := filepath.Rel(rDir, rt)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
@@ -1013,6 +1039,11 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 			}
 			below, ok := strings.CutPrefix(tp, strings.TrimRight(pp, "/")+"/")
 			if !ok {
+				return false
+			}
+			// A folder grant on file that is too broad or inside a protected system folder (`Read /`,
+			// `Read /home/alice/`, `Read /proc/self/`) covers nothing below it, as it would not be granted now.
+			if pathGrantTools[tool] && (readPathTooBroad(filepath.FromSlash(pp)) != "" || grantFolderRefused(filepath.FromSlash(pp))) {
 				return false
 			}
 			// A folder grant never reaches a dotfile, dot-folder or secret-shaped name below it (`.env`, `.git/config`,
@@ -1765,8 +1796,14 @@ var broadSubcommands = map[string]map[string]bool{
 func BroadGrantPrefix(prefix string) string {
 	// A path tool's folder inside a refused system folder (`Read /proc/self/`, `Read /run/secrets/`), or a home root
 	// itself (`Read /root/`), would cover only what read folders refuse.
-	if tool, p, ok := strings.Cut(strings.TrimSpace(prefix), " "); ok && pathGrantTools[tool] && grantFolderRefused(p) {
-		return "`" + strings.TrimSpace(prefix) + "` is inside a protected system folder; approve single files instead"
+	if tool, p, ok := strings.Cut(strings.TrimSpace(prefix), " "); ok && pathGrantTools[tool] {
+		if grantFolderRefused(p) {
+			return "`" + strings.TrimSpace(prefix) + "` is inside a protected system folder; approve single files instead"
+		}
+		// `Read /`, `Read /home/alice/`: too broad to read as a whole (the read-folder rules).
+		if why := readPathTooBroad(strings.TrimSpace(p)); why != "" {
+			return "`" + strings.TrimSpace(prefix) + "`: " + why
+		}
 	}
 	// `$HOME/` or `` `id`/ `` expands to anything: the prefix would cover whatever it expands to.
 	if strings.ContainsAny(prefix, "$`") {

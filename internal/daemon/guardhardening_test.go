@@ -6,6 +6,7 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -1143,6 +1144,111 @@ func TestExactGrantsKeepThePlaceChecks(t *testing.T) {
 	} {
 		if got := grantPrefixCovers(atRoot, "Read", c.pattern, c.text); got != c.want {
 			t.Errorf("%q covers %q = %v, want %v", c.pattern, c.text, got, c.want)
+		}
+	}
+}
+
+// Review round 17.
+func TestGrantPrefixRoundSeventeen(t *testing.T) {
+	// 1. A link on a folder above an exact file grant moves the file elsewhere: refused, whatever its name.
+	base, home := t.TempDir(), t.TempDir()
+	proj := filepath.Join(base, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".bashrc"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(home, filepath.Join(proj, "sub")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	at := grantPlace{project: proj, cwd: proj}
+	for _, text := range []string{"Write " + filepath.Join(proj, "sub", ".bashrc"), "Read " + filepath.Join(proj, "sub", "notes.txt")} {
+		tool := strings.Fields(text)[0]
+		if grantPrefixCovers(at, tool, text, text) {
+			t.Errorf("the exact grant %q covered itself through a linked folder", text)
+		}
+	}
+	if !grantPrefixCovers(at, "Write", "Write "+filepath.Join(proj, ".bashrc"), "Write "+filepath.Join(proj, ".bashrc")) {
+		t.Error("an exact grant of a plain path is no longer covered")
+	}
+	// 2. A path-tool folder too broad to read (/, /home, a whole home folder) is not granted, nor covered by a grant
+	// already on file; a folder strictly below /root is.
+	broad := []string{"Read /"}
+	if runtime.GOOS != "windows" { // the Unix homes and /var are spelled differently there
+		broad = append(broad, "Read /home/", "Read /home/alice/", "Edit /Users/bob/", "Read /root/", "Read /var/")
+	}
+	for _, p := range broad {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("BroadGrantPrefix(%q) granted a folder too broad to read", p)
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && home != "/" {
+		if BroadGrantPrefix("Read "+home+"/") == "" {
+			t.Errorf("BroadGrantPrefix granted the whole home folder %s", home)
+		}
+	}
+	for _, c := range []struct{ tool, pattern, text string }{
+		{"Read", "Read /", "Read /etc/hosts"},
+		{"Read", "Read /home/alice/", "Read /home/alice/notes.txt"},
+		{"Read", "Read /var/", "Read /var/log/syslog"},
+	} {
+		if runtime.GOOS == "windows" && c.pattern != "Read /" {
+			continue
+		}
+		if grantPrefixCovers(testAt, c.tool, c.pattern, c.text) {
+			t.Errorf("the grant %q on file covered %q", c.pattern, c.text)
+		}
+	}
+	for _, p := range []string{"Edit /root/infra/", "Read /etc/", "Read /home/alice/src/"} {
+		if why := BroadGrantPrefix(p); why != "" {
+			t.Errorf("BroadGrantPrefix(%q) = %q, want granted", p, why)
+		}
+	}
+	if !grantPrefixCovers(testAt, "Read", "Read /etc/", "Read /etc/hosts") {
+		t.Error("Read /etc/ no longer covers /etc/hosts")
+	}
+	// 3. An exact command is judged command by command.
+	for _, c := range []struct {
+		text string
+		want bool
+	}{
+		{"ls && cat ~/.ssh/id_rsa", false},
+		{"ls; git -C /tmp log", false},
+		{"echo hi | rg password /", false},
+		{"cd /tmp && git log", false},
+		{"ls; rg foo /etc", false},
+		{"ls\ncat ~/.aws/credentials", false},
+		{"ls && cat testdata/x", true},
+		{"go build ./... && go vet ./...", true},
+	} {
+		if got := grantPrefixCovers(testAt, "Bash", c.text, c.text); got != c.want {
+			t.Errorf("the exact grant %q covered itself = %v, want %v", c.text, got, c.want)
+		}
+	}
+}
+
+// 4. A relative folder (`--project .` from a subfolder) maps to the bound project.
+func TestReadPolicyProjectRelative(t *testing.T) {
+	cfg := t.TempDir()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return cfg, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(project, "src", "pkg")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveBindings([]Binding{{Project: project, Tool: "claude", SessionID: "s-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(sub)
+	for _, d := range []string{".", "./", "..", "../pkg"} {
+		if got := ReadPolicyProject(d); got != project {
+			t.Errorf("ReadPolicyProject(%q) from %s = %q, want the project %q", d, sub, got, project)
 		}
 	}
 }

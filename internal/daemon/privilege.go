@@ -356,6 +356,10 @@ func readEnforcedFile(path string) agentPolicyFile {
 // longest, when bindings nest), else dir itself. A session that cd'ed into a subfolder keeps its project's folders,
 // and a separate repo below a project never inherits them unless it is that project's own session.
 func ReadPolicyProject(dir string) string {
+	// `--project .` from a subfolder: absolute first, so it maps to the bound root and the .git walk below ends.
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
 	dir = filepath.Clean(dir)
 	best := ""
 	if list, err := LoadBindings(); err == nil {
@@ -429,6 +433,17 @@ func foldCase(p string) string {
 }
 
 func readPathRefused(clean string) string {
+	if why := readPathBreadth(clean); why != "" {
+		return why
+	}
+	if sensitiveReadPath(clean) {
+		return "that folder holds secrets, so it stays refused"
+	}
+	return ""
+}
+
+// readPathBreadth: readPathRefused's rules for a folder too broad to read as a whole, without the secret-path rule.
+func readPathBreadth(clean string) string {
 	if clean == filepath.VolumeName(clean)+string(filepath.Separator) {
 		return "the whole disk is too broad; name the folders, for example /etc or /var/log"
 	}
@@ -462,8 +477,22 @@ func readPathRefused(clean string) string {
 			return "that folder is too broad; name the folder you need inside it (for example /var/log)"
 		}
 	}
-	if sensitiveReadPath(clean) {
-		return "that folder holds secrets, so it stays refused"
+	return ""
+}
+
+// readPathTooBroad: the breadth rules of readPathRefused (a disk, the homes folder, a whole home or profile, /var),
+// as spelled and resolved. A grant's folder is judged by these; its secrets are judged below it (sensitivePathBelow),
+// so `Edit ~/.config/nvim/` stays a folder that can be granted.
+func readPathTooBroad(dir string) string {
+	if !filepath.IsAbs(dir) && !strings.HasPrefix(filepath.ToSlash(dir), "/") {
+		return ""
+	}
+	clean := filepath.Clean(dir)
+	if why := readPathBreadth(clean); why != "" {
+		return why
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != clean {
+		return readPathBreadth(filepath.Clean(resolved))
 	}
 	return ""
 }
