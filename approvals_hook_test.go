@@ -18,10 +18,12 @@ type fakeApprovalDaemon struct {
 	decision string
 	statuses []string
 	calls    []string
+	args     []map[string]string // each request's arguments
 }
 
 func (f *fakeApprovalDaemon) call(req daemonctl.Request) (daemonctl.Response, bool) {
 	f.calls = append(f.calls, req.Op)
+	f.args = append(f.args, req.Args)
 	var v any
 	switch req.Op {
 	case "approval-check":

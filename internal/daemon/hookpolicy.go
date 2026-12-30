@@ -44,6 +44,13 @@ var readToolPathKey = map[string]string{
 // auto-mode window would otherwise run any command; this keeps it to what the
 // headless hop could do.
 func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) (deny bool, reason string) {
+	return HookDecisionFrom(cwd, cwd, tool, input, forceRestricted)
+}
+
+// HookDecisionFrom is HookDecision for a command that runs in dir, which may differ from the project cwd (Codex's
+// workdir): a read command's relative paths, and the folder it reads when it names none, are judged from dir; with dir
+// unknown ("") a read command may name absolute paths only.
+func HookDecisionFrom(cwd, dir, tool string, input map[string]any, forceRestricted bool) (deny bool, reason string) {
 	priv := AgentPolicy(cwd, forceRestricted)
 	policy := CompileRules(LoadRules(cwd), priv)
 	for _, rule := range policy.DisallowedTools {
@@ -110,7 +117,7 @@ func HookDecision(cwd, tool string, input map[string]any, forceRestricted bool) 
 			return true, "Share2Us: delivered prompts may run only plain read commands; this one has an unbalanced quote."
 		}
 		for _, part := range parts {
-			if !anyRuleMatches(allowed, "Bash", map[string]any{"command": part}) || !readCommandInside(cwd, readDirs, part) {
+			if !anyRuleMatches(allowed, "Bash", map[string]any{"command": part}) || !readCommandInsideFrom(cwd, dir, readDirs, part) {
 				return true, "Share2Us: a delivered prompt may run only read-only commands (ls, cat, grep and similar; not git status, which can run repository-configured programs); `" + part + "` would need your approval, or ask with s2u agent suggest-run. Run it yourself if you want it."
 			}
 		}

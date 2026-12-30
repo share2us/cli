@@ -528,9 +528,12 @@ func TestGrantPrefixRoundNine(t *testing.T) {
 			t.Errorf("%q covers %q = %v, want %v", pattern, text, got, want)
 		}
 	}
-	// a grant's exact text is still covered
-	if !grantPrefixCovers(testAt, "Bash", "cat ~/.ssh/config", "cat ~/.ssh/config") {
+	// a grant's exact text is covered, but (round 16) still gets the path checks: a private path is not
+	if !grantPrefixCovers(testAt, "Bash", "cat src/main.go", "cat src/main.go") {
 		t.Error("exact text no longer covered")
+	}
+	if grantPrefixCovers(testAt, "Bash", "cat ~/.ssh/config", "cat ~/.ssh/config") {
+		t.Error("an exact grant covered a private path")
 	}
 	// non-Bash path grants: never a private name or dot-segment below the granted folder
 	for _, c := range []struct{ tool, pattern, text string }{
@@ -1080,6 +1083,66 @@ func TestGrantInsideNonHomeSystemFolder(t *testing.T) {
 	for _, p := range []string{"Edit /root/infra/", "Read /etc/", "Read /var/log/", "cat "} {
 		if why := BroadGrantPrefix(p); why != "" {
 			t.Errorf("BroadGrantPrefix(%q) = %q, want granted", p, why)
+		}
+	}
+}
+
+// Review round 16: an exact grant (the pattern is the whole command, or the same file) still gets the place checks:
+// where a command runs, and where a named file leads now.
+func TestExactGrantsKeepThePlaceChecks(t *testing.T) {
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	nested := filepath.Join(repo, "vendor", "x")
+	if err := os.MkdirAll(filepath.Join(nested, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unknown, atRoot, inNested := grantPlace{project: repo}, grantPlace{project: repo, cwd: repo}, grantPlace{project: repo, cwd: nested}
+	for _, c := range []struct {
+		at   grantPlace
+		text string
+		want bool
+	}{
+		{unknown, "rg password", false},
+		{atRoot, "rg password", true},
+		{grantPlace{project: repo, cwd: base}, "rg password", false},
+		{unknown, "git log", false},
+		{inNested, "git log", false},
+		{atRoot, "git log", true},
+		{atRoot, "cat ~/.ssh/id_rsa", false},
+		{atRoot, "ls -la", true},
+	} {
+		if got := grantPrefixCovers(c.at, "Bash", c.text, c.text); got != c.want {
+			t.Errorf("at %+v the exact grant %q covered itself = %v, want %v", c.at, c.text, got, c.want)
+		}
+	}
+	// 3. An exact file grant follows a link put in the file's place.
+	dir, keys, outside := t.TempDir(), filepath.Join(t.TempDir(), ".ssh"), t.TempDir()
+	if err := os.MkdirAll(keys, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for p, body := range map[string]string{filepath.Join(keys, "id_ed25519"): "k", filepath.Join(outside, "x.txt"): "x", filepath.Join(dir, "plain.txt"): "p"} {
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, target := range map[string]string{"notes": filepath.Join(keys, "id_ed25519"), "away.txt": filepath.Join(outside, "x.txt"), "same.txt": filepath.Join(dir, "plain.txt")} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+	}
+	for _, c := range []struct {
+		pattern, text string
+		want          bool
+	}{
+		{"Read " + filepath.Join(dir, "notes"), "Read " + filepath.Join(dir, "notes"), false},
+		{"Read " + filepath.Join(dir, "notes"), "Read " + dir + "/./notes", false},
+		{"Read " + filepath.Join(dir, "away.txt"), "Read " + filepath.Join(dir, "away.txt"), false},
+		{"Read " + filepath.Join(dir, "plain.txt"), "Read " + filepath.Join(dir, "plain.txt"), true},
+		{"Read " + filepath.Join(dir, "same.txt"), "Read " + filepath.Join(dir, "same.txt"), true},
+		{"Read " + filepath.Join(dir, "new.txt"), "Read " + filepath.Join(dir, "new.txt"), true},
+	} {
+		if got := grantPrefixCovers(atRoot, "Read", c.pattern, c.text); got != c.want {
+			t.Errorf("%q covers %q = %v, want %v", c.pattern, c.text, got, c.want)
 		}
 	}
 }

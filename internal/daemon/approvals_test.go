@@ -180,3 +180,41 @@ func TestApprovalCheckJudgesSearchesFromTheProject(t *testing.T) {
 		}
 	}
 }
+
+// Review round 16: a grant for one exact command (its hash) still gets the place checks.
+func TestApprovalCheckJudgesExactGrantsWhereTheyRun(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project := t.TempDir()
+	nested := filepath.Join(project, "vendor", "x")
+	if err := os.MkdirAll(filepath.Join(nested, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := BindSessionInPane(project, "claude", "", "win-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := rt()
+	future := time.Now().Add(time.Hour)
+	f := &approvalsFake{grants: []clicore.ActionGrant{
+		{AgentID: b.AgentID, Scope: "command", CommandHash: ActionHash("Bash", "git log"), ExpiresAt: &future},
+		{AgentID: b.AgentID, Scope: "command", CommandHash: ActionHash("Bash", "rg password"), ExpiresAt: &future},
+	}}
+	runtime.setApprovalBridge(f, nil, keyedDeps())
+	check := func(cwd, text string) string {
+		resp := runtime.approvalCheck(context.Background(), map[string]string{"session": "win-1", "tool": "Bash", "text": text, "reason": "guard", "cwd": cwd})
+		var out map[string]string
+		_ = json.Unmarshal(resp.Data, &out)
+		return out["decision"]
+	}
+	for _, c := range []struct{ cwd, text, want string }{
+		{project, "git log", "allow"},
+		{project, "rg password", "allow"},
+		{"", "git log", "pending"},
+		{"", "rg password", "pending"},
+		{nested, "git log", "pending"},
+	} {
+		if got := check(c.cwd, c.text); got != c.want {
+			t.Errorf("%q from %q: %s, want %s", c.text, c.cwd, got, c.want)
+		}
+	}
+}

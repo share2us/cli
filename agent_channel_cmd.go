@@ -53,6 +53,8 @@ type hookInput struct {
 	ToolUseID      string         `json:"tool_use_id"`
 	ToolInput      map[string]any `json:"tool_input"`
 	TurnID         string         `json:"turn_id"` // Codex
+	// ToolTargetIsRemote: Codex runs the tool on a remote machine; its cwd is then the host's, not the tool's.
+	ToolTargetIsRemote bool `json:"tool_target_is_remote"`
 	// LastAssistantMessage: newer Claude Code passes the turn's final text to Stop hooks.
 	LastAssistantMessage string `json:"last_assistant_message"`
 }
@@ -547,7 +549,14 @@ func (a app) codexPreToolUse(in hookInput, call func(daemonctl.Request) (daemonc
 		in.SessionID = s
 	}
 	strict := os.Getenv(daemon.CodexGuardStrictEnv) == "1"
-	checks, err := daemon.CodexToolCalls(project, in.ToolName, in.ToolInput)
+	// The folder the tool runs in: Codex resolves a command's workdir (or a patch's folder) into the hook's cwd
+	// (codex-rs hooks/src/events/pre_tool_use.rs, 0.180.0). For a tool on a remote machine that cwd is the host's,
+	// so the folder is unknown: relative paths are refused and grants judge no search or git from the project root.
+	dir := in.CWD
+	if in.ToolTargetIsRemote {
+		dir = ""
+	}
+	checks, err := daemon.CodexToolCalls(dir, in.ToolName, in.ToolInput)
 	if err != nil {
 		fmt.Fprintln(a.stdout, hookDeny(err.Error()))
 		return
@@ -557,7 +566,7 @@ func (a app) codexPreToolUse(in hookInput, call func(daemonctl.Request) (daemonc
 	// before Codex's timeout, which would let the tool run.
 	deadline := time.Now().Add(approvalHold)
 	for _, c := range checks {
-		deny, reason := daemon.HookDecision(project, c.Tool, c.Input, strict)
+		deny, reason := daemon.HookDecisionFrom(project, dir, c.Tool, c.Input, strict)
 		if !deny {
 			continue
 		}
@@ -566,7 +575,7 @@ func (a app) codexPreToolUse(in hookInput, call func(daemonctl.Request) (daemonc
 			return
 		}
 		one := in
-		one.ToolName, one.ToolInput, one.CWD = c.Tool, c.Input, project
+		one.ToolName, one.ToolInput, one.CWD = c.Tool, c.Input, dir
 		hold := time.Until(deadline)
 		if hold < approvalPoll {
 			fmt.Fprintln(a.stdout, hookDeny(reason))

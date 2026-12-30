@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -99,6 +100,12 @@ func shellWords(part string) ([]string, bool) {
 }
 
 func readCommandInside(cwd string, readDirs []string, part string) bool {
+	return readCommandInsideFrom(cwd, cwd, readDirs, part)
+}
+
+// readCommandInsideFrom: readCommandInside for a command run in dir (relative paths, and the folder read when the
+// command names none, are judged from it; "" when unknown: no relative path is accepted).
+func readCommandInsideFrom(cwd, dir string, readDirs []string, part string) bool {
 	words, ok := shellWords(part)
 	if !ok {
 		return false
@@ -109,12 +116,21 @@ func readCommandInside(cwd string, readDirs []string, part string) bool {
 	// read folders) a delivered prompt may read named files and list folders, not sweep a tree for secrets.
 	recursive := false
 	paths := func(items []string) bool {
+		if len(items) == 0 {
+			items = []string{"."} // the folder the command runs in (`ls`, `grep -r x`)
+		}
 		for _, path := range items {
 			if path == "-" { // stdin is not an outside file
 				continue
 			}
 			if path == "" || strings.HasPrefix(path, "-") || strings.HasPrefix(path, "~") || strings.ContainsAny(path, "*?[]{}") {
 				return false
+			}
+			if !filepath.IsAbs(path) {
+				if dir == "" {
+					return false
+				}
+				path = filepath.Join(dir, path)
 			}
 			if recursive && !insideDir(cwd, path) || !readableBy(cwd, readDirs, path) {
 				return false
