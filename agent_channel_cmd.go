@@ -164,35 +164,52 @@ func (a app) agentHook(args []string) int {
 		}
 		_ = daemon.BindTypedPromptID(in.SessionID, in.Prompt, in.PromptID)
 	case "pre-tool-use", daemon.PreToolUseHookV2:
-		if daemon.TypedHopNotStarted(in.SessionID, in.TranscriptPath) {
-			return 0 // the owner's own turn; the queued hop hasn't been submitted yet
-		}
-		activeRequest := daemon.TypedGuardRequest(in.SessionID)
-		if activeRequest != "" {
-			bound := daemon.TypedGuardPromptID(in.SessionID)
-			if bound != "" && in.PromptID == "" {
+		// Every open typed-guard record in the window counts (one per lease): the window stays guarded while any
+		// of them is open.
+		guards := daemon.TypedGuards(in.SessionID)
+		var open []string
+		notStarted := 0
+		for _, g := range guards {
+			if g.Placeholder {
+				// Its record is unknown: it still denies, but is never abandoned or released here.
+				open = append(open, g.Request)
+				continue
+			}
+			if daemon.TypedHopNotStarted(in.SessionID, g.Request, in.TranscriptPath) {
+				notStarted++ // queued behind the owner's turn and not submitted yet: it doesn't apply to this turn
+				continue
+			}
+			if g.PromptID != "" && in.PromptID == "" {
 				fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guarded turn has no prompt identity; tool use is blocked."))
 				return 0
 			}
-			if bound != "" && in.PromptID != bound &&
-				daemon.TranscriptToolIsLaterOwnerTurn(in.TranscriptPath, activeRequest, in.ToolUseID) {
-				a.abandonTypedTurn(in.SessionID, activeRequest)
-				activeRequest = "" // a different turn; still check for an active channel hop
+			if g.PromptID != "" && in.PromptID != g.PromptID &&
+				daemon.TranscriptToolIsLaterOwnerTurn(in.TranscriptPath, g.Request, in.ToolUseID) {
+				a.abandonTypedTurn(in.SessionID, g.Request)
+				continue // a different turn; still check the other records and an active channel hop
 			}
+			open = append(open, g.Request)
+		}
+		if len(guards) > 0 && notStarted == len(guards) {
+			return 0 // the owner's own turn; the queued hop hasn't been submitted yet
 		}
 		resp, ok := daemonctl.Call(daemonctl.Request{Op: "channel-guarded", Args: map[string]string{"session": in.SessionID}})
 		if !ok || !resp.OK {
-			if activeRequest != "" {
-				// The daemon answered "nothing guards this session" (or is down). A marker that outlives that
-				// is an orphan: clear it instead of blocking every tool call for hours.
-				age := daemon.OrphanGuardAgeDaemonDown
-				if ok {
-					age = daemon.OrphanGuardAgeDaemonUp
+			// The daemon answered "nothing guards this session" (or is down). A record that outlives that is an
+			// orphan: clear it instead of blocking every tool call for hours. Each record is judged on its own, and
+			// the tool call is denied while any record is left.
+			age := daemon.OrphanGuardAgeDaemonDown
+			if ok {
+				age = daemon.OrphanGuardAgeDaemonUp
+			}
+			var left []string
+			for _, request := range open {
+				if !daemon.ClearOrphanTypedGuard(in.SessionID, request, age) {
+					left = append(left, request)
 				}
-				if daemon.ClearOrphanTypedGuard(in.SessionID, activeRequest, age) {
-					return 0
-				}
-				fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guarded delivered turn cannot verify its policy; tool use is blocked until the turn ends (a stale guard clears by itself after a few minutes; the owner can also run `"+commandName+" agent release "+activeRequest+"`)."))
+			}
+			if len(left) > 0 {
+				fmt.Fprintln(a.stdout, hookDeny("Share2Us: the guarded delivered turn cannot verify its policy; tool use is blocked until the turn ends (a stale guard clears by itself after a few minutes; the owner can also run `"+commandName+" agent release "+left[0]+"`)."))
 			}
 			return 0
 		}
@@ -214,25 +231,32 @@ func (a app) agentHook(args []string) int {
 		})
 	case "stop":
 		a.proveTerminalHook(in.SessionID)
-		request := daemon.TypedGuardRequest(in.SessionID)
-		if request != "" {
-			if bound := daemon.TypedGuardPromptID(in.SessionID); bound != "" {
-				if in.PromptID != bound {
-					if in.PromptID != "" {
-						a.abandonTypedTurn(in.SessionID, request)
+		// The turn that ended is at most one record's (its bound prompt id, or the transcript's last prompt); the
+		// later-turn checks run per record. Replaced by the lease manager in slice 2c.
+		request := ""
+		for _, g := range daemon.TypedGuards(in.SessionID) {
+			if g.Placeholder {
+				continue // an unknown record is never completed or abandoned; it clears as an orphan
+			}
+			if g.PromptID != "" {
+				if in.PromptID == g.PromptID {
+					if request == "" {
+						request = g.Request
 					}
-					request = ""
+				} else if in.PromptID != "" {
+					a.abandonTypedTurn(in.SessionID, g.Request)
 				}
-			} else if daemon.TypedHopNotStarted(in.SessionID, in.TranscriptPath) {
-				request = "" // the owner's turn ended; the queued hop runs next
-			} else {
-				matches, known := daemon.TranscriptRequestState(in.TranscriptPath, request)
-				if known && !matches {
-					a.abandonTypedTurn(in.SessionID, request)
-				}
-				if !matches {
-					request = ""
-				}
+				continue
+			}
+			if daemon.TypedHopNotStarted(in.SessionID, g.Request, in.TranscriptPath) {
+				continue // the owner's turn ended; the queued hop runs next
+			}
+			matches, known := daemon.TranscriptRequestState(in.TranscriptPath, g.Request)
+			if known && !matches {
+				a.abandonTypedTurn(in.SessionID, g.Request)
+			}
+			if matches && request == "" {
+				request = g.Request
 			}
 		}
 		completeHookTurn(in.SessionID, request, stopHookReply(in, request), daemonctl.Call)
@@ -402,8 +426,11 @@ func completeHookTurn(session, request, reply string, call daemon.ChannelCaller)
 // A distinct Claude prompt_id means the typed turn is no longer the turn
 // executing tools. Only an acknowledged daemon cancellation clears the marker;
 // without the daemon, the later turn bypasses that stale marker by prompt id.
+// abandonTypedCall is the daemon call abandonTypedTurn makes (a test seam).
+var abandonTypedCall = daemonctl.Call
+
 func (a app) abandonTypedTurn(session, request string) {
-	resp, ok := daemonctl.Call(daemonctl.Request{Op: "channel-abandon-typed", Args: map[string]string{
+	resp, ok := abandonTypedCall(daemonctl.Request{Op: "channel-abandon-typed", Args: map[string]string{
 		"session": session, "request_id": request,
 	}})
 	if ok && resp.OK {
