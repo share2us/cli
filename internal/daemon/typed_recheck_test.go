@@ -5,8 +5,6 @@ package daemon
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -60,15 +58,15 @@ func TestUnconfirmedPasteIsSubmittedWhenTheInputIsExactlyOurs(t *testing.T) {
 	}
 }
 
-// Someone else's text stays in the input: never submitted, and after a few checks the
-// sender hears the delivery is stuck.
-func TestForeignInputIsNeverSubmittedAndReportsStuck(t *testing.T) {
+// Someone else's text stays in the input: never submitted. The paste is unconfirmed (never typed again), the
+// sender hears so, and the task keeps the window guarded.
+func TestForeignInputIsNeverSubmittedAndKeepsTheGuard(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	old := unverifiedRecheck
 	unverifiedRecheck = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond}
 	t.Cleanup(func() { unverifiedRecheck = old })
-	screens := []string{"│ ❯  │", "│ ❯ owner text [Pasted text +3 lines] │"}
-	for i := 0; i < stuckAfterChecks+1; i++ {
+	screens := []string{"│ ❯  │"}
+	for i := 0; i < 10; i++ {
 		screens = append(screens, "│ ❯ owner text [Pasted text +3 lines] │")
 	}
 	runtime, z, dir := typedRuntime(t, screens...)
@@ -77,11 +75,11 @@ func TestForeignInputIsNeverSubmittedAndReportsStuck(t *testing.T) {
 	defer cancel()
 	runtime.handleInject(ctx, c, typedRunner(dir), keyedDeps(),
 		signedReq(t, clicore.AgentRequest{ID: "req-stuck", Tool: "claude", TargetSessionID: "win-1", SealedPrompt: "remote text"}))
-	waitForReport(t, c, "waiting", "Stuck: input not clean")
+	waitForReport(t, c, "waiting", "could not be confirmed")
 	if z.enters() != 0 {
 		t.Fatalf("pressed Enter on someone else's text (%d)", z.enters())
 	}
-	if active, _ := runtime.hub().guarded("win-1"); !active {
+	if !runtime.leases().isOpen("req-stuck") || !TypedGuardOpen("win-1", "req-stuck") {
 		t.Fatal("guard dropped while remote text may still be in the input")
 	}
 }
@@ -121,28 +119,5 @@ func TestOurInputExactly(t *testing.T) {
 				t.Fatalf("got %v, want %v", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestTranscriptLastReply(t *testing.T) {
-	lines := []string{
-		`{"type":"user","message":{"role":"user","content":"earlier owner prompt"}}`,
-		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"old answer"}]}}`,
-		`{"type":"user","message":{"role":"user","content":"[Share2Us] from device dev-1, request req-9:\n\ndo it"}}`,
-		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"working on it"},{"type":"tool_use","name":"Bash"}]}}`,
-		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}`,
-		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done: 3 files changed."}]}}`,
-		`{"type":"user","message":{"role":"user","content":"a later owner prompt"}}`,
-		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"unrelated"}]}}`,
-	}
-	p := filepath.Join(t.TempDir(), "t.jsonl")
-	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := TranscriptLastReply(p, "req-9"); got != "Done: 3 files changed." {
-		t.Fatalf("reply = %q", got)
-	}
-	if got := TranscriptLastReply(p, "req-other"); got != "" {
-		t.Fatalf("a reply for a request that isn't in the transcript: %q", got)
 	}
 }

@@ -144,49 +144,18 @@ func (h *channelHub) finishLocked(requestID, text string) {
 	h.forget(requestID)
 }
 
-// endLocked ends an active request for a reason the sender is told. A channel request the agent already reported
-// (its turn had not ended yet) is answered with that report instead: the work was done, and the sender gets it. A channel request is answered through its result
-// channel; a typed hop is told to stop waiting (its own goroutine reports it as failed with this reason, and clears the
-// on-disk typed marker). h.mu is held.
+// endLocked ends an active channel request for a reason the sender is told. One the agent already reported (its turn
+// had not ended yet) is answered with that report instead: the work was done, and the sender gets it. It is answered
+// through its result channel. h.mu is held.
 func (h *channelHub) endLocked(requestID, reason string) {
-	if h.channel[requestID] {
-		if out, ok := h.reported[requestID]; ok {
-			reason = out
-		}
-		h.finishLocked(requestID, reason)
-		return
-	}
 	if out, ok := h.reported[requestID]; ok {
-		// A typed hop the agent already answered: the sender gets that answer (noted as ended early), not a failure.
-		h.finishLocked(requestID, typedReportForSender(out, typedEndedEarlyNote))
-		return
+		reason = out
 	}
-	if abort, ok := h.aborted[requestID]; ok {
-		h.endReason[requestID] = reason
-		close(abort)
-		delete(h.aborted, requestID)
-	}
-	h.forget(requestID)
-}
-
-// takeEndReason returns (once) why the daemon ended a typed request, "" when it was an ordinary abandon.
-func (h *channelHub) takeEndReason(requestID string) string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	r := h.endReason[requestID]
-	delete(h.endReason, requestID)
-	return r
-}
-
-// ownerPID is the Claude process a request runs in (0 when not known).
-func (h *channelHub) ownerPID(requestID string) int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.activePID[requestID]
+	h.finishLocked(requestID, reason)
 }
 
 // dropDead ends every active CHANNEL request whose Claude process no longer exists: nothing can report it, and it
-// would otherwise guard the session until injectHoldMax. (A typed hop watches its own window, see typedStuck.)
+// would otherwise guard the session until injectHoldMax. (A typed task is a lease: its sweep checks its process.)
 func (h *channelHub) dropDead(alive func(int) bool) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()

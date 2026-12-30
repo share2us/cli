@@ -201,7 +201,7 @@ func (rt *Runtime) settleGuardAsks(ctx context.Context, logf func(string, ...any
 		return
 	}
 	for id, requestID := range asks {
-		if !rt.hub().requestActive(requestID) {
+		if !rt.requestHoldsGuard(requestID) {
 			rt.hub().dropReleaseAsk(id)
 			continue
 		}
@@ -218,7 +218,7 @@ func (rt *Runtime) settleGuardAsks(ctx context.Context, logf func(string, ...any
 		rt.hub().clearAskErrors(id)
 		switch st.Status {
 		case "approved":
-			if rt.hub().Release(requestID) {
+			if rt.releaseRequest(requestID) {
 				logf("agent-bridge: the owner approved releasing request %s", requestID)
 			}
 			rt.hub().dropReleaseAsk(id)

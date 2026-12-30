@@ -15,6 +15,13 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 ### Changed
 
 - Each typed task now keeps its own read-only marker for its window, so ending one task never lifts the guard of another one still open there. A marker written by the previous version is still honoured after an upgrade.
+- A task sent to a Claude window that is busy is now typed in at once, where Claude queues it behind the current turn, instead of waiting until the window is idle.
+- The window stays read-only until every task typed into it has reported or ended, not only until the next turn ends. An owner turn that ends no longer finishes or fails a typed task.
+- A typed task that ends without a report gets one reminder typed into its window. It fails only if the reminded turn also ends without a report.
+- A report that arrives after the task was cancelled or ran out of time is sent once, as a late follow-up.
+- The daemon now remembers its open typed tasks across a restart, with any report already held, and keeps their windows read-only.
+- A paste the daemon cannot confirm is never typed a second time. Cancelling a task presses Esc only when that task owns the running turn and is the only one in the window.
+- Codex windows keep their current behaviour.
 
 ## [20261230070127] - 2026-12-30
 

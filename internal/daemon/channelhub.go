@@ -42,7 +42,6 @@ type channelHub struct {
 	queue        map[string][]ChannelDelivery            // session -> not yet picked up
 	picked       map[string]chan struct{}                // request -> closed when picked up
 	result       map[string]chan string                  // request -> the result, once
-	aborted      map[string]chan struct{}                // typed request -> closed if owner abandons the turn
 	active       map[string]map[string]bool              // session -> requests in progress
 	activePID    map[string]int                          // request -> Claude process running this hop
 	owner        map[string]string                       // request -> session
@@ -54,7 +53,6 @@ type channelHub struct {
 	denied       map[string][]string                     // request -> tool uses the guard refused during it
 	awaiting     map[string][]string                     // request -> refused uses its owner is still deciding (with the approval page)
 	since        map[string]time.Time                    // request -> when it became active (shown by `s2u agent guards`)
-	endReason    map[string]string                       // typed request -> why the daemon ended it (read once by the hop that waits on it)
 	turns        map[string]int                          // channel request -> turns that ended since it was picked up without a report
 	told         map[string]bool                         // channel request -> the owner was already notified that it holds the guard
 	releaseAsk   map[string]string                       // consent request id -> the held request the owner was asked to release (guardask.go)
@@ -79,10 +77,10 @@ type channelHub struct {
 func newChannelHub() *channelHub {
 	return &channelHub{
 		seen: map[string]time.Time{}, seenPID: map[string]int{}, queue: map[string][]ChannelDelivery{},
-		picked: map[string]chan struct{}{}, result: map[string]chan string{}, aborted: map[string]chan struct{}{},
+		picked: map[string]chan struct{}{}, result: map[string]chan string{},
 		active: map[string]map[string]bool{}, activePID: map[string]int{}, owner: map[string]string{},
 		guard: map[string]bool{}, guardPID: map[string]int{}, proven: map[string]bool{}, channel: map[string]bool{},
-		reported: map[string]string{}, denied: map[string][]string{}, awaiting: map[string][]string{}, since: map[string]time.Time{}, endReason: map[string]string{},
+		reported: map[string]string{}, denied: map[string][]string{}, awaiting: map[string][]string{}, since: map[string]time.Time{},
 		turns: map[string]int{}, told: map[string]bool{}, releaseAsk: map[string]string{}, asked: map[string]bool{}, askTried: map[string]time.Time{}, askErrs: map[string]int{},
 		pidStart: map[string]uint64{}, restored: map[string]bool{}, orphaned: map[string]bool{}, tombstone: map[string]restoredEnd{},
 	}
@@ -167,92 +165,11 @@ func (h *channelHub) withdrawQueued(session, requestID string) bool {
 	return true
 }
 
-// beginTyped marks a hop active before any bytes are pasted. That makes the
-// PreToolUse hook enforce its guardrails even if the owner submits the text in
-// the small interval before the daemon's post-paste check. One session accepts
-// exactly one queued or active hop.
-func (h *channelHub) beginTyped(session string, d ChannelDelivery) (<-chan string, <-chan struct{}, bool) {
-	return h.beginTypedForProcess(session, d, 0)
-}
-
-func (h *channelHub) beginTypedForProcess(session string, d ChannelDelivery, claudePID int) (<-chan string, <-chan struct{}, bool) {
+// busyWith: a channel request is queued or in progress in session.
+func (h *channelHub) busyWith(session string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.occupied(session) {
-		return nil, nil, false
-	}
-	r := make(chan string, 1)
-	abort := make(chan struct{})
-	if h.active[session] == nil {
-		h.active[session] = map[string]bool{}
-	}
-	h.active[session][d.RequestID] = d.Strict
-	h.activePID[d.RequestID] = claudePID
-	h.since[d.RequestID] = time.Now()
-	h.result[d.RequestID], h.owner[d.RequestID] = r, session
-	h.aborted[d.RequestID] = abort
-	return r, abort, true
-}
-
-// abandonTyped ends only the typed request whose prompt is no longer the last
-// human turn. It never reports success and cannot alter a channel delivery.
-func (h *channelHub) abandonTyped(session, requestID string) bool {
-	if session == "" || requestID == "" {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.owner[requestID] != session || h.channel[requestID] {
-		return true // idempotent after daemon restart or an earlier abandonment
-	}
-	if out, ok := h.reported[requestID]; ok {
-		// The agent answered it before its turn was found to be over: the sender gets that answer, not a failure.
-		// The guard ends exactly as for an abandon.
-		h.finishLocked(requestID, typedReportForSender(out, typedEndedEarlyNote))
-		return true
-	}
-	if abort, ok := h.aborted[requestID]; ok {
-		close(abort)
-	}
-	h.forget(requestID)
-	return true
-}
-
-// typedEndedEarlyNote goes with a report sent for a typed hop whose turn ended without its own Stop: the report may
-// not be the agent's last word.
-const typedEndedEarlyNote = "The turn in that window ended before Share2Us saw it finish."
-
-func (h *channelHub) abandonTypedFromCaller(session, requestID string, claudePID int) bool {
-	if h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, claudePID) {
-		return false
-	}
-	return h.abandonTyped(session, requestID)
-}
-
-// takeTypedReport ends a typed request the agent already reported and returns its report (scanned for the sender),
-// for a hop given up without its turn end reaching the daemon: the work was done, so the sender gets it.
-func (h *channelHub) takeTypedReport(requestID string) (string, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	out, reported := h.reported[requestID]
-	if !reported || h.channel[requestID] {
-		return "", false
-	}
-	out = annotateDenied(typedReportForSender(out, typedEndedEarlyNote), h.denied[requestID], h.awaiting[requestID])
-	h.forget(requestID)
-	return out, true
-}
-
-// typedReportForSender: a typed window is asked to answer with the report tool, so the answer is scanned like a
-// transcript reply before it leaves the device (a hit withholds it whole). ended, when set, says the hop ended some
-// other way than its own turn's Stop, so the report may not be the agent's last word.
-func typedReportForSender(out, ended string) string {
-	out = replyForSender(out)
-	if ended != "" {
-		// The note goes first: every later cap cuts the end, so it can never drop it.
-		out = "(Share2Us: " + ended + " This is the answer the agent reported before that.)\n\n" + out
-	}
-	return out
+	return h.occupied(session)
 }
 
 // occupied is called with h.mu held.
@@ -268,23 +185,6 @@ func (h *channelHub) occupied(session string) bool {
 		}
 	}
 	return false
-}
-
-// abandonAllTyped ends every typed request still open in session and returns their ids
-// (Force send closes whatever was in the window before it).
-func (h *channelHub) abandonAllTyped(session string) []string {
-	h.mu.Lock()
-	var ids []string
-	for id := range h.active[session] {
-		if !h.channel[id] {
-			ids = append(ids, id)
-		}
-	}
-	h.mu.Unlock()
-	for _, id := range ids {
-		h.abandonTyped(session, id)
-	}
-	return ids
 }
 
 // withdraw takes back a delivery its channel never picked up.
@@ -459,45 +359,29 @@ func (h *channelHub) reportFromCaller(requestID, text string, claudePID int) boo
 	return h.report(requestID, text)
 }
 
-// turnEnded releases the guard only after the turn ends. A report may be sent
-// early in the turn and must not make subsequent tools unguarded. Channel
-// requests require their own explicit report before any Stop can complete them.
+// turnEnded is the end of a turn in session (the Stop hook). It completes the channel requests the agent reported;
+// a report may be sent early in the turn and must not make later tools unguarded. A channel request still needs its
+// own explicit report before any Stop can complete it. Typed tasks are leases (lease_wiring.go), not here.
 func (h *channelHub) turnEnded(session string) {
-	h.turnEndedForHook(session, "", false)
+	h.turnEndedForCaller(session, 0)
 }
 
-// turnEndedForHook requires the last human transcript prompt to match a typed
-// request before that request can complete. Channel requests still require an
-// explicit report, independently of Stop.
-func (h *channelHub) turnEndedForHook(session, requestID string, verifyTyped bool) {
-	h.turnEndedForCaller(session, requestID, verifyTyped, 0, "")
-}
-
-// reply is the agent's last transcript message for requestID, used as that typed
-// request's result when the agent sent no channel report.
-func (h *channelHub) turnEndedForCaller(session, requestID string, verifyTyped bool, claudePID int, reply string) {
+// turnEndedForCaller is turnEnded from the Stop hook of Claude process claudePID (0: any process).
+func (h *channelHub) turnEndedForCaller(session string, claudePID int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for id := range h.active[session] {
 		if claudePID > 1 && h.activePID[id] != claudePID {
 			continue
 		}
-		if verifyTyped && !h.channel[id] && id != requestID {
-			continue
-		}
 		out, reported := h.reported[id]
-		if h.channel[id] && !reported && h.orphaned[id] {
+		if !reported && h.orphaned[id] {
 			h.forget(id) // its task is gone from the server; the turn that ran it is over now
 			continue
 		}
-		if h.channel[id] && !reported {
+		if !reported {
 			h.turns[id]++ // counted so the owner can be told when it is still holding the guard (staleChannelGuards)
 			continue      // an unrelated owner turn is not this request's report
-		}
-		if !reported && id == requestID && reply != "" {
-			out = replyForSender(reply)
-		} else if reported && !h.channel[id] {
-			out = typedReportForSender(out, "")
 		}
 		if r, ok := h.result[id]; ok {
 			r <- annotateDenied(out, h.denied[id], h.awaiting[id])
@@ -535,7 +419,6 @@ func (h *channelHub) requestOwnedByProcess(requestID string, claudePID int) bool
 func (h *channelHub) forget(requestID string) {
 	wasChannel := h.channel[requestID]
 	delete(h.channel, requestID)
-	delete(h.aborted, requestID)
 	delete(h.reported, requestID)
 	delete(h.denied, requestID)
 	delete(h.awaiting, requestID)
@@ -621,18 +504,8 @@ func (h *channelHub) channelControl(req daemonctl.Request, callerSessionPID func
 		if pid <= 1 {
 			return daemonctl.Response{Err: "caller is not in the claimed Claude session"}, true
 		}
-		if requestID := req.Args["request_id"]; requestID != "" &&
-			(h.requestSession(requestID) != session || !h.requestOwnedByProcess(requestID, pid)) {
-			return daemonctl.Response{Err: "caller does not own this request"}, true
-		}
-		h.turnEndedForCaller(session, req.Args["request_id"], true, pid, req.Args["reply"])
+		h.turnEndedForCaller(session, pid)
 		return daemonctl.Response{OK: true}, true
-	case "channel-abandon-typed":
-		pid := callerPID(req.Args["session"])
-		if pid <= 1 {
-			return daemonctl.Response{Err: "caller is not in the claimed Claude session"}, true
-		}
-		return daemonctl.Response{OK: h.abandonTypedFromCaller(req.Args["session"], req.Args["request_id"], pid)}, true
 	case "channel-alive":
 		return daemonctl.Response{OK: h.guardedAlive(req.Args["session"])}, true
 	case "channel-ready":

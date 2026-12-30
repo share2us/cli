@@ -74,15 +74,6 @@ func TestChannelControlBindsPeerToSessionAndRequest(t *testing.T) {
 	if r := request(101, "channel-turn-ended", map[string]string{"session": "s1", "request_id": "r1"}); !r.OK || h.owner["r1"] != "" {
 		t.Fatalf("own turn end refused: %+v", r)
 	}
-	if _, _, ok := h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "typed"}, 100); !ok {
-		t.Fatal("begin typed")
-	}
-	if r := request(201, "channel-abandon-typed", map[string]string{"session": "s1", "request_id": "typed"}); r.OK || h.owner["typed"] != "s1" {
-		t.Fatalf("other session abandoned typed hop: %+v", r)
-	}
-	if r := request(101, "channel-abandon-typed", map[string]string{"session": "s1", "request_id": "typed"}); !r.OK || h.owner["typed"] != "" {
-		t.Fatalf("own typed abandon refused: %+v", r)
-	}
 }
 
 func TestChannelCallerDiscoveryDoesNotBlockOtherPeers(t *testing.T) {
@@ -240,20 +231,5 @@ func TestSecondClaudeProcessCannotClearFirstProcessHop(t *testing.T) {
 	request(101, "channel-turn-ended", map[string]string{"session": "same-id"})
 	if h.owner["channel-hop"] != "" {
 		t.Fatal("first process could not end its channel hop")
-	}
-	if _, _, ok := h.beginTypedForProcess("same-id", ChannelDelivery{RequestID: "typed-hop"}, 100); !ok {
-		t.Fatal("begin typed hop")
-	}
-	if request(301, "channel-abandon-typed", map[string]string{"session": "same-id", "request_id": "typed-hop"}).OK || h.owner["typed-hop"] != "same-id" {
-		t.Fatal("second process abandoned first process typed hop")
-	}
-	if request(301, "channel-turn-ended", map[string]string{"session": "same-id", "request_id": "typed-hop"}).OK {
-		t.Fatal("second process received an ACK that would clear the typed marker")
-	}
-	if h.owner["typed-hop"] != "same-id" {
-		t.Fatal("second process ended first process typed hop")
-	}
-	if !request(101, "channel-abandon-typed", map[string]string{"session": "same-id", "request_id": "typed-hop"}).OK {
-		t.Fatal("first process could not abandon its typed hop")
 	}
 }

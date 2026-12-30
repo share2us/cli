@@ -93,27 +93,6 @@ func TestChannelHubWithdraw(t *testing.T) {
 	}
 }
 
-func TestChannelHubTypedHopIsGuardedAndExclusive(t *testing.T) {
-	h := newChannelHub()
-	result, _, ok := h.beginTyped("s1", ChannelDelivery{RequestID: "typed-1", Strict: true})
-	if !ok {
-		t.Fatal("first typed hop was refused")
-	}
-	if active, strict := h.guarded("s1"); !active || !strict {
-		t.Fatalf("typed guard = %v/%v", active, strict)
-	}
-	if _, _, ok := h.beginTyped("s1", ChannelDelivery{RequestID: "typed-2"}); ok {
-		t.Fatal("a second typed hop entered the same session")
-	}
-	if _, _, ok := h.deliver("s1", ChannelDelivery{RequestID: "channel-2"}); ok {
-		t.Fatal("a channel hop entered beside a typed hop")
-	}
-	h.turnEnded("s1")
-	if got := <-result; got != "" {
-		t.Fatalf("stop result = %q", got)
-	}
-}
-
 func TestGuardedAliveNeedsChannelAndSessionStartHook(t *testing.T) {
 	h := newChannelHub()
 	h.poll("s1", 123)
@@ -542,21 +521,9 @@ func TestChannelReadinessRequiresReportAndResetsOnStart(t *testing.T) {
 	if h.report("unknown", "forged") || h.channelReady("s1") {
 		t.Fatal("unknown report proved readiness")
 	}
-	_, _, _ = h.beginTyped("s1", ChannelDelivery{RequestID: "typed"})
-	if h.report("typed", "  ") {
-		t.Fatal("blank report proved readiness")
-	}
 	h.turnEnded("s1")
 	if h.channelReady("s1") {
 		t.Fatal("Stop proved readiness")
-	}
-	_, _, ok := h.beginTyped("s1", ChannelDelivery{RequestID: "typed-confirmed"})
-	if !ok || !h.report("typed-confirmed", "confirmed") {
-		t.Fatal("typed report setup")
-	}
-	h.turnEnded("s1")
-	if h.channelReady("s1") {
-		t.Fatal("typed report falsely proved channel delivery")
 	}
 	proveReportTool(t, h, "s1")
 	if !h.channelReady("s1") || h.channelReady("s2") {

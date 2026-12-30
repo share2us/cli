@@ -21,7 +21,7 @@ func TestStaleChannelGuardsAreReportedOnceAfterAgeAndATurn(t *testing.T) {
 	if got := h.staleChannelGuards(now.Add(2*time.Hour), age); len(got) != 0 {
 		t.Fatalf("reported a request no turn has ended for (it may still be running): %+v", got)
 	}
-	h.turnEndedForCaller("s1", "", true, 111, "") // a turn ended, and it was not the request's report
+	h.turnEndedForCaller("s1", 111) // a turn ended, and it was not the request's report
 	if got := h.staleChannelGuards(now.Add(10*time.Minute), age); len(got) != 0 {
 		t.Fatalf("reported a young request: %+v", got)
 	}
@@ -34,17 +34,11 @@ func TestStaleChannelGuardsAreReportedOnceAfterAgeAndATurn(t *testing.T) {
 	}
 }
 
-func TestStaleChannelGuardsIgnoreTypedHopsAndFinishedRequests(t *testing.T) {
-	h := newChannelHub()
-	h.beginTypedForProcess("s1", ChannelDelivery{RequestID: "t1"}, 111)
-	h.turnEndedForCaller("s1", "", true, 111, "")
-	if got := h.staleChannelGuards(time.Now().Add(3*time.Hour), time.Minute); len(got) != 0 {
-		t.Fatalf("a typed hop was reported (it is watched for liveness instead): %+v", got)
-	}
+func TestStaleChannelGuardsIgnoreFinishedRequests(t *testing.T) {
 	h2 := newChannelHub()
 	h2.deliver("s2", ChannelDelivery{RequestID: "c2"})
 	h2.poll("s2", 222)
-	h2.turnEndedForCaller("s2", "", true, 222, "")
+	h2.turnEndedForCaller("s2", 222)
 	h2.Release("c2")
 	if got := h2.staleChannelGuards(time.Now().Add(3*time.Hour), time.Minute); len(got) != 0 {
 		t.Fatalf("a released request was reported: %+v", got)
@@ -55,9 +49,9 @@ func TestTurnsAreCountedPerRequestAndShownInGuards(t *testing.T) {
 	h := newChannelHub()
 	h.deliver("s1", ChannelDelivery{RequestID: "c1"})
 	h.poll("s1", 111)
-	h.turnEndedForCaller("s1", "", true, 111, "")
-	h.turnEndedForCaller("s1", "", true, 111, "")
-	h.turnEndedForCaller("s1", "", true, 999, "") // another process's turn does not count for this request
+	h.turnEndedForCaller("s1", 111)
+	h.turnEndedForCaller("s1", 111)
+	h.turnEndedForCaller("s1", 999) // another process's turn does not count for this request
 	if g := h.Guards(); len(g) != 1 || g[0].Turns != 2 {
 		t.Fatalf("guards = %+v, want 2 turns", g)
 	}

@@ -161,8 +161,11 @@ type Runtime struct {
 	// start side by side when it frees up.
 	hopMu sync.Mutex
 	// channels is the daemon side of the Share2Us channel (channelhub.go).
-	channels      *channelHub
-	channelsOnce  sync.Once
+	channels     *channelHub
+	channelsOnce sync.Once
+	// typedLeaseMgr owns the leases of tasks typed into Claude windows (lease_wiring.go).
+	typedLeaseMgr *typedLeases
+	leasesOnce    sync.Once
 	channelCaller channelCallerVerifier
 	idleMu        sync.Mutex
 	parkMu        sync.Mutex                // guards parked, parkedNonce, hopFile, started (hopheld.go)
@@ -257,6 +260,9 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	saved := loadChannelHolds()
 	rt.hub().restoreEnded(saved.Ended)
 	restoredHolds := rt.hub().restore(saved.Holds, processAlive, processStartTime)
+	// Typed leases too: their markers are written again (and dead windows' leases end) before any hook is answered.
+	rt.leases().setBridge(nil, false, deps.logf)
+	restoredLeases := rt.leases().restore()
 
 	// Hosted sessions (ADR-062): configured before the control endpoint answers, and their ops wait until the saved
 	// sessions are restored below (a host arriving first would not be saved, or would duplicate a saved one).
@@ -280,6 +286,9 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 			deps.logf("agent-bridge: could not save the held requests (a restart would lift their guard): %v", err)
 		}
 	})
+	if restoredLeases > 0 {
+		deps.logf("agent-bridge: %d typed task(s) still open in a running Claude window were restored after a restart", restoredLeases)
+	}
 	if restoredHolds > 0 {
 		deps.logf("agent-bridge: %d request(s) still held by a running Claude session were restored after a restart", restoredHolds)
 	}
@@ -311,6 +320,8 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	}
 	wg.Add(1)
 	go func() { defer wg.Done(); rt.scheduler(ctx, opts, deps) }()
+	wg.Add(1)
+	go func() { defer wg.Done(); rt.leases().loop(ctx) }()
 	if opts.AgentBridge && deps.AgentClient != nil && len(deps.AgentRunners) > 0 {
 		// Belt and braces with handleInject: without a device key nothing can
 		// be unsealed, so there is no point registering sessions the server
@@ -365,6 +376,9 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 // control returns the handler backing the control endpoint.
 func (rt *Runtime) control() func(daemonctl.Request) daemonctl.Response {
 	return func(req daemonctl.Request) daemonctl.Response {
+		if resp, ok := rt.leaseControl(req); ok {
+			return resp
+		}
 		if resp, ok := rt.hub().channelControl(req, rt.channelCaller.sessionPID); ok {
 			return resp
 		}
@@ -400,11 +414,11 @@ func (rt *Runtime) control() func(daemonctl.Request) daemonctl.Response {
 			return rt.hostedControl(req)
 		case "guards":
 			// Requests holding a session's delivered-request guard (`s2u agent guards`).
-			b, _ := json.Marshal(rt.hub().Guards())
+			b, _ := json.Marshal(rt.allGuards())
 			return daemonctl.Response{OK: true, Data: b}
 		case "release-guard":
 			// The owner says a delivered request is finished (`s2u agent release <id>`).
-			return daemonctl.Response{OK: rt.hub().Release(req.Args["request_id"])}
+			return daemonctl.Response{OK: rt.releaseRequest(req.Args["request_id"])}
 		case "stop":
 			if rt.stop != nil {
 				rt.stop()

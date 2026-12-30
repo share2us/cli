@@ -60,6 +60,14 @@ func (rt *Runtime) agentBridge(ctx context.Context, client AgentClient, runners 
 	}
 	deps.logf("agent-bridge: a session is bound; advertising bound sessions and receiving requests")
 	client = sealingClient{AgentClient: client, rt: rt, deps: deps}
+	strict := false
+	for _, r := range runners {
+		if c, ok := r.(ClaudeRunner); ok {
+			strict = c.Strict
+		}
+	}
+	// Leases restored after a restart tell their senders through this client; their queued statuses go out now.
+	rt.leases().setBridge(client, strict, deps.Logf)
 	go rt.agentRegisterLoop(ctx, client, runners, deps)
 	rt.agentReceiveLoop(ctx, client, runners, deps)
 }
@@ -531,6 +539,11 @@ func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner 
 	}
 	// The server handed over a hop this daemon is still holding for its window (only a restart should make it do
 	// that, and then nothing is held yet): it is the same task, not a new one.
+	if rt.leases().known(req.ID) {
+		// A task typed into a window before a restart: its lease (restored from disk) owns it. Never typed twice.
+		deps.logf("agent-bridge: request %s is already typed into its window here; ignoring a second hand-over", req.ID)
+		return
+	}
 	if rt.hopHere(req.ID) {
 		deps.logf("agent-bridge: request %s is already waiting here; ignoring a second hand-over", req.ID)
 		return
@@ -879,7 +892,7 @@ func (rt *Runtime) holdInjectState(ctx context.Context, client AgentClient, runn
 		deps.logf("agent-bridge: inject %s waits: session %s is open in a window", req.ID, req.TargetSessionID)
 		notice, status := holdMessages(req, livePID(ctx, runner, req.TargetSessionID))
 		if why := rt.takeTypedBlock(req.ID); why != "" && strings.Contains(status, "is busy") {
-			status = "Waiting: " + why + ". Share2Us types it in as soon as the window is idle; it is never typed while a turn runs."
+			status = "Waiting: " + why + ". Share2Us types it in as soon as it can."
 		}
 		rt.notify("Share2Us", notice)
 		_ = client.AgentReportResult(ctx, req.ID, "waiting", status)
@@ -1013,7 +1026,8 @@ var channelPickup = 30 * time.Second
 // are not request-specific and cannot confirm delivery. It runs off the receive loop.
 func (rt *Runtime) deliverViaChannel(ctx context.Context, client AgentClient, runner AgentRunner, deps Deps, req clicore.AgentRequest, shown, prompt, senderName, cwd string, waited time.Duration, waitingReported bool) {
 	// Recheck readiness and availability immediately before queueing.
-	if !rt.hub().channelReady(req.TargetSessionID) || !sessionAvailable(ctx, runner, req.TargetSessionID) {
+	// A window with typed tasks still open takes no channel delivery until they end (one kind of task per window).
+	if !rt.hub().channelReady(req.TargetSessionID) || !sessionAvailable(ctx, runner, req.TargetSessionID) || rt.leases().openIn(req.TargetSessionID) > 0 {
 		rt.holdInjectState(ctx, client, runner, deps, req, shown, prompt, senderName, cwd, true, waitingReported)
 		return
 	}

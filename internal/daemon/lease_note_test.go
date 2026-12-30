@@ -3,20 +3,18 @@
 package daemon
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/share2us/cli/internal/daemon/lease"
 )
 
-// The lease machine (slice 2a) carries its own copy of the ended-early note, since it cannot import this package.
-// Pin both copies and the note-first layout together.
-func TestLeaseEndedEarlyNoteMatchesHub(t *testing.T) {
-	if lease.EndedEarlyNote != typedEndedEarlyNote {
-		t.Fatalf("lease.EndedEarlyNote = %q, hub = %q", lease.EndedEarlyNote, typedEndedEarlyNote)
-	}
-	report := "the agent's answer"
-	if got, want := lease.WithEndedEarlyNote(replyForSender(report)), typedReportForSender(report, typedEndedEarlyNote); got != want {
-		t.Fatalf("WithEndedEarlyNote = %q, typedReportForSender = %q", got, want)
+// The ended-early note goes first, so the final cap (after the denied-call prefix) can never drop it.
+func TestEndedEarlyNoteSurvivesTheCap(t *testing.T) {
+	out := lease.WithEndedEarlyNote(replyForSender(strings.Repeat("a ", maxReportedResult)))
+	out = capReply(annotateDenied(out, []string{"Bash: rm -rf build"}, nil))
+	if !strings.Contains(out, lease.EndedEarlyNote) {
+		t.Fatalf("note dropped: %q", out[:120])
 	}
 }
 

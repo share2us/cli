@@ -75,28 +75,22 @@ func TestHeadlessHookDeniesSeparateGitdirEdit(t *testing.T) {
 	}
 }
 
-func TestInterruptedTypedTurnDoesNotLockLaterOwnerToolsWithoutDaemon(t *testing.T) {
+// Without the daemon, an interrupted typed task's marker keeps the window read-only (fail closed): no hook ends a
+// typed task (guard lease, slice 2), so an owner turn after an Esc cannot run tools while the task may still be open.
+// The orphan clearing lifts it once the marker is old enough.
+func TestInterruptedTypedTurnStaysGuardedWithoutDaemon(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
 		t.Fatal(err)
 	}
-	if !daemon.BindTypedPromptID("session-1", "[Share2Us] from device test, request request-1:\n\nwork", "prompt-remote") {
-		t.Fatal("remote prompt id was not bound")
-	}
-	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
-	if err := os.WriteFile(transcript, []byte(`{"type":"user","uuid":"remote","parentUuid":"root","message":{"role":"user","content":"[Share2Us] from device test, request request-1:\n\nwork"}}`+"\n"+
-		`{"type":"user","uuid":"owner","parentUuid":"root","message":{"role":"user","content":"my own next turn"}}`+"\n"+
-		`{"type":"assistant","uuid":"owner-tool","parentUuid":"owner","message":{"role":"assistant","content":[{"type":"tool_use","id":"tool-owner"}]}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	previous := os.Stdin
 	defer func() { os.Stdin = previous }()
-	for _, event := range []string{"pre-tool-use", "stop", "pre-tool-use"} {
+	for _, event := range []string{"interrupt", "stop", "pre-tool-use"} {
 		reader, writer, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)
 		}
-		in := hookInput{SessionID: "session-1", PromptID: "prompt-owner", ToolUseID: "tool-owner", TranscriptPath: transcript, CWD: t.TempDir(), ToolName: "Bash",
+		in := hookInput{SessionID: "session-1", PromptID: "prompt-owner", ToolUseID: "tool-owner", CWD: t.TempDir(), ToolName: "Bash",
 			ToolInput: map[string]any{"command": "echo owner"}}
 		if err := json.NewEncoder(writer).Encode(in); err != nil {
 			t.Fatal(err)
@@ -104,13 +98,14 @@ func TestInterruptedTypedTurnDoesNotLockLaterOwnerToolsWithoutDaemon(t *testing.
 		writer.Close()
 		os.Stdin = reader
 		var out bytes.Buffer
-		if code := (app{stdout: &out}).agentHook([]string{event}); code != 0 || strings.Contains(out.String(), `"permissionDecision":"deny"`) {
-			t.Fatalf("later owner %s was locked: exit=%d output=%q", event, code, out.String())
-		}
+		code := (app{stdout: &out}).agentHook([]string{event})
 		reader.Close()
+		if event == "pre-tool-use" && (code != 0 || !strings.Contains(out.String(), `"permissionDecision":"deny"`)) {
+			t.Fatalf("owner tool ran beside an open typed task: exit=%d output=%q", code, out.String())
+		}
 	}
 	if got := daemon.TypedGuardRequest("session-1"); got != "request-1" {
-		t.Fatalf("unreachable daemon lost cancellation identity: %q", got)
+		t.Fatalf("a hook ended the typed task: %q", got)
 	}
 }
 
@@ -154,50 +149,55 @@ func TestCompactionAndQueuedMessageCannotReleaseGuardMidTurn(t *testing.T) {
 	}
 }
 
-func TestSubmitBindsPromptAndStopWaitsForDaemonAck(t *testing.T) {
+// The window's hooks hand their events to the daemon's typed leases: the request text on UserPromptSubmit and the
+// Stop's last message (scanned by the daemon, never here). Without the daemon a Stop keeps every marker.
+func TestHooksFeedTheLeasesAndStopNeverClearsAMarker(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	if err := daemon.BeginTypedGuard("session-1", "request-1", 123); err != nil {
 		t.Fatal(err)
 	}
-	previous := os.Stdin
-	defer func() { os.Stdin = previous }()
-	runHook := func(event string, in hookInput) {
-		t.Helper()
-		reader, writer, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := json.NewEncoder(writer).Encode(in); err != nil {
-			t.Fatal(err)
-		}
-		writer.Close()
-		os.Stdin = reader
-		if code := (app{stdout: &bytes.Buffer{}}).agentHook([]string{event}); code != 0 {
-			t.Fatalf("%s exit = %d", event, code)
-		}
-		reader.Close()
+	var sent []daemonctl.Request
+	call := func(req daemonctl.Request) (daemonctl.Response, bool) {
+		sent = append(sent, req)
+		return daemonctl.Response{OK: true}, true
 	}
-	runHook("user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-remote",
-		Prompt: "[Share2Us] from device test, request request-1:\n\nwork"})
-	if got := daemon.TypedGuardPromptID("session-1", "request-1"); got != "prompt-remote" {
-		t.Fatalf("submitted prompt id = %q", got)
+	in := hookInput{SessionID: "session-1", PromptID: "prompt-remote", Prompt: "[Share2Us] from device test, request request-1:\n\nwork",
+		LastAssistantMessage: "the reply"}
+	if !leaseHook("user-prompt-submit", in, call) || !leaseHook("stop", in, call) || !leaseHook("interrupt", in, call) {
+		t.Fatal("lease hook not acknowledged")
 	}
-	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
-	if err := os.WriteFile(transcript, []byte(`{"type":"user","message":{"role":"user","content":"[Share2Us] from device test, request request-1:\n\nwork"}}`+"\n"+
-		`{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"summary"}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+	if len(sent) != 3 || sent[0].Op != "lease-hook" || sent[0].Args["prompt"] != in.Prompt || sent[0].Args["prompt_id"] != "prompt-remote" ||
+		sent[1].Args["event"] != "stop" || sent[1].Args["last_message"] != "the reply" || sent[2].Args["last_message"] != "" {
+		t.Fatalf("sent %+v", sent)
 	}
-	runHook("stop", hookInput{SessionID: "session-1", PromptID: "prompt-remote", TranscriptPath: transcript})
-	if got := daemon.TypedGuardRequest("session-1"); got != "request-1" {
-		t.Fatalf("unacknowledged Stop dropped marker: %q", got)
-	}
-	if !completeHookTurn("session-1", "request-1", "", func(req daemonctl.Request) (daemonctl.Response, bool) {
-		if req.Op != "channel-turn-ended" || req.Args["request_id"] != "request-1" {
+	if !completeHookTurn("session-1", func(req daemonctl.Request) (daemonctl.Response, bool) {
+		if req.Op != "channel-turn-ended" || req.Args["request_id"] != "" {
 			t.Fatalf("wrong completion request: %+v", req)
 		}
 		return daemonctl.Response{OK: true}, true
-	}) || daemon.TypedGuardRequest("session-1") != "" {
-		t.Fatal("acknowledged Stop did not clear the marker")
+	}) {
+		t.Fatal("channel turn end not acknowledged")
+	}
+	if daemon.TypedGuardRequest("session-1") != "request-1" {
+		t.Fatal("a hook cleared the typed task's marker: only the daemon's lease ends it")
+	}
+	previous := os.Stdin
+	defer func() { os.Stdin = previous }()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewEncoder(writer).Encode(hookInput{SessionID: "session-1", PromptID: "prompt-remote"}); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	os.Stdin = reader
+	if code := (app{stdout: &bytes.Buffer{}}).agentHook([]string{"stop"}); code != 0 {
+		t.Fatalf("stop exit = %d", code)
+	}
+	reader.Close()
+	if daemon.TypedGuardRequest("session-1") != "request-1" {
+		t.Fatal("a Stop without the daemon dropped the marker")
 	}
 }
 
@@ -243,8 +243,8 @@ func TestOwnerPromptRegistersGuardOnlyWhenMissing(t *testing.T) {
 	}
 }
 
-// A marker that does not parse is an "unreadable:" placeholder: it still denies tool use, but the hooks never abandon,
-// complete or bind it (the daemon must never be sent an "unreadable:" request id).
+// A marker that does not parse is an "unreadable:" placeholder: it still denies tool use, and no hook (not even the
+// orphan clearing a PreToolUse does without the daemon's leases) ever removes it.
 func TestPlaceholderMarkerIsNeverAbandoned(t *testing.T) {
 	setConfigHome(t, t.TempDir())
 	config, err := os.UserConfigDir() // the root the daemon package uses on every OS (setConfigHome points it here)
@@ -259,13 +259,6 @@ func TestPlaceholderMarkerIsNeverAbandoned(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "active-"+sum("session-1")+"-"+sum("request-1")+".json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var sent []daemonctl.Request
-	old := abandonTypedCall
-	abandonTypedCall = func(req daemonctl.Request) (daemonctl.Response, bool) {
-		sent = append(sent, req)
-		return daemonctl.Response{OK: true}, true
-	}
-	t.Cleanup(func() { abandonTypedCall = old })
 	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")
 	if err := os.WriteFile(transcript, []byte(`{"type":"user","uuid":"owner","parentUuid":"root","message":{"role":"user","content":"my own turn"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -289,11 +282,6 @@ func TestPlaceholderMarkerIsNeverAbandoned(t *testing.T) {
 		reader.Close()
 		if event == "pre-tool-use" && !strings.Contains(out.String(), `"permissionDecision":"deny"`) {
 			t.Fatalf("a placeholder marker did not deny tool use: %q", out.String())
-		}
-	}
-	for _, req := range sent {
-		if strings.HasPrefix(req.Args["request_id"], "unreadable:") {
-			t.Fatalf("sent %s for a placeholder: %+v", req.Op, req)
 		}
 	}
 	if len(daemon.TypedGuardRequests("session-1")) != 1 {
