@@ -880,8 +880,10 @@ func TestGrantPrefixRoundThirteen(t *testing.T) {
 func TestGrantInsideRefusedSystemFolder(t *testing.T) {
 	root := t.TempDir() // stands in for /root
 	old := refusedPrefixes
+	oldHome := homeRootPrefixes
 	refusedPrefixes = append(append([]string{}, old...), root)
-	t.Cleanup(func() { refusedPrefixes = old })
+	homeRootPrefixes = append(append([]string{}, oldHome...), root)
+	t.Cleanup(func() { refusedPrefixes, homeRootPrefixes = old, oldHome })
 	infra := filepath.Join(root, "infra")
 	if err := os.MkdirAll(filepath.Join(infra, "src"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1037,6 +1039,47 @@ func TestGrantWithUnknownFolderFailsClosed(t *testing.T) {
 		}
 		if got := grantPrefixCovers(c.at, "Bash", pattern, c.text); got != c.want {
 			t.Errorf("at %+v %q covers %q = %v, want %v", c.at, pattern, c.text, got, c.want)
+		}
+	}
+}
+
+// Round 15 follow-up: only a home root (/root) lets a folder granted strictly below it use its files. Every other
+// refused system folder stays refused even when the granted folder is inside it, and such a folder (or a home root
+// itself) is not granted as a prefix.
+func TestGrantInsideNonHomeSystemFolder(t *testing.T) {
+	for _, c := range []struct{ p, granted string }{
+		{"/proc/self/environ", "/proc/self"},
+		{"/proc/1/environ", "/proc"},
+		{"/run/secrets/db_password", "/run/secrets"},
+		{"/etc/ssl/private/server.key", "/etc/ssl/private"},
+		{"/var/lib/docker/volumes/x/_data/a", "/var/lib/docker/volumes"},
+		{"/dev/sda", "/dev"},
+		{"/root/notes.txt", "/root"},
+	} {
+		if !sensitivePathBelow(c.p, c.granted) {
+			t.Errorf("sensitivePathBelow(%q, %q) = false: the grant opened a refused system folder", c.p, c.granted)
+		}
+	}
+	for _, d := range share2usStateDirs() {
+		sub := filepath.Join(filepath.FromSlash(d), "agents")
+		if !sensitivePathBelow(filepath.Join(sub, "binding.json"), sub) {
+			t.Errorf("a grant inside the Share2Us state folder %s covered its files", d)
+		}
+	}
+	if sensitivePathBelow("/root/infra/main.tf", "/root/infra") {
+		t.Error("a folder below /root no longer covers its files")
+	}
+	if grantPrefixCovers(testAt, "Read", "Read /proc/self/", "Read /proc/self/environ") {
+		t.Error("Read /proc/self/ covered /proc/self/environ")
+	}
+	for _, p := range []string{"Read /proc/self/", "Edit /etc/ssl/private/", "Read /run/secrets/", "Read /var/lib/docker/volumes/", "LS /dev/", "Read /root/", "Read /root"} {
+		if BroadGrantPrefix(p) == "" {
+			t.Errorf("BroadGrantPrefix(%q) granted a folder inside a refused system folder", p)
+		}
+	}
+	for _, p := range []string{"Edit /root/infra/", "Read /etc/", "Read /var/log/", "cat "} {
+		if why := BroadGrantPrefix(p); why != "" {
+			t.Errorf("BroadGrantPrefix(%q) = %q, want granted", p, why)
 		}
 	}
 }

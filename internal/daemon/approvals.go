@@ -235,6 +235,10 @@ func contentTag(tool string, input map[string]any, pathKey string) string {
 
 const outsideSandboxTag = " (outside the sandbox)"
 
+// pathGrantTools: tools whose grants are folder or file paths.
+var pathGrantTools = map[string]bool{"Read": true, "Edit": true, "Write": true, "MultiEdit": true, "NotebookEdit": true,
+	"NotebookRead": true, "LS": true, "Glob": true, "Grep": true}
+
 var wholeInputTools = map[string]bool{"Glob": true, "Grep": true, "LS": true}
 
 // contentSuffix is the exact tag contentTag adds, at the very end of a file edit's action.
@@ -1665,6 +1669,11 @@ var broadSubcommands = map[string]map[string]bool{
 // `node --eval=...`; only `python -m module` is let through); `git` with `-c`, `--config-env` or `--exec-path` before
 // its subcommand (they run programs named in their value). Name the exact command instead.
 func BroadGrantPrefix(prefix string) string {
+	// A path tool's folder inside a refused system folder (`Read /proc/self/`, `Read /run/secrets/`), or a home root
+	// itself (`Read /root/`), would cover only what read folders refuse.
+	if tool, p, ok := strings.Cut(strings.TrimSpace(prefix), " "); ok && pathGrantTools[tool] && grantFolderRefused(p) {
+		return "`" + strings.TrimSpace(prefix) + "` is inside a protected system folder; approve single files instead"
+	}
 	// `$HOME/` or `` `id`/ `` expands to anything: the prefix would cover whatever it expands to.
 	if strings.ContainsAny(prefix, "$`") {
 		return "`" + strings.TrimSpace(prefix) + "` holds `$` or a backquote, which the shell expands; name the command as it is"

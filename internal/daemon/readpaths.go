@@ -120,6 +120,18 @@ var refusedPrefixes = []string{"/proc", "/sys", "/root", "/etc/sudoers.d", "/etc
 	"/var/lib/acme", "/etc/ppp", "/dev", "/var/lib/samba/private", "/etc/openvpn", "/etc/pve/priv", "/etc/gitlab",
 	"/var/lib/redis", "/etc/wpa_supplicant"}
 
+// homeRootPrefixes: the refused folders that are a user's home: a folder granted strictly below one covers its
+// files (the name rules still apply below it). A variable for the same reason as refusedPrefixes.
+var homeRootPrefixes = []string{"/root"}
+
+// grantFolderRefused: is a folder (or file) path, as a grant's prefix, inside a refused system folder, so that the
+// grant could cover nothing below it, or a home root itself? Judged as a harmless name below it would be.
+func grantFolderRefused(p string) bool {
+	p = filepath.Clean(strings.TrimSpace(p))
+	// A leading slash counts on Windows too (`/proc`, `/root` as a grant names them).
+	return (filepath.IsAbs(p) || strings.HasPrefix(filepath.ToSlash(p), "/")) && sensitivePathBelow(filepath.Join(p, "x"), p)
+}
+
 // sensitiveReadPath refuses secret-shaped paths: the folders and files above, .env files, private keys and
 // certificates' keys, /proc and /sys (process environments), /root and /etc/sudoers.d, /etc/ssl/private.
 func sensitiveReadPath(p string) bool {
@@ -153,11 +165,23 @@ func sensitivePathBelow(p, granted string) bool {
 			gSlash, gTrim, granted = "", "", "" // not below the grant: judged whole
 		}
 	}
+	// Only a home root lets a folder granted strictly below it use its files (`Edit /root/infra/` for an agent
+	// running as root); every other system folder (/proc, /run/secrets, /dev, Share2Us's state) stays refused even
+	// when the granted folder is inside it.
 	refused := func(prefix string) bool {
 		if !within(slash, prefix) && !within(trimmed, prefix) {
 			return false
 		}
-		return granted == "" || !within(gSlash, prefix) && !within(gTrim, prefix)
+		if granted == "" {
+			return true
+		}
+		for _, h := range homeRootPrefixes {
+			if strings.ToLower(filepath.ToSlash(h)) == prefix &&
+				(strings.HasPrefix(gSlash, prefix+"/") || strings.HasPrefix(gTrim, prefix+"/")) {
+				return false
+			}
+		}
+		return true
 	}
 	for _, prefix := range refusedPrefixes {
 		if refused(strings.ToLower(filepath.ToSlash(prefix))) {
@@ -183,7 +207,7 @@ func sensitivePathBelow(p, granted string) bool {
 		}
 	}
 	// macOS: ~/Library holds keychains, cookies, mail, messages and every app's data, for every user.
-	if macLibrary.MatchString(trimmed) && (granted == "" || !macLibrary.MatchString(gTrim)) {
+	if macLibrary.MatchString(trimmed) {
 		return true
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
