@@ -117,9 +117,11 @@ type Lease struct {
 	// bound to when the task was delivered (a late follow-up from a resumed process must come from the same one).
 	Entered EnterState `json:"entered,omitempty"`
 	Project string     `json:"project,omitempty"`
-	Opened  time.Time  `json:"opened"`
-	EndedAt time.Time  `json:"ended_at,omitempty"`
-	Seq     uint64     `json:"seq"`
+	// Deadline: when the request's hold ends (from its CreatedAt), persisted so a restart keeps it.
+	Deadline time.Time `json:"deadline,omitempty"`
+	Opened   time.Time `json:"opened"`
+	EndedAt  time.Time `json:"ended_at,omitempty"`
+	Seq      uint64    `json:"seq"`
 
 	// Runtime only (not persisted; a restore starts these from zero).
 	pastedAt    time.Time // when the Paste was emitted, then when the caller started it (PasteStarted)

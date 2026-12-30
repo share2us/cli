@@ -698,7 +698,7 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 			return append(append(effs, m.Screen(win, busy, false)...), m.Attach(d.req.ID)...)
 		}
 		return m.Deliver(lease.Delivery{Request: d.req.ID, Session: session, Window: win, Agent: lease.Claude,
-			PID: pid, ProcStart: start, Busy: busy, Strict: d.strict || t.strict, Project: d.project})
+			PID: pid, ProcStart: start, Busy: busy, Strict: d.strict || t.strict, Project: d.project, Deadline: d.deadline})
 	})
 	if _, ok := t.m.Get(d.req.ID); !ok {
 		// Ended recently (the machine never types an ended request again): no lease, so no marker either.
@@ -761,11 +761,65 @@ func (t *typedLeases) startDelivered(ctx context.Context, d *leaseDelivery, effs
 	return deliverTaken
 }
 
+// contState says whether a continuation of a request may be typed now (continuationState).
+type contState int
+
+const (
+	contReady contState = iota // nothing of the request is open here: type it
+	contLater                  // its lease is still open, its paste in flight, or its final still being sent: wait
+	contEnded                  // it can never be typed here: cancelled, past its deadline, or in another session
+)
+
+// continuationState checks, before any screen or draft work, whether a continuation of req may be typed into session.
+func (t *typedLeases) continuationState(req, session string) (contState, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.continuationStateLocked(req, session)
+}
+
+func (t *typedLeases) continuationStateLocked(req, session string) (contState, string) {
+	l, ok := t.m.Get(req)
+	if !ok {
+		return contReady, ""
+	}
+	switch {
+	case l.Session != session:
+		return contEnded, "its task ran in another session"
+	case l.Final != lease.FinalNone || l.FinalStatus == lease.StatusCancelled:
+		return contEnded, "its task was cancelled or ran past its deadline"
+	case l.State != lease.Ended || l.PasteInFlight:
+		return contLater, "the task it continues is still open in that window"
+	}
+	r := t.finals[req]
+	if l.FinalSent && r == nil {
+		return contLater, "the task it continues is still sending its final status"
+	}
+	if r != nil && !r.Sent {
+		t.qmu.Lock()
+		busy := t.finalsBusy
+		t.qmu.Unlock()
+		if busy {
+			return contLater, "the task it continues is still sending its final status"
+		}
+	}
+	return contReady, ""
+}
+
 // deliverContinuation is deliver for a continuation (d.continuation), called under mu (released here). An ended lease
-// of the request opens again in this window (lease.Manager.Continue); an open one makes it wait (deliverLater).
+// of the request opens again in this window (lease.Manager.Continue); an open one makes it wait (deliverLater); one
+// that can never continue here ends the wait (deliverDropped).
+//
+// Reopening drops the request's earlier final and late follow-up records, sent or not: an unsent one must never reach
+// the server now (the owner's approval reopened the request, and a stale done or failed would close it before the
+// continuation ran); the continuation's own final is the request's real one. Dropping (rather than waiting for them to
+// be sent) is the choice that cannot close the request early.
 func (t *typedLeases) deliverContinuation(ctx context.Context, d *leaseDelivery, win string, pid int, start int64, busy bool) deliverResult {
 	session := d.req.TargetSessionID
-	if l, ok := t.m.Get(d.req.ID); ok && (l.State != lease.Ended || l.PasteInFlight || l.Final != lease.FinalNone || l.Session != session) {
+	switch st, _ := t.continuationStateLocked(d.req.ID, session); st {
+	case contEnded:
+		t.mu.Unlock()
+		return deliverDropped
+	case contLater:
 		t.mu.Unlock()
 		return deliverLater
 	}
@@ -785,7 +839,7 @@ func (t *typedLeases) deliverContinuation(ctx context.Context, d *leaseDelivery,
 	opened := false
 	effs := t.applyLocked(func(m *lease.Manager) []lease.Effect {
 		effs, ok := m.Continue(lease.Delivery{Request: d.req.ID, Session: session, Window: win, Agent: lease.Claude,
-			PID: pid, ProcStart: start, Busy: busy, Strict: d.strict || t.strict, Project: d.project})
+			PID: pid, ProcStart: start, Busy: busy, Strict: d.strict || t.strict, Project: d.project, Deadline: d.deadline})
 		opened = ok
 		return effs
 	})
@@ -802,6 +856,9 @@ func (t *typedLeases) deliverContinuation(ctx context.Context, d *leaseDelivery,
 	delete(t.detachedAt, d.req.ID)
 	delete(t.denied, d.req.ID)
 	delete(t.awaiting, d.req.ID)
+	delete(t.finals, finalKey(d.req.ID, false)) // see above: never sent after the reopen
+	delete(t.finals, finalKey(d.req.ID, true))
+	defer t.saveFinals()
 	var mine bool
 	rest := effs[:0:0]
 	for _, e := range effs {
@@ -1001,9 +1058,15 @@ func (t *typedLeases) sweep(ctx context.Context) {
 		}
 		t.mu.Lock()
 		d := t.dels[l.Request]
-		deadline := l.Opened.Add(injectHoldMax)
-		if d != nil && !d.deadline.IsZero() {
+		// The request's own deadline, saved on the lease (so it survives a restart, detached leases included), or the
+		// delivery's (the same one while this daemon holds it): the earlier of the two. The lease's opening plus
+		// injectHoldMax only when neither is known (a lease saved before its deadline was recorded).
+		deadline := l.Deadline
+		if d != nil && !d.deadline.IsZero() && (deadline.IsZero() || d.deadline.Before(deadline)) {
 			deadline = d.deadline
+		}
+		if deadline.IsZero() {
+			deadline = l.Opened.Add(injectHoldMax)
 		}
 		client := t.client
 		if d != nil && d.client != nil {

@@ -511,6 +511,13 @@ func (rt *Runtime) agentReceiveLoop(ctx context.Context, client AgentClient, run
 const codexUnboundMsg = "This Codex session was unbound from Share2Us, so it no longer receives tasks. Bind it again on that machine (s2u agent bind) and send the task again."
 
 func (rt *Runtime) handleInject(ctx context.Context, client AgentClient, runner AgentRunner, deps Deps, req clicore.AgentRequest) {
+	if req.SenderDeviceID == approvalContinuationSender {
+		// That label is the daemon's own, for a continuation it makes itself after an owner's approval; from the server
+		// it would pass a task off as one.
+		deps.logf("agent-bridge: refused request %s: its sender claims to be the owner's approval", req.ID)
+		_ = client.AgentReportResult(ctx, req.ID, "failed", "refused: the sender is not a device")
+		return
+	}
 	rt.noteTaskProject(req.ID, req.ProjectID, req.ProjectSecure)
 	if req.Tool != runner.Tool() {
 		deps.logf("agent-bridge: unsupported tool %q for request %s", req.Tool, req.ID)

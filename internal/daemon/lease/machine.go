@@ -70,10 +70,11 @@ type Delivery struct {
 	Agent                    Agent
 	PID                      int
 	ProcStart                int64
-	Busy                     bool   // the screen shows a running turn
-	Dialog                   bool   // a dialog shows: the paste waits (Force send skips this)
-	Strict                   bool   // the read-only guard applies (persisted with the lease)
-	Project                  string // the project the session was bound to (persisted; checks a late follow-up)
+	Busy                     bool      // the screen shows a running turn
+	Dialog                   bool      // a dialog shows: the paste waits (Force send skips this)
+	Strict                   bool      // the read-only guard applies (persisted with the lease)
+	Project                  string    // the project the session was bound to (persisted; checks a late follow-up)
+	Deadline                 time.Time // when the request's hold ends (persisted; the caller's deadline check)
 }
 
 // window is the per-window runtime view. None of it is persisted: a restored window starts with no running turn
@@ -466,7 +467,7 @@ func (m *Manager) Deliver(d Delivery) []Effect {
 	l := &Lease{
 		Request: d.Request, Session: d.Session, Window: d.Window, Agent: d.Agent,
 		PID: d.PID, ProcStart: d.ProcStart, State: Pending, Opened: m.now(), Seq: m.seq, Strict: d.Strict,
-		Project: d.Project,
+		Project: d.Project, Deadline: d.Deadline,
 	}
 	if l.Agent == "" {
 		l.Agent = Claude

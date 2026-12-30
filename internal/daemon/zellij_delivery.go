@@ -54,7 +54,7 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 	if binding.TypedDeliveryDisabled || binding.Zellij == nil || !TerminalTypedReady(req.TargetSessionID, session.PID) {
 		return false
 	}
-	cont := req.SenderDeviceID == approvalContinuationSender
+	cont := isContinuation(ctx) // set by continueAfterApproval only, never from the wire
 	held, claimed := rt.leases().claimInject(req.ID, cont)
 	if held {
 		return true // already typed here, or waiting its turn to be (its lease owns it): never typed twice
@@ -64,6 +64,18 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		return true // that attempt types it, or gives it back to the wait
 	}
 	defer rt.leases().releaseInject(req.ID)
+	if cont {
+		// Before any screen or draft work: a continuation waits while the task it continues is open, and stops for
+		// good when it can never be typed here (its wait sends nothing more).
+		switch st, why := rt.leases().continuationState(req.ID, req.TargetSessionID); st {
+		case contLater:
+			rt.noteTypedBlock(req.ID, why)
+			return false
+		case contEnded:
+			deps.logf("agent-bridge: not continuing %s: %s", req.ID, why)
+			return true
+		}
+	}
 	if rt.hub().busyWith(req.TargetSessionID) {
 		// A task delivered through the channel is still open there: one kind of task per window at a time.
 		rt.noteTypedBlock(req.ID, "the previous message to this session is still being worked on")
