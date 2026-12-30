@@ -399,8 +399,8 @@ func TestLeaseReview4_DeliverOfAnEndedRequestIsDropped(t *testing.T) {
 				t.Fatal("typed an ended request")
 				return pasteConfirmed
 			}}
-		if got := tl.deliver(context.Background(), d, rigPID, false); got != deliverDropped {
-			t.Fatalf("pruned=%v: deliver = %v, want dropped", pruned, got)
+		if got := tl.deliver(context.Background(), d, rigPID, false); got != deliverEnded {
+			t.Fatalf("pruned=%v: deliver = %v, want ended", pruned, got)
 		}
 		tl.flush()
 		if got := r.c.of("req-b", "failed"); len(got) != 2 {

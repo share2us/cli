@@ -192,8 +192,16 @@ func (t *typedLeases) resendEnded(ctx context.Context, req string) bool {
 	return true
 }
 
+// finalsSnapshotHook, when set (tests), runs right after saveFinals took its snapshot.
+var finalsSnapshotHook func()
+
 // saveFinals writes the final records (trimmed to the ended-id window).
+//
+// The snapshot is taken inside finalsMu, so writes land in the order their snapshots were taken: an older snapshot
+// can never overwrite a newer one.
 func (t *typedLeases) saveFinals() {
+	t.finalsMu.Lock()
+	defer t.finalsMu.Unlock()
 	t.mu.Lock()
 	path := typedFinalsPath(t.path)
 	cut := time.Now().Add(-lease.EndedKeep)
@@ -214,11 +222,12 @@ func (t *typedLeases) saveFinals() {
 	}
 	logf := t.logf
 	t.mu.Unlock()
+	if finalsSnapshotHook != nil {
+		finalsSnapshotHook()
+	}
 	if path == "" {
 		return
 	}
-	t.finalsMu.Lock()
-	defer t.finalsMu.Unlock()
 	data, err := json.Marshal(list)
 	if err == nil {
 		err = lease.WriteOwnerOnly(path, data)

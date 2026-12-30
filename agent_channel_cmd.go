@@ -137,14 +137,15 @@ func (a app) agentHook(args []string) int {
 		if !ok || !resp.OK {
 			// The daemon answered "nothing guards this session" (or is down). A marker that outlives that is an
 			// orphan: the daemon has no open task in this window. Each marker is cleared once old enough, and the
-			// tool call is denied while any is left.
+			// tool call is denied while any is left. A placeholder (a marker whose record is unknown) goes through the
+			// same rule: one that does not parse is removed once old enough; one that cannot be read at all stays.
 			age := daemon.OrphanGuardAgeDaemonDown
 			if ok {
 				age = daemon.OrphanGuardAgeDaemonUp
 			}
 			var left []string
 			for _, g := range daemon.TypedGuards(in.SessionID) {
-				if g.Placeholder || !daemon.ClearOrphanTypedGuard(in.SessionID, g.Request, age) {
+				if !daemon.ClearOrphanTypedGuard(in.SessionID, g.Request, age) {
 					left = append(left, g.Request)
 				}
 			}

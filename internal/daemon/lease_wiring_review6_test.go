@@ -180,21 +180,17 @@ func TestLeaseReview6_RestoredSubmittedLeaseCancelSaysNothingFalse(t *testing.T)
 	}
 }
 
-// 3b. ...while a restored lease whose text was typed but never submitted still gets the notice.
+// 3b. ...while a restored lease known to be unsubmitted (saved Entered=no: cancelled before Enter) still gets the
+// notice. (Since round 8 an unconfirmed paste is saved as unknown and gets none: TestLeaseReview8_UnconfirmedPasteClaimsNothing.)
 func TestLeaseReview6_RestoredUnsubmittedLeaseCancelStillNotifies(t *testing.T) {
 	r := newLeaseRig(t)
-	r.z.pasteErrs = 1
-	r.z.onPasteErr = func() {
-		r.z.mu.Lock()
-		r.z.live.text = "owner words "
-		r.z.mu.Unlock()
-	}
-	r.deliver("req-a")
-	if l := leaseOf(r.rt, "req-a"); l.Entered != lease.EnterNo || !l.Unverified {
-		t.Fatalf("lease = %+v", l)
-	}
+	saveLeases(t, lease.Lease{Request: "req-a", Session: "win-1", Window: rigWin(), Agent: lease.Claude, PID: rigPID,
+		ProcStart: 777, State: lease.Typed, Unverified: true, PasteSent: true, Entered: lease.EnterNo, Opened: time.Now(), Seq: 1})
 	n := &lockedNotifier{}
-	rt2 := r.restartWith(n, true)
+	rt2 := r.restartWith(n, false)
+	if l := leaseOf(rt2, "req-a"); l.Entered != lease.EnterNo {
+		t.Fatalf("restored lease = %+v", l)
+	}
 	r.c.cancel("req-a")
 	rt2.leases().sweep(context.Background())
 	rt2.leases().flush()

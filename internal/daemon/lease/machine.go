@@ -1078,6 +1078,21 @@ func (m *Manager) Abandon(req, reason string) []Effect {
 	return m.end(l, effs)
 }
 
+// Rehome moves a detached lease that was never handed to a paste to another process window of its session (the
+// session was resumed in a new Claude process after a restart, and the server handed the request over again there).
+// Nothing was ever typed for it, so it may be typed in the new window; both windows' guards follow.
+func (m *Manager) Rehome(req, win string, pid int, procStart int64) []Effect {
+	l, ok := m.leases[req]
+	if !ok || !l.open() || l.State != Pending || !l.Detached || l.PasteSent || l.PasteInFlight || l.Window == win {
+		return nil
+	}
+	old := l.Window
+	l.Window, l.PID, l.ProcStart = win, pid, procStart
+	m.win(win)
+	effs := m.syncGuard(old, nil)
+	return m.syncGuard(win, effs)
+}
+
 // Stale: row 41. One release ask per lease open past StaleAfter; no state change.
 func (m *Manager) Stale() []Effect {
 	var effs []Effect

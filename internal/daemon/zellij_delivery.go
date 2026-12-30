@@ -274,6 +274,17 @@ func (rt *Runtime) typedInject(ctx context.Context, client AgentClient, runner A
 		notTyped("")
 		deps.logf("agent-bridge: not typing %s: it already ended here, or another window's task holds it", req.ID)
 		return true
+	case deliverEnded:
+		// It ended here before (its final went out again): nothing typed now. The draft and the slot go back; the
+		// start record stays, since the request did start here.
+		if stash.text != "" {
+			rt.putBackDraft(ctx, z, pane, req, stash)
+		}
+		if reserved {
+			rt.refundTypedDelivery(req.TargetSessionID)
+		}
+		deps.logf("agent-bridge: not typing %s: it already ended here", req.ID)
+		return true
 	case deliverAlready:
 		// A lease already owns it (typed or queued by another attempt): this one typed nothing. The draft and the
 		// slot go back; the start record stays, since that lease's task did start.

@@ -159,6 +159,9 @@ type typedLeases struct {
 	logf     func(string, ...any)
 	lastPoll map[string]time.Time // request -> last cancel poll
 	polling  map[string]bool      // request -> a cancel poll is queued or running (pollCancel)
+	// detachedAt: when a restored lease was detached (no text here, never typed). It guards its window only for
+	// detachedGuardMax after that: nothing of it can run there until the server hands it over again.
+	detachedAt map[string]time.Time
 
 	qmu     sync.Mutex
 	qcond   *sync.Cond
@@ -169,7 +172,7 @@ type typedLeases struct {
 func newTypedLeases(rt *Runtime) *typedLeases {
 	t := &typedLeases{
 		rt: rt, m: lease.NewManager(time.Now), dels: map[string]*leaseDelivery{}, denied: map[string][]string{},
-		awaiting: map[string][]string{}, pasting: map[string]string{}, lastPoll: map[string]time.Time{}, polling: map[string]bool{},
+		awaiting: map[string][]string{}, pasting: map[string]string{}, lastPoll: map[string]time.Time{}, polling: map[string]bool{}, detachedAt: map[string]time.Time{},
 		unread: map[string]int{}, injecting: map[string]bool{}, goneAt: map[string]time.Time{}, finals: map[string]*finalRecord{}, saveCh: make(chan struct{}, 1), logf: func(string, ...any) {},
 	}
 	t.qcond = sync.NewCond(&t.qmu)
@@ -470,9 +473,13 @@ func (t *typedLeases) isOpen(req string) bool {
 func (t *typedLeases) guarded(session string) (on, strict bool, holder lease.Lease) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	now := time.Now()
 	for _, l := range t.m.Open() {
 		if l.Session != session {
 			continue
+		}
+		if at, ok := t.detachedAt[l.Request]; ok && l.Detached && !l.PasteSent && now.Sub(at) >= detachedGuardMax {
+			continue // restored without its text and never typed: nothing of it can run in the window
 		}
 		if !on {
 			holder = l
@@ -549,9 +556,13 @@ const (
 	// deliverQueued: the lease owns the task but its paste waits its turn in the window (the machine pastes it
 	// later, re-checking the window then); nothing was typed yet.
 	deliverQueued
-	// deliverDropped: nothing was typed and nothing will be: the request ended here recently, or a lease for it
-	// already exists in another process's window. The caller gives back what it took (draft, slot, start record).
+	// deliverDropped: nothing was typed and nothing will be here: a lease for it already exists in another process's
+	// window (detached there, and not one this window may take over). The caller gives back what it took (draft,
+	// slot, start record).
 	deliverDropped
+	// deliverEnded: the request already ended here (its final status was sent again). Nothing was typed; the caller
+	// gives back the slot and the draft, but keeps the start record: the request did start here before.
+	deliverEnded
 	// deliverAlready: a lease already owns the request (another attempt typed or queued it). Nothing was typed by
 	// this one; it gives back what it took (draft, slot) but leaves the request's start record to that lease.
 	deliverAlready
@@ -563,12 +574,21 @@ const (
 func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, busy bool) deliverResult {
 	session := d.req.TargetSessionID
 	win := leaseWin(session, pid)
+	start := int64(0)
+	if st, ok := processStartTime(pid); ok {
+		start = int64(st)
+	}
 	t.mu.Lock()
-	if l, ok := t.m.Get(d.req.ID); ok && !(l.Detached && l.Window == win) {
+	l, ok := t.m.Get(d.req.ID)
+	// A detached lease (restored without its text, never pasted) in another process window of the same session and
+	// project moves to this window: the session was resumed in a new Claude process, and nothing was ever typed.
+	rehome := ok && l.Detached && l.Window != win && l.Session == session && l.State == lease.Pending && !l.PasteSent &&
+		l.Project != "" && l.Project == d.project
+	if ok && !(l.Detached && (l.Window == win || rehome)) {
 		t.mu.Unlock()
 		if l.State == lease.Ended {
 			t.resendEnded(ctx, d.req.ID) // handed over again: the server never heard its final
-			return deliverDropped
+			return deliverEnded
 		}
 		if l.Detached {
 			return deliverDropped // nothing typed here, and the lease that holds it is not this one to type
@@ -587,14 +607,16 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 		return deliverRefused // no fail-closed marker: type nothing
 	}
 	t.dels[d.req.ID] = d
-	start := int64(0)
-	if st, ok := processStartTime(pid); ok {
-		start = int64(st)
-	}
+	attached := false
 	effs := t.applyLocked(func(m *lease.Manager) []lease.Effect {
 		if l, ok := m.Get(d.req.ID); ok && l.Detached {
-			// Restored without its text: the server handed it over again, so it is typed now (once).
-			return append(m.Screen(win, busy, false), m.Attach(d.req.ID)...)
+			// Restored without its text: the server handed it over again, so it is typed now (once), in this window.
+			attached = true
+			var effs []lease.Effect
+			if l.Window != win {
+				effs = m.Rehome(d.req.ID, win, pid, start)
+			}
+			return append(append(effs, m.Screen(win, busy, false)...), m.Attach(d.req.ID)...)
 		}
 		return m.Deliver(lease.Delivery{Request: d.req.ID, Session: session, Window: win, Agent: lease.Claude,
 			PID: pid, ProcStart: start, Busy: busy, Strict: d.strict || t.strict, Project: d.project})
@@ -605,7 +627,10 @@ func (t *typedLeases) deliver(ctx context.Context, d *leaseDelivery, pid int, bu
 		_ = EndTypedGuard(session, d.req.ID)
 		t.mu.Unlock()
 		t.resendEnded(ctx, d.req.ID)
-		return deliverDropped
+		return deliverEnded
+	}
+	if attached {
+		delete(t.detachedAt, d.req.ID) // attached again: it guards as any open lease
 	}
 	var mine bool
 	rest := effs[:0:0]
@@ -660,7 +685,9 @@ func (t *typedLeases) pasteDone(req, session string, out pasteOutcome) {
 		if out == pasteCancelled {
 			effs = append(effs, m.Cancel(req)...)
 		}
-		if out == pasteConfirmed || out == pasteUnconfirmed || out == pasteCancelled {
+		// Only what is known: Enter pressed on the confirmed text, or a cancel before Enter. An unconfirmed paste (an
+		// Enter that errored may still have landed; the owner may have pressed it) stays unknown.
+		if out == pasteConfirmed || out == pasteCancelled {
 			m.MarkEntered(req, out == pasteConfirmed)
 		}
 		return append(effs, m.PasteResult(req, out == pasteConfirmed)...)
@@ -862,6 +889,9 @@ func (t *typedLeases) pollCancel(client AgentClient, req string) {
 	})
 }
 
+// detachedGuardMax bounds how long a restored, detached, never-typed lease keeps its window guarded (guarded).
+var detachedGuardMax = 2 * time.Minute
+
 // leaseDeliveryKeep: how long a delivery's runtime record outlives its lease in the machine. Its final status may
 // still be queued for the effect worker, which needs the record (the sender's client, the hop details, the slot to
 // give back).
@@ -888,6 +918,7 @@ func (t *typedLeases) forgetGone(now time.Time) {
 			delete(t.awaiting, req)
 			delete(t.lastPoll, req)
 			delete(t.goneAt, req)
+			delete(t.detachedAt, req)
 		}
 	}
 }
@@ -1085,6 +1116,7 @@ func (t *typedLeases) restore() int {
 		// deadline, which ends it as not started).
 		if l.State == lease.Pending && !l.PasteSent {
 			effs = append(effs, t.m.Detach(l.Request)...)
+			t.detachedAt[l.Request] = time.Now()
 		}
 		n++
 	}
@@ -1363,12 +1395,8 @@ func (t *typedLeases) sendStatus(ctx context.Context, s lease.SendStatus) {
 		reminded, enter, pasteSent = l.Reminded, l.Entered, l.PasteSent
 	}
 	denied, awaiting := t.denied[s.Request], t.awaiting[s.Request]
-	if d != nil {
-		// This daemon ran the paste: it knows (a restored lease has no delivery and reads the saved answer).
-		enter = lease.EnterNo
-		if d.entered {
-			enter = lease.EnterYes
-		}
+	if d != nil && d.entered {
+		enter = lease.EnterYes // this daemon pressed Enter on the confirmed text (otherwise the lease's record holds)
 	}
 	approvals := d != nil && d.approvalSeen
 	t.mu.Unlock()
