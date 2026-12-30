@@ -132,6 +132,13 @@ func HookDecisionFrom(cwd, dir, tool string, input map[string]any, forceRestrict
 			}
 			path = dir
 		}
+		// A relative path is relative to the folder the session is in, not the project root; unknown, it is asked.
+		if path != "" && !filepath.IsAbs(path) && !strings.HasPrefix(path, "~") {
+			if dir == "" {
+				return true, "Share2Us: a delivered prompt must name an absolute path here."
+			}
+			path = filepath.Join(dir, path)
+		}
 		// Grep searches a whole folder: outside the project it may name a file only (see readCommandInside).
 		// Claude's Glob runs ripgrep --files --glob, where even a pattern without a slash (`*.conf`, `*`) matches at
 		// every depth: outside the project any Glob walks the whole folder, so it is refused there. Claude's LS lists

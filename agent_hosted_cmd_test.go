@@ -247,3 +247,31 @@ func TestGuardedSearchWithNoPathUsesTheCurrentFolder(t *testing.T) {
 		}
 	}
 }
+
+// Review round 20: a relative Grep path is relative to the session's current folder, not the bound project.
+func TestGuardedRelativeGrepPathUsesTheCurrentFolder(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	sub := filepath.Join(project, "src")
+	for _, d := range []string{filepath.Join(outside, "ssh"), filepath.Join(project, "ssh"), filepath.Join(sub, "pkg")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := daemon.BindSessionInPane(project, "claude", "", "sess-3", nil); err != nil {
+		t.Fatal(err)
+	}
+	run := func(cwd, path string) string {
+		var buf bytes.Buffer
+		f := &fakeApprovalDaemon{decision: "deny"}
+		(app{stdout: &buf}).guardedToolUse(hookInput{SessionID: "sess-3", CWD: cwd, ToolName: "Grep",
+			ToolInput: map[string]any{"pattern": "x", "path": path}}, false, "req-1", withGuardHolder, 0, f.call, false, nil)
+		return buf.String()
+	}
+	if out := run(outside, "ssh"); !strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Errorf("Grep path ssh from %s (outside the project) was allowed: %q", outside, out)
+	}
+	if out := run(sub, "pkg"); strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Errorf("Grep path pkg from %s (inside the project) was refused: %q", sub, out)
+	}
+}

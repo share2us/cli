@@ -891,6 +891,13 @@ func exactActionAllowed(place grantPlace, tool, text string) bool {
 // stays in the project, git runs in the project's own repository, and no word names a private path. An exact grant
 // (`git log`, `rg password`) gets them too: run from another folder, the same text reads something else.
 func placeAllowsBash(place grantPlace, text string) bool {
+	text = strings.TrimSuffix(text, outsideSandboxTag)
+	// Whitelist: an exact grant covers only text whose words the guard reads exactly as the shell does. Expansion
+	// (`$`, backticks, `<(` `>(`), a backslash-newline or an unbalanced quote can turn the text into other words
+	// (`$'\x63d'` is `cd`), so text holding any of them is not covered.
+	if !shellTextReadable(text) {
+		return false
+	}
 	// Every simple command in it (`ls && git -C /x log`), split at unquoted ; | & and newlines. After a `cd`, later
 	// commands run in a folder the checks cannot know: not covered.
 	parts, ok := splitShellQuoted(strings.TrimSuffix(text, outsideSandboxTag))
@@ -956,6 +963,38 @@ func simpleCommandPlaceAllowed(place grantPlace, text string) bool {
 		}
 	}
 	return true
+}
+
+// shellTextReadable: no expansion, line continuation or open quote outside single quotes. In double quotes `$`, a
+// backtick and backslash-newline count too.
+func shellTextReadable(s string) bool {
+	rs := []rune(s)
+	var quote rune
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		switch {
+		case quote == '\'':
+			if r == '\'' {
+				quote = 0
+			}
+		case r == '$' || r == '`':
+			return false
+		case r == '\\':
+			if i+1 >= len(rs) || rs[i+1] == '\n' {
+				return false
+			}
+			i++
+		case quote == '"':
+			if r == '"' {
+				quote = 0
+			}
+		case r == '\'' || r == '"':
+			quote = r
+		case (r == '<' || r == '>') && i+1 < len(rs) && rs[i+1] == '(':
+			return false
+		}
+	}
+	return quote == 0
 }
 
 // shellKeywords: words that start a compound command when they come first.
@@ -1519,10 +1558,10 @@ func grantWords(s string, lenient bool) ([]string, bool) {
 			case r == '"':
 				quote = 0
 			case r == '\\':
-				if i+1 >= len(rs) {
-					return nil, false
+				if i+1 >= len(rs) || rs[i+1] == '\n' {
+					return nil, false // a line continuation joins words the guard would read apart
 				}
-				if n := rs[i+1]; n == '"' || n == '\\' || n == '`' || n == '$' || n == '\n' {
+				if n := rs[i+1]; n == '"' || n == '\\' || n == '`' || n == '$' {
 					b.WriteRune(n)
 				} else {
 					b.WriteRune('\\')
@@ -1534,8 +1573,10 @@ func grantWords(s string, lenient bool) ([]string, bool) {
 			}
 		case r == '\'' || r == '"':
 			quote, started = r, true
+		case r == '$' && i+1 < len(rs) && (rs[i+1] == '\'' || rs[i+1] == '"'):
+			return nil, false // $'...' decodes escapes and $"..." translates: not the plain quoted text
 		case r == '\\':
-			if i+1 >= len(rs) {
+			if i+1 >= len(rs) || rs[i+1] == '\n' {
 				return nil, false
 			}
 			i++

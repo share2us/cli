@@ -1418,3 +1418,74 @@ func TestSearchWithNoPathAndNoFolderIsAsked(t *testing.T) {
 		}
 	}
 }
+
+// Review round 20: an exact grant covers only text whose words the guard reads exactly as the shell does: no
+// expansion ($, backticks, process substitution), no backslash-newline, no unbalanced quote.
+func TestGrantPrefixRoundTwenty(t *testing.T) {
+	for _, text := range []string{
+		"c\\\nd sub && git log",
+		"git\\\n log",
+		`$'\x63d' sub && git log`,
+		`$"cd" sub && git log`,
+		"echo $(cd sub && git log)",
+		"cat <(cd sub; git log)",
+		"diff >(cat) x",
+		"echo `cd sub && git log`",
+		`cat "$HOME"/x`,
+		`cat "a` + "`id`" + `"`,
+		"cat \"a\\\nb\"",
+		"cat ${HOME}/x",
+		`cat 'unbalanced`,
+	} {
+		if grantPrefixCovers(testAt, "Bash", text, text) {
+			t.Errorf("the exact grant %q covered itself", text)
+		}
+	}
+	for _, text := range []string{"ls && cat testdata/x", `grep 'a$b' testdata`, `cat "a b.txt"`, "grep 'a`b' testdata"} {
+		if !grantPrefixCovers(testAt, "Bash", text, text) {
+			t.Errorf("the exact grant %q no longer covers itself", text)
+		}
+	}
+	// grantWords itself: no word is read from a backslash-newline or an unquoted $'...' / $"...".
+	for _, s := range []string{"c\\\nd", "\"a\\\nb\"", `$'\x63d'`, `$"cd"`} {
+		if _, ok := grantWords(s, true); ok {
+			t.Errorf("grantWords(%q) read words the shell reads differently", s)
+		}
+	}
+	if w, ok := grantWords(`grep 'a$b' "c d"`, false); !ok || len(w) != 3 {
+		t.Errorf("grantWords refused plain quoted words: %q %v", w, ok)
+	}
+}
+
+// Round 20: a relative path for Grep, Glob, LS or Read is judged from the command's folder; unknown, it is asked.
+func TestRelativeToolPathUsesTheFolder(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	project, outside := t.TempDir(), t.TempDir()
+	sub := filepath.Join(project, "src")
+	for _, d := range []string{filepath.Join(outside, "ssh"), filepath.Join(sub, "pkg"), filepath.Join(project, "ssh")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(outside, "notes.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		dir, tool string
+		input     map[string]any
+		deny      bool
+	}{
+		{outside, "Grep", map[string]any{"pattern": "x", "path": "ssh"}, true},
+		{outside, "LS", map[string]any{"path": "ssh"}, true},
+		{outside, "Glob", map[string]any{"pattern": "*", "path": "ssh"}, true},
+		{outside, "Read", map[string]any{"file_path": "notes.txt"}, true},
+		{"", "Grep", map[string]any{"pattern": "x", "path": "src"}, true},
+		{sub, "Grep", map[string]any{"pattern": "x", "path": "pkg"}, false},
+		{sub, "LS", map[string]any{"path": "pkg"}, false},
+		{sub, "Read", map[string]any{"file_path": "pkg/a.go"}, false},
+	} {
+		if deny, why := HookDecisionFrom(project, c.dir, c.tool, c.input, false); deny != c.deny {
+			t.Errorf("%s %v from %q: deny=%v (%s), want %v", c.tool, c.input, c.dir, deny, why, c.deny)
+		}
+	}
+}
