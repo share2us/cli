@@ -1624,15 +1624,12 @@ func TestExactSearchHonoursStrict(t *testing.T) {
 	if _, err := WriteEnforcedReadPaths(project, []string{outside}); err != nil {
 		t.Fatal(err)
 	}
-	rel, err := filepath.Rel(project, file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := ActionText("Grep", map[string]any{"pattern": "x", "path": rel})
-	if !grantPrefixCovers(grantPlace{project: project, cwd: project}, "Grep", text, text) {
+	// Run from the read folder (round 27: a `..` outside the project is never followed, so no `../` path).
+	text := ActionText("Grep", map[string]any{"pattern": "x", "path": filepath.Base(file)})
+	if !grantPrefixCovers(grantPlace{project: project, cwd: outside}, "Grep", text, text) {
 		t.Fatalf("the exact grant %q is not covered with its read folder", text)
 	}
-	if grantPrefixCovers(grantPlace{project: project, cwd: project, strict: true}, "Grep", text, text) {
+	if grantPrefixCovers(grantPlace{project: project, cwd: outside, strict: true}, "Grep", text, text) {
 		t.Errorf("the exact grant %q used a read folder under the strict override", text)
 	}
 }
@@ -2035,6 +2032,177 @@ func TestRoundTwentySixProjectPlace(t *testing.T) {
 		l := "Read " + filepath.Join(c.project, "l")
 		if got := grantPrefixCovers(place, "Read", l, l); got != c.want {
 			t.Errorf("project %s: the exact grant %q covered %v, want %v", c.project, l, got, c.want)
+		}
+	}
+}
+
+// Review round 27, 1: the protected-file globs are judged from the project root, so a project inside a Claude worktree
+// (`/repo/.claude/worktrees/wt`) can edit its own files; paths outside the project keep absolute matching.
+func TestProtectedFilesAreJudgedFromTheProjectRoot(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	repo := t.TempDir()
+	project := filepath.Join(repo, ".claude", "worktrees", "wt")
+	if err := os.MkdirAll(filepath.Join(project, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(project, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	in := func(rel string) string { return filepath.Join(project, rel) }
+	if err := os.Symlink(filepath.Join(repo, ".claude", "settings.json"), in("up")); err != nil {
+		t.Skip(err)
+	}
+	if err := os.Symlink(in(".claude"), in("cfg")); err != nil {
+		t.Fatal(err)
+	}
+	place := grantPlace{project: project, cwd: project}
+	edit := func(p string) map[string]any {
+		return map[string]any{"file_path": p, "old_string": "a", "new_string": "b"}
+	}
+	// The same project named through a link to it.
+	via := filepath.Join(t.TempDir(), "wt")
+	if err := os.Symlink(project, via); err != nil {
+		t.Fatal(err)
+	}
+	if SelfProtected(via, "Edit", edit(filepath.Join(via, "src", "a.go"))) {
+		t.Error("an edit in a worktree project named through a link is self-protected")
+	}
+	for _, p := range []string{in("src/a.go"), in("README.md")} {
+		if SelfProtected(project, "Edit", edit(p)) {
+			t.Errorf("an edit of %s in a worktree project is self-protected", p)
+		}
+		if deny, why := HookDecision(project, "Edit", edit(p), false); deny {
+			t.Errorf("a delivered edit of %s in a worktree project is refused: %s", p, why)
+		}
+		if !grantPrefixCovers(place, "Edit", "Edit "+project+"/", ActionText("Edit", edit(p))) {
+			t.Errorf("Edit %s/ does not cover %s", project, p)
+		}
+	}
+	if !grantPrefixCovers(place, "Bash", "cp ", "cp x src/a.go") {
+		t.Error("`cp ` does not cover writing a plain file in a worktree project")
+	}
+	for _, p := range []string{in(".claude/settings.json"), in("CLAUDE.md"), in("up"), in("cfg/x"), filepath.Join(repo, ".claude", "hooks", "h"),
+		filepath.Join(t.TempDir(), ".github", "workflows", "ci.yml")} {
+		if !SelfProtected(project, "Edit", edit(p)) {
+			t.Errorf("an edit of %s is not self-protected", p)
+		}
+	}
+	if grantPrefixCovers(place, "Bash", "cp ", "cp x up") || grantPrefixCovers(place, "Bash", "cp ", "cp x cfg/x") {
+		t.Error("`cp ` covers writing through a link to a protected file")
+	}
+}
+
+// Review round 27, 2: `..` after a folder link leaves where the link leads, not where its name is
+// (`/srv/app/current/../notes.txt`). Outside the project any `..` is refused; inside, it is followed as the kernel does.
+func TestDotDotAfterALinkIsFollowedPhysically(t *testing.T) {
+	cfg := t.TempDir()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return cfg, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	base := t.TempDir()
+	app, releases := filepath.Join(base, "app"), filepath.Join(base, "releases")
+	for _, d := range []string{filepath.Join(releases, "v3"), app} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{filepath.Join(releases, "notes.txt"), filepath.Join(app, "notes.txt")} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(releases, "v3"), filepath.Join(app, "current")); err != nil {
+		t.Skip(err)
+	}
+	project := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(project, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(releases, "v3"), filepath.Join(project, "cur")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteEnforcedReadPaths(project, []string{app}); err != nil {
+		t.Fatal(err)
+	}
+	tricky := filepath.Join(app, "current") + "/../notes.txt"
+	bash := func(cmd string) map[string]any { return map[string]any{"command": cmd} }
+	// The read folder holds app/notes.txt, not releases/notes.txt.
+	if deny, why := HookDecisionFrom(project, project, "Bash", bash("cat "+filepath.Join(app, "notes.txt")), false); deny {
+		t.Fatalf("a plain read in the read folder is refused: %s", why)
+	}
+	for _, c := range []struct {
+		tool  string
+		input map[string]any
+	}{
+		{"Bash", bash("cat " + tricky)}, {"Bash", bash("cat " + app + "/./x/../notes.txt")}, {"Read", map[string]any{"file_path": tricky}},
+		{"Grep", map[string]any{"pattern": "x", "path": tricky}}, {"Bash", bash("cat cur/../notes.txt")},
+		{"Read", map[string]any{"file_path": "cur/../notes.txt"}}, {"Bash", bash("cat " + project + "/cur/../notes.txt")},
+	} {
+		if deny, _ := HookDecisionFrom(project, project, c.tool, c.input, false); !deny {
+			t.Errorf("%s %v was allowed", c.tool, c.input)
+		}
+	}
+	// Inside the project a `..` that stays inside is fine.
+	for _, cmd := range []string{"cat src/../go.mod", "cat " + project + "/src/../go.mod"} {
+		if deny, why := HookDecisionFrom(project, project, "Bash", bash(cmd), false); deny {
+			t.Errorf("%q was refused: %s", cmd, why)
+		}
+	}
+	if deny, _ := HookDecisionRemote(project, "Bash", bash("cat "+project+"/src/../go.mod"), false); !deny {
+		t.Error("a remote read with `..` was allowed")
+	}
+	// Grants.
+	place := grantPlace{project: project, cwd: project}
+	for _, c := range []struct{ tool, pattern, text string }{
+		{"Read", "Read " + project + "/", "Read " + project + "/cur/../notes.txt"},
+		{"Read", "Read " + project + "/cur/../notes.txt", "Read " + project + "/cur/../notes.txt"},
+		{"Bash", "cat cur/../notes.txt", "cat cur/../notes.txt"},
+		{"Bash", "cat " + tricky, "cat " + tricky},
+	} {
+		if grantPrefixCovers(place, c.tool, c.pattern, c.text) {
+			t.Errorf("%q covered %q", c.pattern, c.text)
+		}
+	}
+	if !grantPrefixCovers(place, "Bash", "cat src/../go.mod", "cat src/../go.mod") {
+		t.Error("an exact grant with a `..` that stays in the project is not covered")
+	}
+	for _, in := range []map[string]any{{"pattern": "x", "path": tricky}, {"pattern": "x", "path": "cur/../notes.txt"}} {
+		text := ActionText("Grep", in)
+		if grantPrefixCovers(place, "Grep", text, text) {
+			t.Errorf("the exact grant %q is covered", text)
+		}
+	}
+	if grantPrefixCovers(grantPlace{project: project}, "Bash", "cat cur/../notes.txt", "cat cur/../notes.txt") {
+		t.Error("with the folder unknown, an exact grant with `..` after a link is covered")
+	}
+	// The helpers: a relative path and a search root are joined without cleaning, then followed physically.
+	if insideDir(project, "cur/../notes.txt") {
+		t.Error("insideDir judged `cur/..` lexically")
+	}
+	if searchStaysInProject(place, "rg", []string{"x", "cur/.."}) {
+		t.Error("a search root `cur/..` was judged lexically")
+	}
+	// An exact path grant, relative or absolute, inside the project: `..` after a link in the project that leads into a
+	// secrets folder lands there.
+	if err := os.MkdirAll(filepath.Join(project, "secrets", "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(project, "secrets", "sub"), filepath.Join(project, "l")); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"Read cur/../notes.txt", "Read " + project + "/l/../k"} {
+		if grantPrefixCovers(place, "Read", text, text) {
+			t.Errorf("the exact grant %q is covered", text)
+		}
+	}
+	// A Codex patch path: relative to the command's folder, `..` followed physically.
+	calls, err := CodexToolCalls(project, "apply_patch", map[string]any{"command": "*** Begin Patch\n*** Update File: cur/../notes.txt\n@@\n-a\n+b\n*** End Patch\n"})
+	if err != nil || len(calls) == 0 {
+		t.Fatalf("patch calls: %v %v", calls, err)
+	}
+	for _, c := range calls {
+		if deny, _ := HookDecisionFrom(project, project, c.Tool, c.Input, false); !deny {
+			t.Errorf("the patch edit %v was allowed", c.Input)
 		}
 	}
 }

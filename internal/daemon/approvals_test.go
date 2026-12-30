@@ -239,11 +239,8 @@ func TestApprovalCheckHonoursStrict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rel, err := filepath.Rel(project, file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := ActionText("Grep", map[string]any{"pattern": "x", "path": rel}) // relative: an absolute path is as approved
+	// Relative (an absolute path is as approved), run from the read folder: a `..` outside the project is not followed.
+	text := ActionText("Grep", map[string]any{"pattern": "x", "path": filepath.Base(file)})
 	runtime := rt()
 	future := time.Now().Add(time.Hour)
 	runtime.setApprovalBridge(&approvalsFake{grants: []clicore.ActionGrant{
@@ -251,7 +248,7 @@ func TestApprovalCheckHonoursStrict(t *testing.T) {
 	}}, nil, keyedDeps())
 	check := func(strict string) string {
 		resp := runtime.approvalCheck(context.Background(), map[string]string{"session": "win-1", "tool": "Grep", "text": text,
-			"reason": "guard", "cwd": project, "strict": strict})
+			"reason": "guard", "cwd": outside, "strict": strict})
 		var out map[string]string
 		_ = json.Unmarshal(resp.Data, &out)
 		return out["decision"]

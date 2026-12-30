@@ -17,7 +17,8 @@ func readableBy(cwd string, readDirs []string, path string) bool {
 	if insideDir(cwd, path) {
 		return true
 	}
-	if len(readDirs) == 0 || !filepath.IsAbs(path) {
+	// Outside the project a `..` is not followed: after a folder link it leaves the link's target, not its folder.
+	if len(readDirs) == 0 || !filepath.IsAbs(path) || hasDotDot(path) {
 		return false
 	}
 	resolved, err := resolvedOrParent(path)

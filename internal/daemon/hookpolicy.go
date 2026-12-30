@@ -67,7 +67,8 @@ func inPlace(dir, path string, remote bool) bool {
 	if !remote {
 		return insideDir(dir, path)
 	}
-	if dir == "" || !filepath.IsAbs(path) {
+	// A remote disk's links are unknown, so a `..` (which may follow one) is not judged there.
+	if dir == "" || !filepath.IsAbs(path) || hasDotDot(path) {
 		return false
 	}
 	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
@@ -87,6 +88,10 @@ func hookDecision(cwd, dir string, remote bool, tool string, input map[string]an
 	priv := AgentPolicy(cwd, forceRestricted)
 	policy := CompileRules(LoadRules(cwd), priv)
 	for _, rule := range policy.DisallowedTools {
+		// The protected-file globs are judged from the project root in the edit branch below (protectedProjectPath).
+		if selfProtectionEdit(rule) {
+			continue
+		}
 		if ruleMatches(rule, tool, input) {
 			if rule == "Bash(git status:*)" || rule == "Bash(git blame:*)" {
 				// Never allowed in a delivered prompt, whatever the privilege: they can run a program named in the
@@ -118,7 +123,7 @@ func hookDecision(cwd, dir string, remote bool, tool string, input map[string]an
 			if !insideDir(cwd, path) {
 				return true, "Share2Us: a delivered prompt may edit files only inside this project (" + cwd + ")."
 			}
-			if protectedProjectPath(cwd, path) {
+			if protectedProjectPath(cwd, cwd, path) {
 				return true, "Share2Us: a delivered prompt may not edit agent instructions, hooks, auto-run files or Share2Us's settings."
 			}
 			if insideGitMetadata(cwd, path) {
@@ -175,7 +180,7 @@ func hookDecision(cwd, dir string, remote bool, tool string, input map[string]an
 			if dir == "" {
 				return true, "Share2Us: a delivered prompt must name an absolute path here."
 			}
-			path = filepath.Join(dir, path)
+			path = joinRaw(dir, path)
 		}
 		// Grep searches a whole folder: outside the project it may name a file only (see readCommandInside).
 		// Claude's Glob runs ripgrep --files --glob, where even a pattern without a slash (`*.conf`, `*`) matches at
@@ -245,7 +250,7 @@ func insideDir(dir, path string) bool {
 		return false
 	}
 	if !filepath.IsAbs(path) {
-		path = filepath.Join(dir, path)
+		path = joinRaw(dir, path)
 	}
 	base, err := filepath.EvalSymlinks(dir)
 	if err != nil {
@@ -403,11 +408,59 @@ func smallGitPointer(path, prefix string) (string, error) {
 	return value, nil
 }
 
-func resolvedOrParent(path string) (string, error) {
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+// joinRaw: dir and a relative p joined without cleaning, so a `..` in p is still there for physicalClean (filepath.Join
+// would drop `link/..` lexically).
+func joinRaw(dir, p string) string {
+	if p == "" {
+		return dir
 	}
+	return strings.TrimRight(dir, `/\`) + string(filepath.Separator) + p
+}
+
+// hasDotDot: p has a `..` segment (with either separator).
+func hasDotDot(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// physicalClean: absolute p cleaned as the kernel walks it: a `..` goes to the parent of where its prefix really is,
+// links followed (`/srv/app/current/../x` with current -> /srv/releases/v3 is /srv/releases/x). Without a `..` it is
+// filepath.Clean. A prefix that does not exist is taken as spelled (it holds no link yet).
+func physicalClean(p string) string {
+	if !hasDotDot(p) {
+		return filepath.Clean(p)
+	}
+	vol := filepath.VolumeName(p)
+	cur := vol + string(filepath.Separator)
+	for _, seg := range strings.FieldsFunc(p[len(vol):], func(r rune) bool { return r == '/' || r == filepath.Separator }) {
+		switch seg {
+		case ".":
+		case "..":
+			if r, err := filepath.EvalSymlinks(cur); err == nil {
+				cur = r
+			}
+			cur = filepath.Dir(cur)
+		default:
+			cur = filepath.Join(cur, seg)
+		}
+	}
+	return cur
+}
+
+func resolvedOrParent(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		path = joinRaw(wd, path)
+	}
+	// Each `..` leaves the folder its prefix really is (`current/..` with current a link), not the lexical parent.
+	path = physicalClean(path)
 	current := path
 	for {
 		if _, err := os.Lstat(current); err == nil {

@@ -141,7 +141,7 @@ func readCommandInsideAt(cwd, dir string, remote bool, readDirs []string, part s
 				if dir == "" {
 					return false
 				}
-				path = filepath.Join(dir, path)
+				path = joinRaw(dir, path)
 			}
 			if recursive && !inPlace(cwd, path, remote) || !readableAt(cwd, readDirs, path, remote) {
 				return false

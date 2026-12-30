@@ -56,10 +56,10 @@ func CodexToolCalls(dir, tool string, input map[string]any) ([]CodexToolCall, er
 				if dir == "" {
 					return nil, errors.New("Share2Us: the folder this patch applies in is unknown, so it is refused; use absolute paths.")
 				}
-				p = filepath.Join(dir, p)
+				p = joinRaw(dir, p)
 			}
 			// The whole patch goes with each file, so an approval covers this patch, not any later one to the file.
-			calls = append(calls, CodexToolCall{Tool: "Edit", Input: map[string]any{"file_path": filepath.Clean(p), "patch": patch}})
+			calls = append(calls, CodexToolCall{Tool: "Edit", Input: map[string]any{"file_path": physicalClean(p), "patch": patch}})
 		}
 		return calls, nil
 	case "spawn_agent":
