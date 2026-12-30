@@ -73,7 +73,7 @@ type Lease struct {
 	State         State     `json:"state"`
 	OwnedPromptID string    `json:"owned_prompt_id,omitempty"`
 	HasReport     bool      `json:"has_report,omitempty"`
-	Report        string    `json:"report,omitempty"` // sender text, already scanned by the caller; capped at MaxReportText
+	Report        string    `json:"report,omitempty"` // already-scanned sender text (see Manager.Report)
 	Unverified    bool      `json:"unverified,omitempty"`
 	FinalSent     bool      `json:"final_sent,omitempty"`
 	FinalStatus   Status    `json:"final_status,omitempty"` // the final status sent (picks the late follow-up reason)
@@ -84,6 +84,7 @@ type Lease struct {
 	ReleaseAsked  bool      `json:"release_asked,omitempty"`
 	EscSent       bool      `json:"esc_sent,omitempty"`
 	Opened        time.Time `json:"opened"`
+	EndedAt       time.Time `json:"ended_at,omitempty"`
 	Seq           uint64    `json:"seq"`
 
 	// Runtime only (not persisted; a restore starts these from zero).
@@ -104,9 +105,11 @@ func (l *Lease) open() bool { return l.State != Ended }
 // Effect is an action the caller performs. The machine never does I/O for these itself.
 type Effect interface{ isEffect() }
 
-// SendStatus tells the sender something. Text is the raw report (or fallback) text; the caller scans it and, when
-// Note is set, leads it with the ended-early note (WithEndedEarlyNote). LateFollowUp marks a report that arrived
-// after the request already went final (cancelled or deadline).
+// SendStatus tells the sender something. Text is a report exactly as the caller passed it to Report, which is
+// already secret-scanned sender text (the replyForSender equivalent: scan cap+margin, then cut), or, with NoReport,
+// the turn's last message, which the caller scans like any transcript reply before sending. When Note is set the
+// caller leads the text with the ended-early note (WithEndedEarlyNote). LateFollowUp marks a report that arrived
+// after the request already went final with a cancelled or failed status.
 type SendStatus struct {
 	Request      string
 	Status       Status

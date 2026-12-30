@@ -155,14 +155,19 @@ func TestLease_EndedEarly_DoneWithNote(t *testing.T) {
 		"interrupt":    func(h *harness) []Effect { return h.m.Interrupt(W, "P0") },
 		"release":      func(h *harness) []Effect { return h.m.Release("A") },
 		"deadline":     func(h *harness) []Effect { return h.m.Deadline("A") },
-		"process gone": func(h *harness) []Effect { return h.m.ProcessGone(W) },
+		"process gone": func(h *harness) []Effect { return h.m.ProcessGone(W, 42, 7) },
 	}
 	for name, ev := range cases {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
 			h.reported("A")
 			effs := h.do(ev(h))
-			h.wantState("A", Ended)
+			if name == "deadline" {
+				// The deadline sends done + note at once but keeps the lease (and guard) until its turn ends.
+				h.wantState("A", Lingering)
+			} else {
+				h.wantState("A", Ended)
+			}
 			s := wantOneFinal(t, effs, "A", StatusDone, true)
 			if s.Text != "result of A" {
 				t.Fatalf("text = %q", s.Text)
@@ -386,7 +391,7 @@ func TestCodexLease_EscWithoutHook_StaysOpen(t *testing.T) {
 	h.do(h.m.Quiet(W))
 	h.wantState("C", Typed)
 	h.wantGuard(W, true)
-	effs := h.do(h.m.ProcessGone(W))
+	effs := h.do(h.m.ProcessGone(W, 9, 1))
 	wantOneFinal(t, effs, "C", StatusFailed, false)
 	h.wantGuard(W, false)
 }

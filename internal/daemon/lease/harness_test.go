@@ -38,7 +38,7 @@ func (h *harness) do(effs []Effect) []Effect {
 func (h *harness) restart(alive bool) []Effect {
 	h.t.Helper()
 	path := filepath.Join(h.dir, "leases.json")
-	if err := Save(path, h.m.Open()); err != nil {
+	if err := Save(path, h.m.Persisted()); err != nil {
 		h.t.Fatalf("Save: %v", err)
 	}
 	ls, err := Load(path)

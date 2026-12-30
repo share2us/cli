@@ -13,6 +13,9 @@ import (
 // package daemon pins the two together.
 const MaxReportText = 4096
 
+// LateKeep bounds how long an ended lease is kept (and persisted) for a late follow-up.
+const LateKeep = 7 * 24 * time.Hour
+
 // Default timings (design "Checks used by the table"; staleGuardAfter in internal/daemon/guardrelease.go).
 const (
 	DefaultQuietAfter = 5 * time.Second
@@ -54,6 +57,8 @@ type window struct {
 	lastStop     time.Time // last Stop (zero = none since the last turn start)
 	lastActivity time.Time // last hook, paste, report or reminder: the idle clock
 	guard        bool
+	seen         map[string]bool // prompt ids seen in this window (bounded), to tell an older turn's late Stop
+	seenOrder    []string
 }
 
 // Manager holds every lease and applies the state table. It is not safe for concurrent use: the caller
@@ -118,6 +123,32 @@ func (m *Manager) Open() []Lease {
 		}
 	}
 	return out
+}
+
+// Persisted returns what Save writes: every open lease, plus ended leases still waiting for a possible late
+// follow-up (cancelled or failed final, no follow-up sent, ended less than LateKeep ago), so a late report after a
+// restart still reaches the sender.
+func (m *Manager) Persisted() []Lease {
+	var out []Lease
+	for _, l := range m.ordered() {
+		if l.open() || m.lateKept(l) {
+			out = append(out, *l)
+		}
+	}
+	return out
+}
+
+func (m *Manager) lateKept(l *Lease) bool {
+	return !l.open() && lateAllowed(l) && !l.LateSent && !l.HasReport && m.now().Sub(l.EndedAt) < LateKeep
+}
+
+// Prune drops ended leases that can no longer get a late follow-up.
+func (m *Manager) Prune() {
+	for req, l := range m.leases {
+		if !l.open() && !l.pasteInFlight && !m.lateKept(l) {
+			delete(m.leases, req)
+		}
+	}
 }
 
 // Forget drops an ended lease (the caller prunes ended leases once a late follow-up can no longer matter).
@@ -209,6 +240,7 @@ func (m *Manager) late(l *Lease, effs []Effect) []Effect {
 }
 
 func (m *Manager) end(l *Lease, effs []Effect) []Effect {
+	l.EndedAt = m.now()
 	l.State = Ended // a paste still in flight keeps the window's paste lock until its PasteResult
 	effs = m.syncGuard(l.Window, effs)
 	return m.pump(l.Window, effs)
@@ -259,7 +291,7 @@ func (m *Manager) pump(win string, effs []Effect) []Effect {
 			continue
 		}
 		if w.dialog && !l.force {
-			return effs
+			continue // waits for the dialog; a forced lease behind it may still go
 		}
 		l.pasteSent = true
 		l.pasteInFlight = true
@@ -290,6 +322,7 @@ func (m *Manager) turnStarted(win, id string) {
 	w := m.win(win)
 	w.turn = id
 	w.lastStop = time.Time{}
+	m.markSeen(w, id)
 	for _, l := range m.inWindow(win) {
 		l.turnEnded = false
 		if l.State == Interrupted {
@@ -297,6 +330,24 @@ func (m *Manager) turnStarted(win, id string) {
 		}
 	}
 }
+
+// markSeen records a prompt id as seen in the window, keeping the last maxSeen.
+func (m *Manager) markSeen(w *window, id string) {
+	if id == "" || w.seen[id] {
+		return
+	}
+	if w.seen == nil {
+		w.seen = map[string]bool{}
+	}
+	w.seen[id] = true
+	w.seenOrder = append(w.seenOrder, id)
+	if len(w.seenOrder) > maxSeen {
+		delete(w.seen, w.seenOrder[0])
+		w.seenOrder = w.seenOrder[1:]
+	}
+}
+
+const maxSeen = 64
 
 func (m *Manager) touch(win string) { m.win(win).lastActivity = m.now() }
 
@@ -396,8 +447,8 @@ func (m *Manager) PreToolUse(win, id string) []Effect {
 }
 
 // Report: rows 9 to 11. The text is held until the lease ends (owner 2026-12-30). text is the sender text the
-// caller has ALREADY secret-scanned (the machine and the lease file never see the raw report); it is stored capped
-// at MaxReportText on a rune boundary.
+// caller has ALREADY secret-scanned (the replyForSender equivalent, which scans cap+margin then cuts); the machine
+// and the lease file never see the raw report. capText here is only a safety cap on that already-scanned text.
 func (m *Manager) Report(req, text string) []Effect {
 	l, ok := m.leases[req]
 	if !ok {
@@ -421,6 +472,7 @@ func (m *Manager) Report(req, text string) []Effect {
 		if !l.HasReport {
 			l.HasReport = true
 			l.Report = text
+			l.turnEnded = ended
 		}
 	case Ended:
 		// Ended without a report after a cancelled or failed final: the report is the one late follow-up.
@@ -437,11 +489,21 @@ func (m *Manager) Report(req, text string) []Effect {
 func (m *Manager) Stop(win, id, lastMessage string) []Effect {
 	w := m.win(win)
 	m.touch(win)
-	w.turn = ""
-	w.lastStop = m.now()
+	// An older turn's late Stop (an id seen starting before the running one) does not end the running turn: it
+	// ends only a lease that owns that id. A Stop with an id never seen is the running turn's end (a queued or
+	// merged turn runs under an id no hook announced, live check 2026-12-30).
+	older := id != "" && w.turn != "" && id != w.turn && w.seen[id]
+	if !older {
+		w.turn = ""
+		w.lastStop = m.now()
+	}
+	m.markSeen(w, id)
 	var effs []Effect
 	for _, l := range m.inWindow(win) {
 		own := id != "" && l.OwnedPromptID == id
+		if older && !own {
+			continue
+		}
 		switch l.State {
 		case Reported:
 			if own {
@@ -460,6 +522,8 @@ func (m *Manager) Stop(win, id, lastMessage string) []Effect {
 		case Lingering:
 			if own {
 				effs = m.endLingering(l, effs) // row 36: its proven turn ended
+			} else if l.HasReport {
+				l.turnEnded = true // reported (deadline after report, or report after cancel): ends at quiet
 			}
 		}
 		// Typed, interrupted, reminded, pending: a turn end never ends an unreported lease (row 16).
@@ -493,6 +557,8 @@ func (m *Manager) quietLease(l *Lease, effs []Effect) []Effect {
 	switch {
 	case l.State == Reported && l.turnEnded:
 		return m.endReported(l, false, effs)
+	case l.State == Lingering && l.HasReport && l.turnEnded:
+		return m.endLingering(l, effs)
 	case l.State == Owned && l.ownStopped:
 		effs = m.final(l, SendStatus{Status: StatusDone, Text: l.lastMessage, NoReport: true}, effs)
 		return m.end(l, effs)
@@ -581,7 +647,8 @@ func (m *Manager) Interrupt(win, id string) []Effect {
 			l.State = Interrupted
 			effs = append(effs, SendStatus{Request: l.Request, Status: StatusWaiting, Reason: ReasonInterrupted})
 		case Lingering:
-			if id != "" && l.OwnedPromptID == id {
+			// Its own proven turn, or a lingering lease that already reported: the reporting turn is over.
+			if (id != "" && l.OwnedPromptID == id) || l.HasReport {
 				effs = m.endLingering(l, effs)
 			}
 		}
@@ -591,24 +658,36 @@ func (m *Manager) Interrupt(win, id string) []Effect {
 
 // SessionEnd: row 23. Nothing changes; the caller checks the process.
 func (m *Manager) SessionEnd(win string) []Effect {
+	var effs []Effect
+	seen := map[[2]int64]bool{}
 	for _, l := range m.inWindow(win) {
-		return []Effect{CheckLiveness{Window: win, PID: l.PID, ProcStart: l.ProcStart}}
+		k := [2]int64{int64(l.PID), l.ProcStart}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		effs = append(effs, CheckLiveness{Window: win, PID: l.PID, ProcStart: l.ProcStart})
 	}
-	return nil
+	return effs
 }
 
-// ProcessGone: rows 24, 25. The window is gone, so its guard goes off.
-func (m *Manager) ProcessGone(win string) []Effect {
+// ProcessGone: rows 24, 25, per lease: only the leases delivered to that process (pid + start time) end. The
+// guard goes off once no lease in the window is open.
+func (m *Manager) ProcessGone(win string, pid int, procStart int64) []Effect {
 	var effs []Effect
 	for _, l := range m.inWindow(win) {
-		effs = m.endEarly(l, ReasonWindowClosed, effs)
-	}
-	for _, l := range m.leases {
-		if l.Window == win {
-			l.pasteInFlight = false // the window is gone; no paste can still be landing in it
+		if l.PID == pid && l.ProcStart == procStart {
+			effs = m.endEarly(l, ReasonWindowClosed, effs)
 		}
 	}
-	delete(m.windows, win)
+	for _, l := range m.leases {
+		if l.Window == win && l.PID == pid && l.ProcStart == procStart {
+			l.pasteInFlight = false // the process is gone; no paste can still be landing in it
+		}
+	}
+	if m.OpenIn(win) == 0 && !m.pasteLocked(win) {
+		delete(m.windows, win)
+	}
 	return effs
 }
 
@@ -677,10 +756,16 @@ func (m *Manager) Deadline(req string) []Effect {
 	if !ok || !l.open() || l.Final != FinalNone {
 		return nil
 	}
-	if l.State == Reported {
-		return m.endReported(l, true, nil) // row 39
-	}
 	l.Final = FinalDeadline
+	if l.State == Reported {
+		// Row 39: done + note now, but the turn may still run, so the lease lingers (guard on) until it ends.
+		effs := m.final(l, SendStatus{Status: StatusDone, Text: l.Report, Note: true}, nil)
+		if l.turnEnded && m.quiet(m.win(l.Window)) {
+			return m.end(l, effs)
+		}
+		l.State = Lingering
+		return effs
+	}
 	effs := m.final(l, SendStatus{Status: StatusFailed, Reason: ReasonDeadline}, nil)
 	if l.State == Pending && !l.pasteSent {
 		return m.end(l, effs) // never typed: nothing can run, so nothing to linger for
@@ -716,7 +801,14 @@ func (m *Manager) Restore(ls []Lease, alive func(Lease) bool) []Effect {
 	dead := map[string]bool{}
 	for i := range ls {
 		l := ls[i]
-		if l.State == Ended || l.Request == "" {
+		if l.Request == "" {
+			continue
+		}
+		if l.State == Ended {
+			// Kept only for a late follow-up: no guard, no liveness.
+			if m.lateKept(&l) {
+				m.leases[l.Request] = &l
+			}
 			continue
 		}
 		if l.State == Pending {
@@ -730,20 +822,17 @@ func (m *Manager) Restore(ls []Lease, alive func(Lease) bool) []Effect {
 		m.leases[l.Request] = &l
 		m.win(l.Window)
 		if !alive(l) {
-			dead[l.Window] = true
+			dead[l.Request] = true
 		}
 	}
 	for _, l := range m.ordered() {
-		effs = m.syncGuard(l.Window, effs)
+		if l.open() {
+			effs = m.syncGuard(l.Window, effs)
+		}
 	}
 	for _, l := range m.ordered() {
-		if dead[l.Window] && l.open() {
+		if dead[l.Request] && l.open() {
 			effs = m.endEarly(l, ReasonWindowClosed, effs)
-		}
-	}
-	for win := range dead {
-		if m.OpenIn(win) == 0 {
-			delete(m.windows, win)
 		}
 	}
 	return effs

@@ -249,11 +249,11 @@ func TestLease_StateTable(t *testing.T) {
 			}})
 	}
 	rows = append(rows, row{row: 24, name: "process gone, reported", setup: setupFor[Reported],
-		event: func(h *harness) []Effect { return h.do(h.m.ProcessGone(W)) },
+		event: func(h *harness) []Effect { return h.do(h.m.ProcessGone(W, 42, 7)) },
 		state: Ended, status: StatusDone, note: true, guard: false})
 	for _, from := range []State{Pending, Typed, Owned, Interrupted, Reminded} {
 		rows = append(rows, row{row: 25, name: "process gone, " + string(from), setup: setupFor[from],
-			event: func(h *harness) []Effect { return h.do(h.m.ProcessGone(W)) },
+			event: func(h *harness) []Effect { return h.do(h.m.ProcessGone(W, 42, 7)) },
 			state: Ended, status: StatusFailed, reason: "the window closed before the task reported", guard: false})
 	}
 	for _, from := range []State{Typed, Owned, Interrupted, Reported, Reminded, Lingering} {
@@ -352,9 +352,18 @@ func TestLease_StateTable(t *testing.T) {
 					t.Fatalf("no late follow-up: %+v", effs)
 				}
 			}},
+		// Review round 2: done + note at the deadline, but the lease lingers (guard on) until its turn ends.
 		row{row: 39, name: "deadline, reported", setup: setupFor[Reported],
 			event: func(h *harness) []Effect { return h.do(h.m.Deadline("R")) },
-			state: Ended, status: StatusDone, note: true, guard: false},
+			state: Lingering, status: StatusDone, note: true, guard: true,
+			check: func(t *testing.T, h *harness, _ []Effect) {
+				effs := stopQuiet("P0")(h)
+				h.wantState("R", Ended)
+				h.wantGuard(W, false)
+				if len(statusesFor(effs, "R")) != 0 {
+					t.Fatalf("sent again: %+v", effs)
+				}
+			}},
 		row{row: 40, name: "deadline, pending (paste in flight)", setup: func(h *harness) { h.pendingInFlight("R") },
 			event: func(h *harness) []Effect { return h.do(h.m.Deadline("R")) },
 			state: Lingering, status: StatusFailed, guard: true},

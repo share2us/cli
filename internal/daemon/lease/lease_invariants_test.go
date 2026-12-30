@@ -128,7 +128,7 @@ func runInvariants(t *testing.T, ops []byte) {
 				break
 			}
 			c.delivered[req] = true
-			effs = h.m.Deliver(Delivery{Request: req, Window: win, Agent: Claude, PID: 1, ProcStart: 2, Busy: flag, Dialog: arg&0x40 != 0})
+			effs = h.m.Deliver(Delivery{Request: req, Window: win, Agent: Claude, PID: 1 + int((arg>>5)&1), ProcStart: 2, Busy: flag, Dialog: arg&0x40 != 0})
 		case 2:
 			name = "PasteResult"
 			effs = h.m.PasteResult(req, !flag)
@@ -166,7 +166,7 @@ func runInvariants(t *testing.T, ops []byte) {
 			effs = h.m.SessionEnd(win)
 		case 12:
 			name = "ProcessGone"
-			effs = h.m.ProcessGone(win)
+			effs = h.m.ProcessGone(win, 1+int((arg>>5)&1), 2)
 		case 13:
 			name = "Release"
 			effs = h.m.Release(req)
@@ -188,7 +188,7 @@ func runInvariants(t *testing.T, ops []byte) {
 		case 19:
 			name = "Restart"
 			path := filepath.Join(h.dir, "leases.json")
-			if err := Save(path, h.m.Open()); err != nil {
+			if err := Save(path, h.m.Persisted()); err != nil {
 				t.Fatal(err)
 			}
 			ls, err := Load(path)
@@ -197,7 +197,7 @@ func runInvariants(t *testing.T, ops []byte) {
 			}
 			h.m = NewManager(h.clock)
 			c.guard = map[string]bool{} // a new daemon starts with no guards up
-			effs = h.m.Restore(ls, func(Lease) bool { return !flag })
+			effs = h.m.Restore(ls, func(l Lease) bool { return !flag || l.PID != 1+int((arg>>5)&1) })
 		default:
 			name = "Advance"
 			h.adv(time.Duration(arg%64) * time.Second)

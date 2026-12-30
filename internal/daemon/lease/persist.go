@@ -20,15 +20,12 @@ type fileFormat struct {
 	Leases  []Lease `json:"leases"`
 }
 
-// Save writes the open leases (state, report text, owned id, flags) to path atomically: write a temp file in the
-// same directory, sync it, then rename it over path. Ended leases are not written.
+// Save writes leases (state, report text, owned id, flags) to path atomically: write a temp file in the same
+// directory, sync it, then rename it over path. Pass Manager.Persisted(): the open leases plus ended ones kept for
+// a late follow-up.
 func Save(path string, ls []Lease) error {
 	out := fileFormat{Version: FileVersion, Leases: []Lease{}}
-	for _, l := range ls {
-		if l.State != Ended {
-			out.Leases = append(out.Leases, l)
-		}
-	}
+	out.Leases = append(out.Leases, ls...)
 	data, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return err
@@ -88,7 +85,7 @@ func Load(path string) ([]Lease, error) {
 	}
 	out := make([]Lease, 0, len(in.Leases))
 	for _, l := range in.Leases {
-		if l.Request == "" || l.State == Ended {
+		if l.Request == "" {
 			continue
 		}
 		if l.State == Pending {

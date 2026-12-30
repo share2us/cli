@@ -98,7 +98,7 @@ func TestLease_ReportAfterFailedFinal_LateFollowUp(t *testing.T) {
 			h.idleAfter()
 		}, ReasonLateFailed},
 		{"released", func(h *harness) { h.typedBusy("A"); h.do(h.m.Release("A")) }, ReasonLateReleased},
-		{"window closed", func(h *harness) { h.typedBusy("A"); h.do(h.m.ProcessGone(W)) }, ReasonLateWindowClosed},
+		{"window closed", func(h *harness) { h.typedBusy("A"); h.do(h.m.ProcessGone(W, 42, 7)) }, ReasonLateWindowClosed},
 		{"deadline", func(h *harness) {
 			h.lingering("A", FinalDeadline)
 			h.do(h.m.Stop(W, "P0", ""))
