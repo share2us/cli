@@ -10,18 +10,24 @@ import (
 // Cases from the live check on Claude Code 2.1.358 (2026-12-30) that override the design table.
 
 // A <task-notification> turn fires UserPromptSubmit with a new id too: only a prompt carrying the request id
-// makes the lease owned.
+// makes the lease owned, and (review round 8) only the first new turn after the paste can: once a notification
+// turn came first, the lease stays typed and takes the report/reminder path.
 func TestLease_Live_TaskNotificationUPSDoesNotOwn(t *testing.T) {
 	h := newHarness(t)
 	h.pendingInFlight("A")
 	h.do(h.m.PasteResult("A", true))
-	h.do(h.m.UserPromptSubmit(W, "Pn", "<task-notification>background job done</task-notification>", false))
-	h.wantState("A", Typed)
 	h.do(h.m.UserPromptSubmit(W, "Pa", "Share2Us request_id A: do the thing", false))
 	h.wantState("A", Owned)
 	if l, _ := h.m.Get("A"); l.OwnedPromptID != "Pa" {
 		t.Fatalf("owned id = %q", l.OwnedPromptID)
 	}
+	h2 := newHarness(t)
+	h2.pendingInFlight("B")
+	h2.do(h2.m.PasteResult("B", true))
+	h2.do(h2.m.UserPromptSubmit(W, "Pn", "<task-notification>background job done</task-notification>", false))
+	h2.wantState("B", Typed)
+	h2.do(h2.m.UserPromptSubmit(W, "Pb", "Share2Us request_id B: do the thing", false))
+	h2.wantState("B", Typed)
 }
 
 // A UserPromptSubmit that fires before PasteResult binds only when the paste is then confirmed.

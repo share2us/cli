@@ -353,6 +353,9 @@ func TestLease_StateTable(t *testing.T) {
 					t.Fatalf("Esc = %d", escs(effs))
 				}
 				h.do(h.m.Stop(W, "P1", ""))
+				h.wantState("R", Lingering) // review round 8: ends at the next quiet, like row 13
+				h.adv(5 * time.Second)
+				h.do(h.m.Quiet(W))
 				h.wantState("R", Ended)
 				h.wantGuard(W, false)
 			}},

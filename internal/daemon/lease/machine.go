@@ -381,6 +381,7 @@ func (m *Manager) turnStarted(win, id string) {
 	w.lastStop = time.Time{}
 	m.markSeen(w, id)
 	for _, l := range m.inWindow(win) {
+		l.eligible = false // the first new turn after the paste spends it
 		l.turnEnded = false
 		if l.State == Interrupted {
 			l.State = Typed
@@ -508,12 +509,19 @@ func (m *Manager) UserPromptSubmit(win, id, prompt string, running bool) []Effec
 	if id != "" && w.seen[id] {
 		return nil // a late hook of an older turn: it must not restart that turn
 	}
-	m.turnStarted(win, id)
+	// Eligibility is spent on the first new turn after the paste, whether it carries the request id or not
+	// (review round 8): a later prompt with the id, such as the reminder, must never make the lease owned.
+	var eligible []*Lease
 	for _, l := range m.inWindow(win) {
-		if !l.eligible || !strings.Contains(prompt, l.Request) {
+		if l.eligible {
+			eligible = append(eligible, l)
+		}
+	}
+	m.turnStarted(win, id) // clears eligible on every lease in the window
+	for _, l := range eligible {
+		if !strings.Contains(prompt, l.Request) {
 			continue
 		}
-		l.eligible = false
 		switch {
 		case l.State == Typed:
 			l.State = Owned
@@ -554,6 +562,7 @@ func (m *Manager) Report(req, text string) []Effect {
 	m.touch(l.Window)
 	switch l.State {
 	case Pending, Typed, Owned, Interrupted, Reminded:
+		l.eligible = false // it left Pending/Typed: it can no longer become owned
 		l.State = Reported
 		l.HasReport = true
 		l.Report = text
@@ -621,7 +630,10 @@ func (m *Manager) Stop(win, id, lastMessage string) []Effect {
 			}
 		case Lingering:
 			if own {
-				effs = m.endLingering(l, effs) // row 36: its proven turn ended
+				// Row 36: its proven turn ended. It ends at the next quiet, like an owned lease (row 13): a
+				// queued or merged prompt starting within the quiet period may still belong to it.
+				l.ownStopped = true
+				l.lastMessage = lastMessage
 			} else if l.HasReport {
 				l.turnEnded = true // reported (deadline after report, or report after cancel): ends at quiet
 				l.ReportTurnDone = true
@@ -706,8 +718,8 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 		case Typed, Owned, Interrupted:
 			// The reminder is typed only into an EMPTY input box (the caller strips dim suggestion text first):
 			// typing into an owner draft would submit the owner's half-written text. It waits for a later Idle.
-			if !l.Reminded && strings.TrimSpace(input) != "" {
-				break
+			if !l.Reminded && (strings.TrimSpace(input) != "" || reminded) {
+				break // also at most one reminder per window per Idle pass; the rest wait for the next pass
 			}
 			// Interrupted behaves like typed here: after an Esc a queued text is not put back in the input, it
 			// still runs as its own turn (live check 2026-12-30). An owned lease whose turn ended under another id
@@ -719,6 +731,7 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 			}
 			l.State = Reminded
 			l.Reminded = true
+			l.eligible = false
 			reminded = true
 			effs = append(effs,
 				TypeText{Request: l.Request, Window: win, Text: ReminderText(l.Request)},
@@ -753,6 +766,7 @@ func (m *Manager) Interrupt(win, id string) []Effect {
 		if l.Agent == Codex {
 			continue
 		}
+		l.eligible = false // a turn ran (and was cut) since the paste: it can no longer prove ownership
 		switch l.State {
 		case Reported:
 			effs = m.endReported(l, !turnFinished(l), effs)
@@ -852,6 +866,7 @@ func (m *Manager) Cancel(req string) []Effect {
 		return nil
 	}
 	l.Final = FinalCancelled
+	l.eligible = false // a cancelled lease never becomes owned
 	cancelled := SendStatus{Status: StatusCancelled}
 	switch l.State {
 	case Pending:
@@ -881,8 +896,12 @@ func (m *Manager) Cancel(req string) []Effect {
 		return effs // row 37
 	case Reported:
 		// Row 38, owner 2026-12-30: cancelled now (the request is final on the server); the held report goes out
-		// as the late follow-up when the lease ends.
-		return m.final(l, cancelled, nil)
+		// as the late follow-up when the lease ends, which is at once if its turn already ended and it is quiet.
+		effs := m.final(l, cancelled, nil)
+		if turnFinished(l) && m.quiet(m.win(l.Window)) {
+			return m.endReported(l, false, effs)
+		}
+		return effs
 	}
 	return nil
 }
@@ -894,6 +913,7 @@ func (m *Manager) Deadline(req string) []Effect {
 		return nil
 	}
 	l.Final = FinalDeadline
+	l.eligible = false // a lease past its deadline never becomes owned
 	if l.State == Reported {
 		// Row 39: done + note now, but the turn may still run, so the lease lingers (guard on) until it ends.
 		effs := m.final(l, SendStatus{Status: StatusDone, Text: l.Report, Note: !turnFinished(l)}, nil)
