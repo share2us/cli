@@ -928,6 +928,25 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 				if sensitivePathBelow(filepath.FromSlash(tp), filepath.FromSlash(pp)) {
 					return false
 				}
+				// The same for where it leads: a link in the folder (`notes -> ~/.ssh/id_ed25519`) is its target, which
+				// must stay inside the resolved folder and pass the same checks.
+				rt, err1 := resolvedOrParent(filepath.FromSlash(tp))
+				rp, err2 := resolvedOrParent(filepath.FromSlash(pp))
+				if err1 != nil || err2 != nil {
+					return false
+				}
+				rbelow, err := filepath.Rel(rp, rt)
+				if err != nil || rbelow == ".." || strings.HasPrefix(rbelow, ".."+string(filepath.Separator)) || filepath.IsAbs(rbelow) {
+					return false
+				}
+				for _, seg := range strings.Split(filepath.ToSlash(rbelow), "/") {
+					if dotSegment(seg) || privateName(strings.ToLower(seg)) {
+						return false
+					}
+				}
+				if sensitivePathBelow(rt, rp) {
+					return false
+				}
 			}
 			return true
 		}
@@ -1214,10 +1233,7 @@ func searchStaysInProject(place grantPlace, args []string) bool {
 	if place.project == "" || !insideDir(place.project, base) {
 		return false
 	}
-	for _, a := range args {
-		if strings.HasPrefix(a, "-") {
-			continue
-		}
+	inside := func(a string) bool {
 		if strings.HasPrefix(a, "~") {
 			return false
 		}
@@ -1225,7 +1241,22 @@ func searchStaysInProject(place grantPlace, args []string) bool {
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(base, p)
 		}
-		if !insideDir(place.project, p) {
+		return insideDir(place.project, p)
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			// A list of paths read from a file (`du --files0-from=list`) can name any folder.
+			if blockedOption(a, []string{"files0-from", "files-from"}) {
+				return false
+			}
+			// An option's value can be a search root too (`fd --base-directory=/x`, `fd --search-path=/x`): every
+			// value after `=` must resolve inside the project. Word values (`--color=auto`, `--max-depth=1`) do.
+			if _, v, ok := strings.Cut(a, "="); ok && v != "" && !inside(v) {
+				return false
+			}
+			continue
+		}
+		if !inside(a) {
 			return false
 		}
 	}

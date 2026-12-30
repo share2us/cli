@@ -823,3 +823,99 @@ func TestGrantPrefixRoundTwelve(t *testing.T) {
 		t.Error("-C into a nested repository was covered")
 	}
 }
+
+// Review round 13.
+func TestGrantPrefixRoundThirteen(t *testing.T) {
+	// 1. option values are search roots too.
+	outside := t.TempDir()
+	for _, text := range []string{"fd . --base-directory=" + outside, "fd --search-path=" + outside + " x", "du --files0-from=list",
+		"du --files0-from list", "rg --files-from=list foo", "rg foo --ignore-file=" + outside + "/x", "fd --search-path=~ x",
+		"fd --search-path=.. x"} {
+		pattern := strings.Fields(text)[0] + " "
+		if grantPrefixCovers(testAt, "Bash", pattern, text) {
+			t.Errorf("%q covered %q", pattern, text)
+		}
+	}
+	for _, text := range []string{"fd --search-path=testdata x", "rg --color=auto foo .", "du --max-depth=1 .", "fd --type=f x"} {
+		pattern := strings.Fields(text)[0] + " "
+		if !grantPrefixCovers(testAt, "Bash", pattern, text) {
+			t.Errorf("%q no longer covers %q", pattern, text)
+		}
+	}
+	// 2. a folder grant follows links: a link in the folder to a key is the key.
+	dir, keys := t.TempDir(), filepath.Join(t.TempDir(), ".ssh")
+	if err := os.MkdirAll(keys, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keys, "id_ed25519"), []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "plain.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"notes": filepath.Join(keys, "id_ed25519"), "away": outside, "sshdir": keys} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+	}
+	for _, c := range []struct {
+		text string
+		want bool
+	}{
+		{"Read " + filepath.Join(dir, "notes"), false},
+		{"Read " + filepath.Join(dir, "away", "x.txt"), false},
+		{"Read " + filepath.Join(dir, "sshdir", "config"), false},
+		{"Read " + filepath.Join(dir, "plain.txt"), true},
+		{"Read " + filepath.Join(dir, "new.txt"), true},
+	} {
+		if got := grantPrefixCovers(testAt, "Read", "Read "+dir+"/", c.text); got != c.want {
+			t.Errorf("Read %s/ covers %q = %v, want %v", dir, c.text, got, c.want)
+		}
+	}
+}
+
+// 3. A folder granted inside a refused system folder (a homelab agent running as root, project in /root): the
+// system-folder rule does not refuse everything in it; names and dot-folders below the grant still are, and Bash
+// and path grants agree.
+func TestGrantInsideRefusedSystemFolder(t *testing.T) {
+	root := t.TempDir() // stands in for /root
+	old := refusedPrefixes
+	refusedPrefixes = append(append([]string{}, old...), root)
+	t.Cleanup(func() { refusedPrefixes = old })
+	infra := filepath.Join(root, "infra")
+	if err := os.MkdirAll(filepath.Join(infra, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]bool{
+		filepath.Join(infra, "main.tf"): false, filepath.Join(infra, "src", "a.go"): false, filepath.Join(infra, ".env"): true,
+		filepath.Join(infra, "id_rsa"): true, filepath.Join(infra, "secrets", "x"): true, filepath.Join(infra, "credentials.json"): true,
+	} {
+		if got := sensitivePathBelow(p, infra); got != want {
+			t.Errorf("sensitivePathBelow(%q, %q) = %v, want %v", p, infra, got, want)
+		}
+	}
+	// Secret-shaped names above the granted folder are the owner's choice; only the part below is judged.
+	if sensitivePathBelow("/srv/secrets/proj/a.go", "/srv/secrets/proj") || !sensitivePathBelow("/srv/secrets/proj/a.go", "/srv") {
+		t.Error("names above the granted folder were judged, or names below it were not")
+	}
+	if !sensitivePathBelow("/etc/ssl/private/k", "/etc") || !sensitivePathBelow(filepath.Join(root, "x"), "/") {
+		t.Error("a refused system folder below the granted folder was let through")
+	}
+	at := grantPlace{project: infra, cwd: infra}
+	for _, c := range []struct {
+		tool, pattern, text string
+		want                bool
+	}{
+		{"Edit", "Edit " + infra + "/", "Edit " + filepath.Join(infra, "main.tf"), true},
+		{"Read", "Read " + infra + "/", "Read " + filepath.Join(infra, "src", "a.go"), true},
+		{"Read", "Read " + infra + "/", "Read " + filepath.Join(infra, ".env"), false},
+		{"Bash", "cat ", "cat main.tf", true},
+		{"Bash", "cat ", "cat " + filepath.Join(infra, "main.tf"), true},
+		{"Bash", "cat ", "cat .env", false},
+		{"Bash", "cat ", "cat " + filepath.Join(root, "other.txt"), false},
+	} {
+		if got := grantPrefixCovers(at, c.tool, c.pattern, c.text); got != c.want {
+			t.Errorf("%s %q covers %q = %v, want %v", c.tool, c.pattern, c.text, got, c.want)
+		}
+	}
+}

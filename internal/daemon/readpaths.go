@@ -111,14 +111,24 @@ var shadowCopy = regexp.MustCompile(`^g?shadow([-.~_].*)?$`)
 // macLibrary: a Library folder directly in a macOS home (/users/<name>/library), lower case.
 var macLibrary = regexp.MustCompile(`^/users/[^/]+/library(/|$)`)
 
+// refusedPrefixes: system folders that hold secrets or process state (best-effort, like the lists above). A variable
+// so a test can add a temporary folder as a stand-in for one (/root).
+var refusedPrefixes = []string{"/proc", "/sys", "/root", "/etc/sudoers.d", "/etc/ssl/private", "/var/lib/sss", "/run/secrets",
+	"/etc/wireguard", "/etc/NetworkManager/system-connections", "/var/lib/docker", "/var/lib/containers", "/etc/ipsec.d",
+	"/etc/letsencrypt", "/etc/kubernetes", "/etc/rancher", "/var/lib/rancher", "/var/lib/kubelet", "/var/backups",
+	"/etc/docker", "/var/lib/postgresql", "/var/lib/mysql", "/var/lib/tailscale", "/etc/pki", "/etc/cloudflared",
+	"/var/lib/acme", "/etc/ppp", "/dev", "/var/lib/samba/private", "/etc/openvpn", "/etc/pve/priv", "/etc/gitlab",
+	"/var/lib/redis", "/etc/wpa_supplicant"}
+
 // sensitiveReadPath refuses secret-shaped paths: the folders and files above, .env files, private keys and
 // certificates' keys, /proc and /sys (process environments), /root and /etc/sudoers.d, /etc/ssl/private.
 func sensitiveReadPath(p string) bool {
 	return sensitivePathBelow(p, "")
 }
 
-// sensitivePathBelow is sensitiveReadPath for a path inside a folder the owner granted: the dot-folder rule looks only
-// below that folder (`Edit ~/.config/nvim/` covers init.lua), every other rule still judges the whole path.
+// sensitivePathBelow is sensitiveReadPath for a path inside a folder the owner granted: the name rules (dot-folders,
+// secret names and folders) look only below that folder (`Edit ~/.config/nvim/` covers init.lua), and a system-folder
+// rule (/root, /etc/ssl/private, Share2Us's state, ~/Library) applies unless the granted folder is itself inside it.
 func sensitivePathBelow(p, granted string) bool {
 	if p == "" {
 		return true
@@ -128,51 +138,60 @@ func sensitivePathBelow(p, granted string) bool {
 	slash := strings.ToLower(filepath.ToSlash(p))
 	// macOS: /etc, /var and /tmp live under /private; a resolved path is checked as the familiar one too.
 	trimmed := strings.TrimPrefix(slash, "/private")
-	for _, prefix := range []string{"/proc", "/sys", "/root", "/etc/sudoers.d", "/etc/ssl/private", "/var/lib/sss", "/run/secrets",
-		"/etc/wireguard", "/etc/NetworkManager/system-connections", "/var/lib/docker", "/var/lib/containers", "/etc/ipsec.d",
-		"/etc/letsencrypt", "/etc/kubernetes", "/etc/rancher", "/var/lib/rancher", "/var/lib/kubelet", "/var/backups",
-		"/etc/docker", "/var/lib/postgresql", "/var/lib/mysql", "/var/lib/tailscale", "/etc/pki", "/etc/cloudflared",
-		"/var/lib/acme", "/etc/ppp", "/dev", "/var/lib/samba/private", "/etc/openvpn", "/etc/pve/priv", "/etc/gitlab",
-		"/var/lib/redis", "/etc/wpa_supplicant"} {
-		prefix = strings.ToLower(prefix)
-		for _, cand := range []string{slash, trimmed} {
-			if cand == prefix || strings.HasPrefix(cand, prefix+"/") {
-				return true
-			}
+	within := func(c, prefix string) bool { return c == prefix || strings.HasPrefix(c, prefix+"/") }
+	// For a folder the owner granted, the name rules look only below it, and a system-folder rule applies only when
+	// the granted folder is not itself inside that system folder (`Edit /root/infra/` for an agent running as root).
+	gSlash, gTrim, below := "", "", ""
+	if granted != "" {
+		gSlash = strings.ToLower(filepath.ToSlash(filepath.Clean(granted)))
+		gTrim = strings.TrimPrefix(gSlash, "/private")
+		if rest, ok := strings.CutPrefix(trimmed, strings.TrimRight(gTrim, "/")+"/"); ok {
+			below = rest
+		} else if rest, ok := strings.CutPrefix(slash, strings.TrimRight(gSlash, "/")+"/"); ok {
+			below = rest
+		} else {
+			gSlash, gTrim, granted = "", "", "" // not below the grant: judged whole
+		}
+	}
+	refused := func(prefix string) bool {
+		if !within(slash, prefix) && !within(trimmed, prefix) {
+			return false
+		}
+		return granted == "" || !within(gSlash, prefix) && !within(gTrim, prefix)
+	}
+	for _, prefix := range refusedPrefixes {
+		if refused(strings.ToLower(filepath.ToSlash(prefix))) {
+			return true
 		}
 	}
 	// Dotfiles and dot-folders hold shell history, tokens and app credentials (~/.config/gh, ~/.bash_history), in
 	// every user's home and in service users' homes elsewhere (/var/lib/jenkins/.config/gh): refused anywhere outside
 	// the project. The project's own dot-folders never reach here (readableBy allows the project first).
-	dotPart := trimmed
+	namePart := trimmed
 	if granted != "" {
-		g := strings.TrimPrefix(strings.ToLower(filepath.ToSlash(filepath.Clean(granted))), "/private")
-		if rest, ok := strings.CutPrefix(trimmed, strings.TrimRight(g, "/")+"/"); ok {
-			dotPart = rest
-		}
+		namePart = below
 	}
-	for _, part := range strings.Split(dotPart, "/") {
+	for _, part := range strings.Split(namePart, "/") {
 		if dotSegment(part) {
 			return true
 		}
 	}
 	// Share2Us's own state (bindings, policies, keys, logs), not any folder that happens to be called share2us.
 	for _, d := range share2usStateDirs() {
-		if trimmed == d || strings.HasPrefix(trimmed, d+"/") || slash == d || strings.HasPrefix(slash, d+"/") {
+		if refused(d) {
 			return true
 		}
 	}
 	// macOS: ~/Library holds keychains, cookies, mail, messages and every app's data, for every user.
-	if macLibrary.MatchString(trimmed) {
+	if macLibrary.MatchString(trimmed) && (granted == "" || !macLibrary.MatchString(gTrim)) {
 		return true
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		lib := strings.ToLower(filepath.ToSlash(filepath.Join(filepath.Clean(home), "Library")))
-		if trimmed == lib || strings.HasPrefix(trimmed, lib+"/") {
+		if refused(strings.ToLower(filepath.ToSlash(filepath.Join(filepath.Clean(home), "Library")))) {
 			return true
 		}
 	}
-	parts := strings.Split(strings.ToLower(slash), "/")
+	parts := strings.Split(namePart, "/")
 	for i, part := range parts {
 		if privateName(part) {
 			return true
