@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -209,5 +210,47 @@ func TestTypedGuardsFoundUnderAGlobLikeConfigDir(t *testing.T) {
 	}
 	if got := TypedGuardRequests("s1"); len(got) != 1 || got[0] != "req-1" {
 		t.Fatalf("markers = %v", got)
+	}
+}
+
+// A marker or a markers directory that cannot be read keeps guarding, and an old unreadable marker is never
+// reported as cleared (permissions stand in for a file Windows holds open).
+func TestUnreadableMarkersFailClosed(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs POSIX permissions as a non-root user")
+	}
+	dir := t.TempDir()
+	old := userConfigDir
+	userConfigDir = func() (string, error) { return dir, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	if err := AddTypedGuard("s1", "req-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	e, ok := typedGuardEntryFor("s1", "req-1")
+	if !ok {
+		t.Fatal("no marker")
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(e.path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(e.path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(e.path, 0o600) })
+	open := TypedGuardRequests("s1")
+	if len(open) != 1 {
+		t.Fatalf("unreadable marker not guarding: %v", open)
+	}
+	if ClearOrphanTypedGuard("s1", open[0], time.Minute) {
+		t.Fatal("an unreadable marker was reported as cleared")
+	}
+	guards := filepath.Dir(e.path)
+	if err := os.Chmod(guards, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(guards, 0o700) })
+	if got := TypedGuardRequests("s1"); len(got) == 0 {
+		t.Fatal("an unlistable markers directory guards nothing")
 	}
 }

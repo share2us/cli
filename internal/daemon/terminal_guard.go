@@ -269,8 +269,12 @@ func typedGuardEntries(session string) []typedGuardEntry {
 	// Names are matched by prefix, not a glob over the full path: a config dir with '[' or '*' in it must not hide
 	// every marker (the guard would fail open).
 	prefix, legacy := "active-"+guardHash(session)+"-", "active-"+guardHash(session)+".json"
-	names, _ := os.ReadDir(dir)
+	names, err := os.ReadDir(dir)
 	var out []typedGuardEntry
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		// The markers cannot be listed (permissions, a held directory on Windows): assume one is open, fail closed.
+		return []typedGuardEntry{{path: dir, record: terminalGuardRecord{Session: session, Request: "unreadable:" + filepath.Base(dir)}}}
+	}
 	for _, n := range names {
 		name := n.Name()
 		if name != legacy && !(strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".json")) {
@@ -700,5 +704,10 @@ func ClearOrphanTypedGuard(session, request string, minAge time.Duration) bool {
 	if err != nil || time.Since(info.ModTime()) < minAge {
 		return false
 	}
-	return removeGuardFileIf(e.path, session, func(r terminalGuardRecord) bool { return r.Request == request }) == nil
+	if removeGuardFileIf(e.path, session, func(r terminalGuardRecord) bool { return r.Request == request }) != nil {
+		return false
+	}
+	// Cleared only if the marker is really gone: an unreadable one is left in place and must keep guarding.
+	_, err = os.Stat(e.path)
+	return errors.Is(err, os.ErrNotExist)
 }
