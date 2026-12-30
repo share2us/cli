@@ -221,6 +221,10 @@ func AddTypedGuard(session, request string, pid int) error {
 }
 
 func writeTypedGuard(session, request string, pid int, queued bool) error {
+	return writeTypedGuardAt(session, request, pid, queued, time.Now().UTC())
+}
+
+func writeTypedGuardAt(session, request string, pid int, queued bool, created time.Time) error {
 	if request == "" || pid <= 1 {
 		return os.ErrInvalid
 	}
@@ -229,29 +233,44 @@ func writeTypedGuard(session, request string, pid int, queued bool) error {
 		return err
 	}
 	return writeGuardFile(path, terminalGuardRecord{Session: session, Request: request, PID: pid, Queued: queued,
-		Created: time.Now().UTC()})
+		Created: created})
 }
 
 func beginTypedGuard(session, request string, pid int, queued bool) error {
-	if err := writeTypedGuard(session, request, pid, queued); err != nil {
+	created := time.Now().UTC()
+	if err := writeTypedGuardAt(session, request, pid, queued, created); err != nil {
 		return err
 	}
-	// Delivery still guards one typed task per window at a time (until slice 2c), so a new task replaces any other
-	// marker in the session, as the old single file did: a leftover (a daemon restart, a missed end) must not keep
-	// the window read-only after the task that replaced it ends.
-	for _, e := range typedGuardEntries(session) {
-		if e.record.Request != request {
-			other := e.record.Request
-			_ = removeGuardFileIf(e.path, session, func(r terminalGuardRecord) bool { return r.Request == other })
-		}
-	}
+	sweepOlderTypedGuards(session, request, created)
 	return nil
+}
+
+// sweepOlderTypedGuards: delivery still guards one typed task per window at a time (until slice 2c), so a new task
+// replaces any other marker in the session, as the old single file did: a leftover (a daemon restart, a missed end)
+// must not keep the window read-only after the task that replaced it ends. Only markers created strictly before this
+// one (a legacy file has no creation time, so it always is) are removed: two begins racing on one window (write A,
+// write B, A sweeps, B sweeps) then leave the newer marker instead of deleting each other's and failing open. A
+// corrupt or unreadable marker is left to the orphan sweep.
+func sweepOlderTypedGuards(session, request string, created time.Time) {
+	for _, e := range typedGuardEntries(session) {
+		if e.placeholder || e.record.Request == request || !e.record.Created.Before(created) {
+			continue
+		}
+		other := e.record.Request
+		_ = removeGuardFileIf(e.path, session, func(r terminalGuardRecord) bool {
+			return r.Request == other && r.Created.Before(created)
+		})
+	}
 }
 
 // typedGuardEntry is one open typed-guard record and the file it lives in.
 type typedGuardEntry struct {
 	path   string
 	record terminalGuardRecord
+	// placeholder: the marker exists but its record is unknown (Request is "unreadable:<name>"). corrupt: it was read
+	// but does not parse (or names no request), so only an orphan sweep may remove it; otherwise it could not be read
+	// at all (held open on Windows, permissions) and is never removed here.
+	placeholder, corrupt bool
 }
 
 // typedGuardEntries lists session's open typed-guard records, oldest first by their stored creation time. A legacy
@@ -281,13 +300,15 @@ func typedGuardEntries(session string) []typedGuardEntry {
 			continue
 		}
 		path := filepath.Join(dir, name)
-		if record, ok := readGuardFile(path, session); ok && record.Request != "" {
+		switch record, state := readTypedMarker(path, session); state {
+		case markerOK:
 			out = append(out, typedGuardEntry{path: path, record: record})
-		} else if _, err := readFileRetry(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			// A marker that exists but cannot be read (held open on Windows) still guards: fail closed. Its request
-			// is unknown, so nothing binds or ends it here; a later read sees the real record.
-			out = append(out, typedGuardEntry{path: path, record: terminalGuardRecord{Session: session,
-				Request: "unreadable:" + name}})
+		case markerLocked, markerCorrupt:
+			// A marker that exists but cannot be read (held open on Windows) or does not parse (truncated, no
+			// request) still guards: fail closed. Its request is unknown, so nothing binds or ends it here; a later
+			// read sees the real record, and an old corrupt one is cleared by the orphan sweep.
+			out = append(out, typedGuardEntry{path: path, placeholder: true, corrupt: state == markerCorrupt,
+				record: terminalGuardRecord{Session: session, Request: "unreadable:" + name}})
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -298,6 +319,48 @@ func typedGuardEntries(session string) []typedGuardEntry {
 		return a.Request < b.Request
 	})
 	return out
+}
+
+type markerState int
+
+const (
+	markerGone markerState = iota
+	markerOK
+	markerLocked  // exists but cannot be read
+	markerCorrupt // read, but not a typed-guard record of this session with a request
+)
+
+func readTypedMarker(path, session string) (terminalGuardRecord, markerState) {
+	data, err := readFileRetry(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return terminalGuardRecord{}, markerGone
+	}
+	if err != nil {
+		return terminalGuardRecord{}, markerLocked
+	}
+	var record terminalGuardRecord
+	if json.Unmarshal(data, &record) != nil || record.Session != session || record.Request == "" {
+		return terminalGuardRecord{}, markerCorrupt
+	}
+	return record, markerOK
+}
+
+// removeCorruptGuardFile removes path only while it still reads as corrupt, re-checking on each Windows retry: a
+// marker that has since been rewritten with a real record, or that cannot be read at all, is left alone.
+func removeCorruptGuardFile(path, session string) error {
+	for i := 0; ; i++ {
+		if _, state := readTypedMarker(path, session); state != markerCorrupt {
+			return nil
+		}
+		err := os.Remove(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if runtime.GOOS != "windows" || i >= 20 {
+			return err
+		}
+		time.Sleep(time.Duration(5+i*5) * time.Millisecond)
+	}
 }
 
 // typedGuardEntryFor is request's open record in session (its own file, or the legacy file if that holds request).
@@ -692,22 +755,40 @@ const (
 	OrphanGuardAgeDaemonDown = 30 * time.Minute
 )
 
-// ClearOrphanTypedGuard removes session's typed-guard record for request when its file is older than minAge, and
-// reports whether it did. A younger record, a request with no record, or an unreadable file is left alone. Each
+// ClearOrphanTypedGuard removes session's typed-guard records for request (its own file, and the legacy file if that
+// holds request too) whose file is older than minAge, and reports whether none is left. A younger record, a request
+// with no record, or a marker that cannot be read is left alone. request may be an "unreadable:<name>" placeholder:
+// that marker is removed only if it is corrupt (it was read but does not parse), never if it could not be read. Each
 // record is judged on its own: other leases' records in the session are untouched.
 func ClearOrphanTypedGuard(session, request string, minAge time.Duration) bool {
-	e, ok := typedGuardEntryFor(session, request)
-	if !ok {
+	if request == "" {
 		return false
 	}
-	info, err := os.Stat(e.path)
-	if err != nil || time.Since(info.ModTime()) < minAge {
+	found := false
+	for _, e := range typedGuardEntries(session) {
+		if e.record.Request != request {
+			continue
+		}
+		found = true
+		info, err := os.Stat(e.path)
+		if err != nil || !info.Mode().IsRegular() || time.Since(info.ModTime()) < minAge {
+			continue
+		}
+		switch {
+		case e.corrupt:
+			_ = removeCorruptGuardFile(e.path, session)
+		case !e.placeholder:
+			_ = removeGuardFileIf(e.path, session, func(r terminalGuardRecord) bool { return r.Request == request })
+		}
+	}
+	if !found {
 		return false
 	}
-	if removeGuardFileIf(e.path, session, func(r terminalGuardRecord) bool { return r.Request == request }) != nil {
-		return false
+	// Cleared only if no marker for request is really left: an unreadable one stays in place and must keep guarding.
+	for _, e := range typedGuardEntries(session) {
+		if e.record.Request == request {
+			return false
+		}
 	}
-	// Cleared only if the marker is really gone: an unreadable one is left in place and must keep guarding.
-	_, err = os.Stat(e.path)
-	return errors.Is(err, os.ErrNotExist)
+	return true
 }

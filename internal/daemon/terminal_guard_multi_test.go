@@ -4,10 +4,13 @@
 package daemon
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -252,5 +255,162 @@ func TestUnreadableMarkersFailClosed(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(guards, 0o700) })
 	if got := TypedGuardRequests("s1"); len(got) == 0 {
 		t.Fatal("an unlistable markers directory guards nothing")
+	}
+}
+
+// Two begins racing on one window (write A, write B, A sweeps, B sweeps) must leave the newest marker: a begin only
+// sweeps markers strictly older than its own.
+func TestBeginTypedGuardSweepKeepsTheNewerMarker(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t0 := time.Now().UTC().Add(-time.Minute)
+	t1 := t0.Add(time.Second)
+	if err := writeTypedGuardAt("s1", "req-a", 123, false, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTypedGuardAt("s1", "req-b", 123, false, t1); err != nil {
+		t.Fatal(err)
+	}
+	sweepOlderTypedGuards("s1", "req-a", t0) // A's sweep runs late: B is newer and must stay
+	if got := TypedGuardRequests("s1"); !reflect.DeepEqual(got, []string{"req-a", "req-b"}) {
+		t.Fatalf("after the older begin's sweep: %v", got)
+	}
+	sweepOlderTypedGuards("s1", "req-b", t1)
+	if got := TypedGuardRequests("s1"); !reflect.DeepEqual(got, []string{"req-b"}) {
+		t.Fatalf("after the newer begin's sweep: %v", got)
+	}
+}
+
+func TestConcurrentBeginTypedGuardLeavesAMarker(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for round := 0; round < 20; round++ {
+		const n = 8
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				_ = BeginTypedGuard("s1", fmt.Sprintf("req-%d-%d", round, i), 123)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		if got := TypedGuardRequests("s1"); len(got) == 0 {
+			t.Fatalf("round %d: concurrent begins left no marker (guard fails open)", round)
+		}
+	}
+}
+
+// The legacy file and the request's own file can both hold one request: an orphan clear removes both, and reports
+// cleared only when none is left.
+func TestClearOrphanTypedGuardClearsEveryCopy(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	old := time.Now().Add(-OrphanGuardAgeDaemonUp - time.Minute)
+	if err := writeTerminalGuard("s1", "active", terminalGuardRecord{Session: "s1", Request: "req-x", PID: 123}); err != nil {
+		t.Fatal(err)
+	}
+	legacy, _ := terminalGuardPath("s1", "active")
+	if err := AddTypedGuard("s1", "req-x", 123); err != nil {
+		t.Fatal(err)
+	}
+	own, _ := typedGuardPath("s1", "req-x")
+	if err := os.Chtimes(legacy, old, old); err != nil {
+		t.Fatal(err)
+	}
+	// The request's own file is young: it stays, so the clear is not reported.
+	if ClearOrphanTypedGuard("s1", "req-x", OrphanGuardAgeDaemonUp) {
+		t.Fatal("reported cleared while a young copy is still guarding")
+	}
+	if !TypedGuardOpen("s1", "req-x") {
+		t.Fatal("the young copy was removed")
+	}
+	if err := os.Chtimes(own, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTerminalGuard("s1", "active", terminalGuardRecord{Session: "s1", Request: "req-x", PID: 123}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(legacy, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if !ClearOrphanTypedGuard("s1", "req-x", OrphanGuardAgeDaemonUp) {
+		t.Fatal("stale copies were not cleared")
+	}
+	if got := TypedGuardRequests("s1"); len(got) != 0 {
+		t.Fatalf("a copy survived the clear: %v", got)
+	}
+}
+
+// A marker whose name matches but whose content does not parse (or names no request) keeps guarding; an orphan
+// sweep removes it only once it is old enough.
+func TestCorruptMarkersFailClosed(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := AddTypedGuard("s1", "req-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	truncated, _ := typedGuardPath("s1", "req-1")
+	if err := os.WriteFile(truncated, []byte(`{"session":"s1","req`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	empty, _ := typedGuardPath("s1", "req-2")
+	if err := writeGuardFile(empty, terminalGuardRecord{Session: "s1", PID: 123}); err != nil {
+		t.Fatal(err)
+	}
+	open := TypedGuardRequests("s1")
+	if len(open) != 2 {
+		t.Fatalf("corrupt markers not guarding: %v", open)
+	}
+	for _, r := range open {
+		if !strings.HasPrefix(r, "unreadable:") {
+			t.Fatalf("corrupt marker reported as %q", r)
+		}
+		if ClearOrphanTypedGuard("s1", r, OrphanGuardAgeDaemonUp) {
+			t.Fatalf("a young corrupt marker %q was cleared", r)
+		}
+	}
+	past := time.Now().Add(-OrphanGuardAgeDaemonUp - time.Minute)
+	for _, p := range []string{truncated, empty} {
+		if err := os.Chtimes(p, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range open {
+		if !ClearOrphanTypedGuard("s1", r, OrphanGuardAgeDaemonUp) {
+			t.Fatalf("an old corrupt marker %q was not cleared", r)
+		}
+	}
+	if got := TypedGuardRequests("s1"); len(got) != 0 {
+		t.Fatalf("corrupt markers survived the sweep: %v", got)
+	}
+}
+
+// An old marker that is unreadable because it is locked (not corrupt) is never removed by an orphan sweep.
+func TestLockedMarkerNeverSweptAsCorrupt(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs POSIX permissions as a non-root user")
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := AddTypedGuard("s1", "req-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := typedGuardPath("s1", "req-1")
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	open := TypedGuardRequests("s1")
+	if len(open) != 1 || !strings.HasPrefix(open[0], "unreadable:") {
+		t.Fatalf("locked marker = %v", open)
+	}
+	if ClearOrphanTypedGuard("s1", open[0], time.Minute) {
+		t.Fatal("a locked marker was cleared")
+	}
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatalf("a locked marker was removed: %v", err)
 	}
 }
