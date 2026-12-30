@@ -952,3 +952,91 @@ func TestLSOutsideTheProjectIsATreeWalk(t *testing.T) {
 		}
 	}
 }
+
+// Review round 15.
+func TestGrantPrefixRoundFifteen(t *testing.T) {
+	outside := t.TempDir()
+	for _, c := range []struct {
+		text string
+		want bool
+	}{
+		// 1. grep's -d/--directories value is abbreviated (GNU argmatch): only read and skip are not recursive, and a
+		// recursive search of a folder outside the project is not covered.
+		{"grep -d rec foo " + outside, false},
+		{"grep -drec foo " + outside, false},
+		{"grep -sd recu foo " + outside, false},
+		{"grep --directories=rec foo " + outside, false},
+		{"grep --dir rec foo " + outside, false},
+		{"grep --directories=r foo " + outside, false},
+		{"grep -d bogus foo " + outside, false},
+		{"grep foo " + outside + " -d", false},
+		{"grep foo " + outside, true},
+		{"grep -d skip foo " + outside, true},
+		{"grep -ds foo " + outside, true},
+		{"grep --directories=read foo " + outside, true},
+		{"grep --dir=sk foo " + outside, true},
+		{"grep -d rec foo testdata", true},
+		// 3. a list of files read from a file can name any file, for every program.
+		{"wc --files0-from=list", false},
+		{"wc --files0-from list", false},
+		{"wc --files0=list", false},
+		{"sort --files0-from=-", false},
+		{"cat --files-from list", false},
+		{"wc --files=list", false},
+		// rg's own --files lists files; rg has no file-list option and no abbreviations.
+		{"rg --files", true},
+		{"rg --files testdata", true},
+		{"wc -l testdata", true},
+	} {
+		pattern := strings.Fields(c.text)[0] + " "
+		if got := grantPrefixCovers(testAt, "Bash", pattern, c.text); got != c.want {
+			t.Errorf("%q covers %q = %v, want %v", pattern, c.text, got, c.want)
+		}
+	}
+}
+
+// 2. Where the command runs is unknown (a hosted session's permission prompt carries no folder): no recursive
+// search, no git, and no relative path is judged as inside the project.
+func TestGrantWithUnknownFolderFailsClosed(t *testing.T) {
+	base := t.TempDir()
+	plain, dotted := filepath.Join(base, "proj"), filepath.Join(base, ".work", "proj")
+	for _, d := range []string{plain, dotted} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "main.go"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unknown := grantPlace{project: plain}
+	if _, ok := resolvedFrom(unknown, "main.go"); ok {
+		t.Error("resolvedFrom resolved a relative path with the folder unknown")
+	}
+	if r, ok := resolvedFrom(unknown, filepath.Join(plain, "main.go")); !ok || r == "" {
+		t.Error("resolvedFrom refused an absolute path")
+	}
+	for _, c := range []struct {
+		at   grantPlace
+		text string
+		want bool
+	}{
+		{unknown, "rg foo", false},
+		{unknown, "grep -r foo .", false},
+		{unknown, "git log -5", false},
+		{grantPlace{project: plain, cwd: plain}, "git log -5", true},
+		{grantPlace{project: plain, cwd: plain}, "rg foo", true},
+		{unknown, "cat main.go", true},
+		{unknown, "cat " + filepath.Join(plain, "main.go"), true},
+		// A project below a dot-folder: a relative path is judged whole, not from the project root.
+		{grantPlace{project: dotted}, "cat main.go", false},
+		{grantPlace{project: dotted, cwd: dotted}, "cat main.go", true},
+	} {
+		pattern := strings.Fields(c.text)[0] + " "
+		if pattern == "git " {
+			pattern = "git log " // a bare `git ` prefix is exact-only
+		}
+		if got := grantPrefixCovers(c.at, "Bash", pattern, c.text); got != c.want {
+			t.Errorf("at %+v %q covers %q = %v, want %v", c.at, pattern, c.text, got, c.want)
+		}
+	}
+}

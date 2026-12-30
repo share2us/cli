@@ -998,7 +998,7 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 	}
 	prog := programName(all[at])
 	// A recursive search (rg, grep -r, ls -R...) covers only folders inside the project.
-	if recursiveSearch(prog, all[at+1:]) && (followsLinks(prog, all[at+1:]) || !searchStaysInProject(place, all[at+1:])) {
+	if recursiveSearch(prog, all[at+1:]) && (followsLinks(prog, all[at+1:]) || !searchStaysInProject(place, prog, all[at+1:])) {
 		return false
 	}
 	// git: only in the project's own repository (no -C elsewhere, no nested or bare repository the agent made).
@@ -1016,6 +1016,10 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 				return false
 			}
 			if blockedOption(tok, programOptions) {
+				return false
+			}
+			// A list of files read from a file (`wc --files0-from=list`, `cat --files-from list`) can name any file.
+			if fileListOption(prog, tok) {
 				return false
 			}
 			// git options whose value is a program to run, on any subcommand (`git fetch --upload-pack=...`).
@@ -1080,7 +1084,14 @@ func privatePathWord(place grantPlace, w string) bool {
 		// `/repo/.claude/worktrees/wt`), by where it leads: a link committed in the project (`keys -> ~/.ssh`) is
 		// judged as its target, outside.
 		r, resolved := resolvedFrom(place, c)
-		if resolved && !strings.HasPrefix(c, "-") {
+		whole := false
+		if !resolved && place.cwd == "" && place.project != "" && !filepath.IsAbs(c) {
+			// The folder is unknown: the path is resolved from the project root but judged whole, as outside it.
+			if rr, err := resolvedOrParent(filepath.Join(place.project, c)); err == nil {
+				r, resolved, whole = rr, true, true
+			}
+		}
+		if resolved && !whole && !strings.HasPrefix(c, "-") {
 			if rel, inside := relInProject(place, r); inside {
 				for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
 					if dotSegment(seg) || privateName(strings.ToLower(seg)) {
@@ -1123,18 +1134,15 @@ func privatePathWord(place grantPlace, w string) bool {
 	return false
 }
 
-// resolvedFrom: path p (relative to the command's folder, or absolute) with its symlinks followed; ok=false when the
-// folder is unknown or the path cannot be resolved.
+// resolvedFrom: path p (relative to the command's folder, or absolute) with its symlinks followed; ok=false for a
+// relative path when the folder is unknown (a hosted session's permission prompt carries none: the project root is
+// not assumed), or when the path cannot be resolved.
 func resolvedFrom(place grantPlace, p string) (string, bool) {
-	base := place.cwd
-	if base == "" {
-		base = place.project
-	}
-	if base == "" {
-		return "", false
-	}
 	if !filepath.IsAbs(p) {
-		p = filepath.Join(base, p)
+		if place.cwd == "" {
+			return "", false
+		}
+		p = filepath.Join(place.cwd, p)
 	}
 	r, err := resolvedOrParent(p)
 	return r, err == nil
@@ -1164,11 +1172,12 @@ func recursiveSearch(prog string, args []string) bool {
 		return true
 	case "grep", "egrep", "fgrep":
 		for i, a := range args {
-			if grepRecursive.MatchString(a) || strings.HasPrefix(a, "--") && blockedOption(a, []string{"recursive", "dereference-recursive"}) ||
-				strings.HasPrefix(a, "--d") && strings.HasSuffix(a, "=recurse") || a == "-drecurse" ||
-				// `-d recurse`, `-sd recurse`, `--directories recurse` (or an abbreviation) in two words
-				(grepDirFlag.MatchString(a) || strings.HasPrefix(a, "--") && !strings.Contains(a, "=") && blockedOption(a, []string{"directories"})) &&
-					i+1 < len(args) && args[i+1] == "recurse" {
+			if grepRecursive.MatchString(a) || strings.HasPrefix(a, "--") && blockedOption(a, []string{"recursive", "dereference-recursive"}) {
+				return true
+			}
+			// -d/--directories ACTION, where grep accepts any unambiguous abbreviation (`-d rec`, `--dir=rec`): only
+			// read and skip do not recurse; any other value counts as recursive.
+			if v, ok := grepDirectoriesValue(args, i); ok && !grepDirectoriesSafe(v) {
 				return true
 			}
 		}
@@ -1180,6 +1189,50 @@ func recursiveSearch(prog string, args []string) bool {
 		}
 	}
 	return false
+}
+
+// grepDirectoriesValue: the ACTION given to grep's -d/--directories at args[i], attached (`-drec`, `-sdrec`,
+// `--dir=rec`) or as the next word; ok=false when args[i] is not that option.
+func grepDirectoriesValue(args []string, i int) (string, bool) {
+	a := args[i]
+	next := func() string {
+		if i+1 < len(args) {
+			return args[i+1]
+		}
+		return ""
+	}
+	if long, ok := strings.CutPrefix(a, "--"); ok {
+		name, val, eq := strings.Cut(long, "=")
+		if !blockedOption("--"+name, []string{"directories"}) {
+			return "", false
+		}
+		if eq {
+			return val, true
+		}
+		return next(), true
+	}
+	if m := grepDirShort.FindStringSubmatch(a); m != nil {
+		if m[1] != "" {
+			return m[1], true
+		}
+		return next(), true
+	}
+	return "", false
+}
+
+// grepDirectoriesSafe: read or skip, or an abbreviation of one that cannot mean recurse (`rea`, `s`).
+func grepDirectoriesSafe(v string) bool {
+	return v != "" && (strings.HasPrefix("skip", v) || len(v) >= 3 && strings.HasPrefix("read", v))
+}
+
+// fileListOption: an option that reads the names of the files to use from a file (`wc --files0-from=list`,
+// `tar --files-from`), with any abbreviation getopt accepts (`--files0`, `--files`): the list can name any file.
+// rg's own `--files` only lists files (rg takes no abbreviations and has no file-list option).
+func fileListOption(prog, tok string) bool {
+	if prog == "rg" && tok == "--files" {
+		return false
+	}
+	return strings.HasPrefix(tok, "--") && blockedOption(tok, []string{"files0-from", "files-from"})
 }
 
 // followsLinks: does this recursive search follow symlinks (out of the project through a committed link)? grep -R
@@ -1219,19 +1272,17 @@ func followsLinks(prog string, args []string) bool {
 }
 
 var (
-	grepDirFlag   = regexp.MustCompile(`^-[A-Za-z0-9]*d$`)
+	grepDirShort  = regexp.MustCompile(`^-[A-Za-z0-9]*?d(.*)$`)
 	grepRecursive = regexp.MustCompile(`^-[A-Za-z0-9]*[rR]`)
 	lsRecursive   = regexp.MustCompile(`^-[A-Za-z0-9]*R`)
 )
 
 // searchStaysInProject: a recursive search walks only folders inside the project: every path argument (and the
 // working folder, for a search with none) resolves inside it.
-func searchStaysInProject(place grantPlace, args []string) bool {
+func searchStaysInProject(place grantPlace, prog string, args []string) bool {
+	// Where the search runs must be known: with no folder, no recursive search is covered.
 	base := place.cwd
-	if base == "" {
-		base = place.project
-	}
-	if place.project == "" || !insideDir(place.project, base) {
+	if place.project == "" || base == "" || !insideDir(place.project, base) {
 		return false
 	}
 	inside := func(a string) bool {
@@ -1247,7 +1298,7 @@ func searchStaysInProject(place grantPlace, args []string) bool {
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") {
 			// A list of paths read from a file (`du --files0-from=list`) can name any folder.
-			if blockedOption(a, []string{"files0-from", "files-from"}) {
+			if fileListOption(prog, a) {
 				return false
 			}
 			// An option's value can be a search root too (`fd --base-directory=/x`, `fd --search-path=/x`): every
@@ -1435,10 +1486,8 @@ var (
 // bare HEAD + objects + refs) between it and the project root, which git's discovery would use (its config can run
 // programs).
 func gitRunsInProject(place grantPlace, words []string) bool {
+	// Where git runs must be known: with no folder, git is not covered.
 	dir := place.cwd
-	if dir == "" {
-		dir = place.project
-	}
 	if place.project == "" || dir == "" {
 		return false
 	}

@@ -140,6 +140,9 @@ func (rt *Runtime) hostedPermit(ctx context.Context, p hostedPermitRequest) map[
 		// to decide (the owner's ask rules, the paths Claude protects), and that answer is the owner's.
 	}
 	text := ActionText(p.tool, p.input)
+	// No "cwd": a can_use_tool request does not say which folder the shell is in, and the launch folder is not it after
+	// a cd. A timed grant then fails closed (resolvedFrom): no recursive search, no git, no relative path judged as
+	// inside the project.
 	args := map[string]string{"session": p.session, "tool": p.tool, "text": text, "for_request": ""}
 	if p.guarded {
 		args["reason"] = "A delivered task in your hosted Claude session asked to use this tool."
