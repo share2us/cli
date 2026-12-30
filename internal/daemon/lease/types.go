@@ -91,7 +91,7 @@ type Lease struct {
 	// quiet or idle, or at once if it is ended some other way first. Persisted with LastMessage so a restart in the
 	// quiet period does not send a finished task down the reminder path.
 	OwnStopped    bool      `json:"own_stopped,omitempty"`
-	LastMessage   string    `json:"last_message,omitempty"`    // Stop's last_assistant_message for row 13 (caller scans it)
+	LastMessage   string    `json:"last_message,omitempty"`    // Stop's last_assistant_message, already scanned by the caller, capped
 	PasteSent     bool      `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
 	PasteInFlight bool      `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
 	Opened        time.Time `json:"opened"`
@@ -103,6 +103,7 @@ type Lease struct {
 	eligible    bool   // pasted into an idle window with no other open lease: may become owned
 	candidate   string // new prompt id seen before PasteResult confirmed the paste
 	candStopped bool   // the candidate's Stop also came before PasteResult (applied when it becomes owned)
+	candCut     bool   // an Interrupt cut the candidate's turn before PasteResult: the confirmed paste is interrupted
 	candLastMsg string // runtime only on purpose: a restored in-flight paste becomes typed + unverified, never owned
 	turnEnded   bool   // reported, and a turn end was seen since with no new turn after it
 	force       bool   // Force send: skip the dialog wait
@@ -116,7 +117,8 @@ type Effect interface{ isEffect() }
 
 // SendStatus tells the sender something. Text is a report exactly as the caller passed it to Report, which is
 // already secret-scanned sender text (the replyForSender equivalent: scan cap+margin, then cut), or, with NoReport,
-// the turn's last message, which the caller scans like any transcript reply before sending. When Note is set the
+// the turn's last message as the caller passed it to Stop, scanned the same way before it reached the machine
+// (the lease file never sees raw text either way). When Note is set the
 // caller leads the text with the ended-early note (WithEndedEarlyNote). LateFollowUp marks a report that arrived
 // after the request already went final with a cancelled or failed status.
 type SendStatus struct {

@@ -389,6 +389,7 @@ func (m *Manager) turnStarted(win, id string) {
 	for _, l := range m.inWindow(win) {
 		l.eligible = false // the first new turn after the paste spends it
 		l.turnEnded = false
+		l.candCut = false // a new turn after the cut: the confirmed paste is typed (row 8)
 		if l.State == Interrupted {
 			l.State = Typed
 		}
@@ -483,7 +484,13 @@ func (m *Manager) PasteResult(req string, ok bool) []Effect {
 			l.eligible = false
 			l.candidate = ""
 			l.candStopped = false
+			l.candLastMsg = ""
+			l.candCut = false
 			effs = append(effs, SendStatus{Request: req, Status: StatusWaiting, Reason: ReasonNotConfirmed})
+		} else if l.candCut {
+			l.candCut = false
+			l.State = Interrupted // as for a typed lease (row 21): then the reminder path
+			effs = append(effs, SendStatus{Request: req, Status: StatusWaiting, Reason: ReasonInterrupted})
 		} else if l.candidate != "" {
 			l.State = Owned
 			l.OwnedPromptID = l.candidate
@@ -594,10 +601,13 @@ func (m *Manager) Report(req, text string) []Effect {
 	return nil // a second report keeps the first
 }
 
-// Stop: rows 12 to 16 (and 36 for a lingering owned lease).
+// Stop: rows 12 to 16 (and 36 for a lingering owned lease). lastMessage is the Stop's last_assistant_message
+// after the caller's secret scan, the same contract as Report text (replyForSender: scan cap+margin, then cut);
+// the machine caps it to MaxReportText as a safety cap, and only that scanned text is held or persisted.
 func (m *Manager) Stop(win, id, lastMessage string) []Effect {
 	w := m.win(win)
 	m.touch(win)
+	lastMessage = capText(lastMessage, MaxReportText) // already scanned by the caller; held and persisted capped
 	// An older turn's late Stop (an id seen starting before the running one) does not end the running turn: it
 	// ends only a lease that owns that id. A Stop with an id never seen is the running turn's end (a queued or
 	// merged turn runs under an id no hook announced, live check 2026-12-30).
@@ -774,6 +784,16 @@ func (m *Manager) Interrupt(win, id string) []Effect {
 		}
 		l.eligible = false // a turn ran (and was cut) since the paste: it can no longer prove ownership
 		switch l.State {
+		case Pending:
+			// Its candidate turn was cut before PasteResult (unless that turn had already stopped and the window
+			// stayed quiet: then this Interrupt is not about it, as for an owned lease below). The confirmed paste
+			// is never owned by the cut turn; it takes the interrupted path instead.
+			if l.candidate != "" && !(l.candStopped && quietBefore) {
+				l.candidate = ""
+				l.candStopped = false
+				l.candLastMsg = ""
+				l.candCut = true
+			}
 		case Reported:
 			effs = m.endReported(l, !turnFinished(l), effs)
 		case Owned:
