@@ -343,18 +343,18 @@ func BindTypedPromptID(session, prompt, promptID string) bool {
 	if promptID == "" || !strings.Contains(prompt, "[Share2Us] from device ") {
 		return false
 	}
-	bound := false
 	for _, e := range typedGuardEntries(session) {
 		record := e.record
 		if record.PromptID != "" || !strings.Contains(prompt, ", request "+record.Request+":") {
 			continue
 		}
 		record.PromptID = promptID
-		if writeGuardFile(e.path, record) == nil {
-			bound = true
-		}
+		// One prompt binds one marker (the oldest that matches): every reader of "the task bound to this turn"
+		// (the Stop hook, Codex's turn-finished) handles one. Several tasks in one turn are slice 2c's lease
+		// manager, which ends them by their own reports.
+		return writeGuardFile(e.path, record) == nil
 	}
-	return bound
+	return false
 }
 
 // TypedGuardPromptID is the prompt id bound to request's record ("" when unbound or not open).

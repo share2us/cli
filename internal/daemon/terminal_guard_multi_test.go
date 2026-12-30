@@ -157,3 +157,21 @@ func TestClearOrphanTypedGuardPerRecord(t *testing.T) {
 		t.Fatalf("after clearing the legacy orphan: %v", got)
 	}
 }
+
+// One prompt that carries two task headers binds only the oldest marker: readers of "the task bound to this turn"
+// handle one.
+func TestOnePromptBindsOneMarker(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, r := range []string{"req-1", "req-2"} {
+		if err := BeginTypedGuard("s1", r, 123); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prompt := "[Share2Us] from device a, request req-1:\n\nx\n[Share2Us] from device b, request req-2:\n\ny"
+	if !BindTypedPromptID("s1", prompt, "p-1") {
+		t.Fatal("nothing bound")
+	}
+	if TypedGuardPromptID("s1", "req-1") != "p-1" || TypedGuardPromptID("s1", "req-2") != "" {
+		t.Fatalf("bound req-1=%q req-2=%q", TypedGuardPromptID("s1", "req-1"), TypedGuardPromptID("s1", "req-2"))
+	}
+}
