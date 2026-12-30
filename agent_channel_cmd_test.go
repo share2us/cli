@@ -147,7 +147,7 @@ func TestCompactionAndQueuedMessageCannotReleaseGuardMidTurn(t *testing.T) {
 	if code := (app{stdout: &out}).agentHook([]string{"pre-tool-use"}); code != 0 || !strings.Contains(out.String(), `"permissionDecision":"deny"`) {
 		t.Fatalf("remote tool escaped after transcript entries: exit=%d output=%q", code, out.String())
 	}
-	if got := daemon.TypedGuardPromptID("session-1"); got != "prompt-remote" {
+	if got := daemon.TypedGuardPromptID("session-1", "request-1"); got != "prompt-remote" {
 		t.Fatalf("compaction released guard: %q", got)
 	}
 }
@@ -177,7 +177,7 @@ func TestSubmitBindsPromptAndStopWaitsForDaemonAck(t *testing.T) {
 	}
 	runHook("user-prompt-submit", hookInput{SessionID: "session-1", PromptID: "prompt-remote",
 		Prompt: "[Share2Us] from device test, request request-1:\n\nwork"})
-	if got := daemon.TypedGuardPromptID("session-1"); got != "prompt-remote" {
+	if got := daemon.TypedGuardPromptID("session-1", "request-1"); got != "prompt-remote" {
 		t.Fatalf("submitted prompt id = %q", got)
 	}
 	transcript := filepath.Join(t.TempDir(), "transcript.jsonl")

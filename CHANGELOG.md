@@ -12,6 +12,10 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ## [Unreleased]
 
+### Changed
+
+- Each typed task now keeps its own read-only marker for its window, so ending one task never lifts the guard of another one still open there. A marker written by the previous version is still honoured after an upgrade.
+
 ## [20261230070127] - 2026-12-30
 
 ### Fixed

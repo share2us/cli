@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hassan Khurram
+
+package daemon
+
+import (
+	"os"
+	"reflect"
+	"testing"
+	"time"
+)
+
+// Slice 2b (guard-lease.md): one typed-guard record per (session, request), so a second lease never overwrites
+// the first one's fail-closed record and ending one leaves the others guarding.
+
+func TestTypedGuardTwoRecordsInOneSession(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := BeginTypedGuard("s1", "req-z", 123); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := BeginTypedGuard("s1", "req-a", 123); err != nil {
+		t.Fatal(err)
+	}
+	if err := BeginTypedGuard("s2", "req-other", 123); err != nil {
+		t.Fatal(err)
+	}
+	// Oldest first by the stored creation time: neither the name nor the file's mtime decides.
+	path, _ := typedGuardPath("s1", "req-z")
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if got := TypedGuardRequests("s1"); !reflect.DeepEqual(got, []string{"req-z", "req-a"}) {
+		t.Fatalf("open records = %v", got)
+	}
+	if got := TypedGuardRequest("s1"); got != "req-z" {
+		t.Fatalf("oldest = %q", got)
+	}
+	if !BindTypedPromptID("s1", "[Share2Us] from device test, request req-a:\n\nwork", "prompt-a") {
+		t.Fatal("second record's prompt id was not bound")
+	}
+	if TypedGuardPromptID("s1", "req-a") != "prompt-a" || TypedGuardPromptID("s1", "req-z") != "" {
+		t.Fatal("a prompt id was bound to the wrong record")
+	}
+	if !TypedGuardBound("s1", "prompt-a") || TypedGuardBound("s1", "prompt-z") || TypedGuardBound("s2", "prompt-a") {
+		t.Fatal("bound prompt lookup is not per session and id")
+	}
+	if err := EndTypedGuard("s1", "req-z"); err != nil {
+		t.Fatal(err)
+	}
+	if got := TypedGuardRequests("s1"); !reflect.DeepEqual(got, []string{"req-a"}) {
+		t.Fatalf("ending one record touched the other: %v", got)
+	}
+	if TypedGuardPromptID("s1", "req-a") != "prompt-a" || !TypedGuardOpen("s1", "req-a") || TypedGuardOpen("s1", "req-z") {
+		t.Fatal("the remaining record lost its state")
+	}
+	if got := TypedGuardRequests("s2"); !reflect.DeepEqual(got, []string{"req-other"}) {
+		t.Fatalf("another session's record changed: %v", got)
+	}
+}
+
+func TestEndTerminalSessionRemovesOnlyThatPIDsRecords(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := BeginTypedGuard("s1", "req-old-process", 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := BeginTypedGuard("s1", "req-other-1", 200); err != nil {
+		t.Fatal(err)
+	}
+	if err := BeginTypedGuard("s1", "req-old-process-2", 100); err != nil {
+		t.Fatal(err)
+	}
+	EndTerminalSession("s1", 100)
+	if got := TypedGuardRequests("s1"); !reflect.DeepEqual(got, []string{"req-other-1"}) {
+		t.Fatalf("after the old process ended: %v", got)
+	}
+}
+
+func TestLegacyTypedGuardHonouredThenRemoved(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	// Written by a daemon from before the upgrade: one file per session.
+	if err := writeTerminalGuard("s1", "active", terminalGuardRecord{Session: "s1", Request: "req-legacy", PID: 123}); err != nil {
+		t.Fatal(err)
+	}
+	if err := BeginTypedGuard("s1", "req-new", 123); err != nil {
+		t.Fatal(err)
+	}
+	if got := TypedGuardRequests("s1"); !reflect.DeepEqual(got, []string{"req-legacy", "req-new"}) {
+		t.Fatalf("legacy record not honoured: %v", got)
+	}
+	if !BindTypedPromptID("s1", "[Share2Us] from device test, request req-legacy:\n\nwork", "prompt-legacy") ||
+		TypedGuardPromptID("s1", "req-legacy") != "prompt-legacy" {
+		t.Fatal("legacy record could not be bound")
+	}
+	if err := EndTypedGuard("s1", "req-new"); err != nil {
+		t.Fatal(err)
+	}
+	if got := TypedGuardRequests("s1"); !reflect.DeepEqual(got, []string{"req-legacy"}) {
+		t.Fatalf("ending the new record removed the legacy one: %v", got)
+	}
+	if err := EndTypedGuard("s1", "req-legacy"); err != nil {
+		t.Fatal(err)
+	}
+	legacy, _ := terminalGuardPath("s1", "active")
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) || len(TypedGuardRequests("s1")) != 0 {
+		t.Fatalf("legacy file not removed when its request ended: %v", err)
+	}
+	// A legacy record of an exited process goes with EndTerminalSession too.
+	if err := writeTerminalGuard("s1", "active", terminalGuardRecord{Session: "s1", Request: "req-legacy-2", PID: 123}); err != nil {
+		t.Fatal(err)
+	}
+	EndTerminalSession("s1", 456)
+	if TypedGuardRequest("s1") != "req-legacy-2" {
+		t.Fatal("another process's legacy record was removed")
+	}
+	EndTerminalSession("s1", 123)
+	if TypedGuardRequest("s1") != "" {
+		t.Fatal("legacy record outlived its process")
+	}
+}
+
+func TestClearOrphanTypedGuardPerRecord(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := BeginTypedGuard("s1", "req-stale", 123); err != nil {
+		t.Fatal(err)
+	}
+	if err := BeginTypedGuard("s1", "req-fresh", 123); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := typedGuardPath("s1", "req-stale")
+	old := time.Now().Add(-OrphanGuardAgeDaemonUp - time.Minute)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if ClearOrphanTypedGuard("s1", "req-fresh", OrphanGuardAgeDaemonUp) {
+		t.Fatal("a fresh record was cleared")
+	}
+	if !ClearOrphanTypedGuard("s1", "req-stale", OrphanGuardAgeDaemonUp) {
+		t.Fatal("the stale record was not cleared")
+	}
+	if got := TypedGuardRequests("s1"); !reflect.DeepEqual(got, []string{"req-fresh"}) {
+		t.Fatalf("after clearing one orphan: %v", got)
+	}
+	// A stale legacy record is cleared the same way.
+	if err := writeTerminalGuard("s1", "active", terminalGuardRecord{Session: "s1", Request: "req-legacy", PID: 123}); err != nil {
+		t.Fatal(err)
+	}
+	legacy, _ := terminalGuardPath("s1", "active")
+	if err := os.Chtimes(legacy, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if !ClearOrphanTypedGuard("s1", "req-legacy", OrphanGuardAgeDaemonUp) {
+		t.Fatal("stale legacy record was not cleared")
+	}
+	if got := TypedGuardRequests("s1"); !reflect.DeepEqual(got, []string{"req-fresh"}) {
+		t.Fatalf("after clearing the legacy orphan: %v", got)
+	}
+}

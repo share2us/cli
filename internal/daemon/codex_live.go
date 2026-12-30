@@ -137,16 +137,21 @@ func forgetOtherCodexProofs(session string, pid int) {
 }
 
 // CodexTurnGuarded: this Codex turn is a delivered hop's. Bound turns match exactly; a hop
-// whose header is already in the transcript but whose turn didn't bind stays guarded.
+// whose header is already in the transcript but whose turn didn't bind stays guarded. Any
+// open record of the session that claims the turn guards it.
 func CodexTurnGuarded(session, turn, transcript string) bool {
-	record, ok := readTerminalGuard(session, "active")
-	if !ok || record.Request == "" {
-		return false
+	for _, e := range typedGuardEntries(session) {
+		if e.record.PromptID != "" {
+			if e.record.PromptID == turn {
+				return true
+			}
+			continue
+		}
+		if !recordNotStarted(e.record, transcript) {
+			return true
+		}
 	}
-	if record.PromptID != "" {
-		return record.PromptID == turn
-	}
-	return !TypedHopNotStarted(session, transcript)
+	return false
 }
 
 var codexQueue = func(ctx context.Context, session, cwd, message string) error {
@@ -203,10 +208,11 @@ func (s *codexLiveState) drop(request string) {
 
 // finished is the Stop hook's report for session's turn: the reply, if that turn was a hop's.
 func (rt *Runtime) codexTurnFinished(session, turn, reply string) bool {
-	record, ok := readTerminalGuard(session, "active")
-	if !ok || record.Request == "" || record.PromptID == "" || record.PromptID != turn {
+	e := typedGuardBoundEntry(session, turn)
+	if e == nil {
 		return false
 	}
+	record := e.record
 	s := rt.codexLive()
 	s.mu.Lock()
 	ch := s.waiting[record.Request]

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -29,6 +30,8 @@ type terminalGuardRecord struct {
 	// Queued: typed while Claude was busy, so it sits in Claude's queue until the current
 	// (owner's) turn ends. Until it is submitted, that turn is not the hop's.
 	Queued bool `json:"queued,omitempty"`
+	// Created orders a session's open typed-guard records (oldest first); a rewrite (binding the prompt id) keeps it.
+	Created time.Time `json:"created,omitempty"`
 }
 
 func terminalGuardPath(session, kind string) (string, error) {
@@ -39,8 +42,30 @@ func terminalGuardPath(session, kind string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	hash := sha256.Sum256([]byte(session))
-	return filepath.Join(base, "share2us", "agents", "terminal-guards", kind+"-"+hex.EncodeToString(hash[:])+".json"), nil
+	return filepath.Join(terminalGuardDir(base), kind+"-"+guardHash(session)+".json"), nil
+}
+
+func terminalGuardDir(base string) string {
+	return filepath.Join(base, "share2us", "agents", "terminal-guards")
+}
+
+func guardHash(s string) string {
+	hash := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(hash[:])
+}
+
+// typedGuardPath is one typed hop's record: active-<sha(session)>-<sha(request)>.json. Each lease has its own file,
+// so a second lease in the same window never overwrites the first one's fail-closed record. (Before slice 2b a
+// session had one active-<sha(session)>.json; that legacy file is still read, see typedGuardEntries.)
+func typedGuardPath(session, request string) (string, error) {
+	if session == "" || request == "" {
+		return "", os.ErrInvalid
+	}
+	base, err := userConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(terminalGuardDir(base), "active-"+guardHash(session)+"-"+guardHash(request)+".json"), nil
 }
 
 func writeTerminalGuard(session, kind string, record terminalGuardRecord) error {
@@ -48,6 +73,10 @@ func writeTerminalGuard(session, kind string, record terminalGuardRecord) error 
 	if err != nil {
 		return err
 	}
+	return writeGuardFile(path, record)
+}
+
+func writeGuardFile(path string, record terminalGuardRecord) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -79,6 +108,10 @@ func readTerminalGuard(session, kind string) (terminalGuardRecord, bool) {
 	if err != nil {
 		return terminalGuardRecord{}, false
 	}
+	return readGuardFile(path, session)
+}
+
+func readGuardFile(path, session string) (terminalGuardRecord, bool) {
 	data, err := readFileRetry(path)
 	if err != nil {
 		return terminalGuardRecord{}, false
@@ -140,8 +173,10 @@ func EndTerminalSession(session string, pid int) {
 	if pid <= 1 {
 		return
 	}
-	for _, kind := range []string{"proof", "active"} {
-		_ = removeGuardIf(session, kind, func(r terminalGuardRecord) bool { return r.PID == pid })
+	owned := func(r terminalGuardRecord) bool { return r.PID == pid }
+	_ = removeGuardIf(session, "proof", owned)
+	for _, e := range typedGuardEntries(session) {
+		_ = removeGuardFileIf(e.path, session, owned)
 	}
 }
 
@@ -153,11 +188,15 @@ func removeGuardIf(session, kind string, owns func(terminalGuardRecord) bool) er
 	if err != nil {
 		return err
 	}
+	return removeGuardFileIf(path, session, owns)
+}
+
+func removeGuardFileIf(path, session string, owns func(terminalGuardRecord) bool) error {
 	for i := 0; ; i++ {
-		if record, ok := readTerminalGuard(session, kind); !ok || !owns(record) {
+		if record, ok := readGuardFile(path, session); !ok || !owns(record) {
 			return nil
 		}
-		err = os.Remove(path)
+		err := os.Remove(path)
 		if err == nil || errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -170,6 +209,7 @@ func removeGuardIf(session, kind string, owns func(terminalGuardRecord) bool) er
 
 // BeginTypedGuard persists the active hop before any remote text is pasted.
 // If the daemon dies, the hook can still deny tool use until the turn ends.
+// Each request gets its own record; the window stays guarded while any is open.
 func BeginTypedGuard(session, request string, pid int) error {
 	return beginTypedGuard(session, request, pid, false)
 }
@@ -178,16 +218,114 @@ func beginTypedGuard(session, request string, pid int, queued bool) error {
 	if request == "" || pid <= 1 {
 		return os.ErrInvalid
 	}
-	return writeTerminalGuard(session, "active", terminalGuardRecord{Session: session, Request: request, PID: pid, Queued: queued})
+	path, err := typedGuardPath(session, request)
+	if err != nil {
+		return err
+	}
+	return writeGuardFile(path, terminalGuardRecord{Session: session, Request: request, PID: pid, Queued: queued,
+		Created: time.Now().UTC()})
+}
+
+// typedGuardEntry is one open typed-guard record and the file it lives in.
+type typedGuardEntry struct {
+	path   string
+	record terminalGuardRecord
+}
+
+// typedGuardEntries lists session's open typed-guard records, oldest first by their stored creation time. A legacy
+// single-file record (written before slice 2b by an older daemon) counts as one more open record; it has no creation
+// time, so it sorts first.
+func typedGuardEntries(session string) []typedGuardEntry {
+	if session == "" {
+		return nil
+	}
+	base, err := userConfigDir()
+	if err != nil {
+		return nil
+	}
+	dir := terminalGuardDir(base)
+	paths, _ := filepath.Glob(filepath.Join(dir, "active-"+guardHash(session)+"-*.json"))
+	paths = append(paths, filepath.Join(dir, "active-"+guardHash(session)+".json"))
+	var out []typedGuardEntry
+	for _, path := range paths {
+		if record, ok := readGuardFile(path, session); ok && record.Request != "" {
+			out = append(out, typedGuardEntry{path: path, record: record})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i].record, out[j].record
+		if !a.Created.Equal(b.Created) {
+			return a.Created.Before(b.Created)
+		}
+		return a.Request < b.Request
+	})
+	return out
+}
+
+// typedGuardEntryFor is request's open record in session (its own file, or the legacy file if that holds request).
+func typedGuardEntryFor(session, request string) (typedGuardEntry, bool) {
+	if request == "" {
+		return typedGuardEntry{}, false
+	}
+	for _, e := range typedGuardEntries(session) {
+		if e.record.Request == request {
+			return e, true
+		}
+	}
+	return typedGuardEntry{}, false
+}
+
+// TypedGuard is the hook's view of one open typed-guard record.
+type TypedGuard struct {
+	Request  string
+	PromptID string
+	Queued   bool
+}
+
+// TypedGuards lists session's open typed-guard records, oldest first.
+func TypedGuards(session string) []TypedGuard {
+	var out []TypedGuard
+	for _, e := range typedGuardEntries(session) {
+		out = append(out, TypedGuard{Request: e.record.Request, PromptID: e.record.PromptID, Queued: e.record.Queued})
+	}
+	return out
+}
+
+// TypedGuardRequests lists the requests with an open typed-guard record in session, oldest first.
+func TypedGuardRequests(session string) []string {
+	var out []string
+	for _, e := range typedGuardEntries(session) {
+		out = append(out, e.record.Request)
+	}
+	return out
+}
+
+// TypedGuardRequest is the oldest open typed-guard request in session ("" when none). Use TypedGuardRequests or
+// TypedGuardOpen where more than one may be open.
+func TypedGuardRequest(session string) string {
+	if entries := typedGuardEntries(session); len(entries) > 0 {
+		return entries[0].record.Request
+	}
+	return ""
+}
+
+// TypedGuardOpen: request still has its typed-guard record in session.
+func TypedGuardOpen(session, request string) bool {
+	_, ok := typedGuardEntryFor(session, request)
+	return ok
 }
 
 // TypedHopNotStarted: the typed hop was queued behind the owner's turn and Claude hasn't
 // submitted it yet (no prompt id bound, and its header isn't in the transcript). The turn
 // running now is the owner's: the hop's restrictions and turn-end checks don't apply yet.
 // An unreadable transcript counts as started (fail closed).
-func TypedHopNotStarted(session, transcriptPath string) bool {
-	record, ok := readTerminalGuard(session, "active")
-	if !ok || !record.Queued || record.PromptID != "" || record.Request == "" || transcriptPath == "" {
+func TypedHopNotStarted(session, request, transcriptPath string) bool {
+	e, ok := typedGuardEntryFor(session, request)
+	return ok && recordNotStarted(e.record, transcriptPath)
+}
+
+func recordNotStarted(record terminalGuardRecord, transcriptPath string) bool {
+	if !record.Queued || record.PromptID != "" || record.Request == "" || transcriptPath == "" {
 		return false
 	}
 	b, err := os.ReadFile(transcriptPath)
@@ -197,45 +335,68 @@ func TypedHopNotStarted(session, transcriptPath string) bool {
 	return !strings.Contains(string(b), ", request "+record.Request+":")
 }
 
-func TypedGuardRequest(session string) string {
-	record, ok := readTerminalGuard(session, "active")
-	if !ok {
-		return ""
-	}
-	return record.Request
-}
-
 // BindTypedPromptID is called by UserPromptSubmit for the exact pasted
 // Share2Us prompt. Claude carries this prompt_id through its tool hooks even
-// when internal transcript entries are appended during the turn.
+// when internal transcript entries are appended during the turn. Only the
+// unbound record whose request header the prompt carries is bound.
 func BindTypedPromptID(session, prompt, promptID string) bool {
-	if promptID == "" {
+	if promptID == "" || !strings.Contains(prompt, "[Share2Us] from device ") {
 		return false
 	}
-	record, ok := readTerminalGuard(session, "active")
-	if !ok || record.Request == "" || record.PromptID != "" ||
-		!strings.Contains(prompt, "[Share2Us] from device ") ||
-		!strings.Contains(prompt, ", request "+record.Request+":") {
-		return false
+	bound := false
+	for _, e := range typedGuardEntries(session) {
+		record := e.record
+		if record.PromptID != "" || !strings.Contains(prompt, ", request "+record.Request+":") {
+			continue
+		}
+		record.PromptID = promptID
+		if writeGuardFile(e.path, record) == nil {
+			bound = true
+		}
 	}
-	record.PromptID = promptID
-	return writeTerminalGuard(session, "active", record) == nil
+	return bound
 }
 
-func TypedGuardPromptID(session string) string {
-	record, ok := readTerminalGuard(session, "active")
+// TypedGuardPromptID is the prompt id bound to request's record ("" when unbound or not open).
+func TypedGuardPromptID(session, request string) string {
+	e, ok := typedGuardEntryFor(session, request)
 	if !ok {
 		return ""
 	}
-	return record.PromptID
+	return e.record.PromptID
 }
 
-// EndTypedGuard only removes the marker for the request that owned it (re-checked on every Windows retry).
+// TypedGuardBound: some open record in session is bound to promptID.
+func TypedGuardBound(session, promptID string) bool {
+	return typedGuardBoundEntry(session, promptID) != nil
+}
+
+func typedGuardBoundEntry(session, promptID string) *typedGuardEntry {
+	if promptID == "" {
+		return nil
+	}
+	for _, e := range typedGuardEntries(session) {
+		if e.record.PromptID == promptID {
+			return &e
+		}
+	}
+	return nil
+}
+
+// EndTypedGuard removes only request's record (its own file, and the legacy single file if that holds request),
+// re-checking the owner on every Windows retry. Other leases' records in the session stay.
 func EndTypedGuard(session, request string) error {
 	if request == "" {
 		return nil
 	}
-	return removeGuardIf(session, "active", func(r terminalGuardRecord) bool { return r.Request == request })
+	owns := func(r terminalGuardRecord) bool { return r.Request == request }
+	path, err := typedGuardPath(session, request)
+	if err != nil {
+		return err
+	}
+	errNew := removeGuardFileIf(path, session, owns)
+	errLegacy := removeGuardIf(session, "active", owns)
+	return errors.Join(errNew, errLegacy)
 }
 
 // TranscriptRequestState distinguishes the delivered turn from a later owner
@@ -493,22 +654,17 @@ const (
 	OrphanGuardAgeDaemonDown = 30 * time.Minute
 )
 
-// ClearOrphanTypedGuard removes session's typed-guard marker for request when its file is older than minAge, and
-// reports whether it did. A younger marker, a different request, or an unreadable file is left alone.
+// ClearOrphanTypedGuard removes session's typed-guard record for request when its file is older than minAge, and
+// reports whether it did. A younger record, a request with no record, or an unreadable file is left alone. Each
+// record is judged on its own: other leases' records in the session are untouched.
 func ClearOrphanTypedGuard(session, request string, minAge time.Duration) bool {
-	if request == "" {
+	e, ok := typedGuardEntryFor(session, request)
+	if !ok {
 		return false
 	}
-	path, err := terminalGuardPath(session, "active")
-	if err != nil {
-		return false
-	}
-	info, err := os.Stat(path)
+	info, err := os.Stat(e.path)
 	if err != nil || time.Since(info.ModTime()) < minAge {
 		return false
 	}
-	if TypedGuardRequest(session) != request {
-		return false
-	}
-	return EndTypedGuard(session, request) == nil
+	return removeGuardFileIf(e.path, session, func(r terminalGuardRecord) bool { return r.Request == request }) == nil
 }

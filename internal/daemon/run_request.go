@@ -340,7 +340,7 @@ func (rt *Runtime) runOnce(ctx context.Context, client AgentClient, id string, p
 		log.Printf("agent run %s: busy: Claude's input is not idle and empty", id)
 		return runBusy, ""
 	}
-	if rt.hub().activeRequest(p.session) != "" || TypedGuardRequest(p.session) != "" {
+	if rt.hub().activeRequest(p.session) != "" || len(TypedGuardRequests(p.session)) > 0 {
 		log.Printf("agent run %s: busy: a delivered task is active in the window", id)
 		return runBusy, "" // a delivered task is being worked on in this window
 	}
