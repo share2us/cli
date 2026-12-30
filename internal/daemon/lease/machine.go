@@ -140,13 +140,13 @@ func (m *Manager) Persisted() []Lease {
 }
 
 func (m *Manager) lateKept(l *Lease) bool {
-	return !l.open() && lateAllowed(l) && !l.LateSent && !l.HasReport && m.now().Sub(l.EndedAt) < LateKeep
+	return !l.open() && l.PasteSent && lateAllowed(l) && !l.LateSent && !l.HasReport && m.now().Sub(l.EndedAt) < LateKeep
 }
 
 // Prune drops ended leases that can no longer get a late follow-up.
 func (m *Manager) Prune() {
 	for req, l := range m.leases {
-		if !l.open() && !l.pasteInFlight && !m.lateKept(l) {
+		if !l.open() && !l.PasteInFlight && !m.lateKept(l) {
 			delete(m.leases, req)
 		}
 	}
@@ -154,7 +154,7 @@ func (m *Manager) Prune() {
 
 // Forget drops an ended lease (the caller prunes ended leases once a late follow-up can no longer matter).
 func (m *Manager) Forget(req string) {
-	if l, ok := m.leases[req]; ok && !l.open() && !l.pasteInFlight {
+	if l, ok := m.leases[req]; ok && !l.open() && !l.PasteInFlight {
 		delete(m.leases, req)
 	}
 }
@@ -292,14 +292,14 @@ func (m *Manager) pump(win string, effs []Effect) []Effect {
 	}
 	open := m.inWindow(win)
 	for _, l := range open {
-		if l.State != Pending || l.pasteSent {
+		if l.State != Pending || l.PasteSent {
 			continue
 		}
 		if w.dialog && !l.force {
 			continue // waits for the dialog; a forced lease behind it may still go
 		}
-		l.pasteSent = true
-		l.pasteInFlight = true
+		l.PasteSent = true
+		l.PasteInFlight = true
 		l.pastedAt = m.now()
 		// Owned is possible only for a paste into an idle window: no turn running and no other open lease.
 		l.eligible = w.turn == "" && !w.busy && len(open) == 1
@@ -313,7 +313,7 @@ func (m *Manager) pump(win string, effs []Effect) []Effect {
 // PasteResult, so the next lease is never pasted into the middle of a running paste.
 func (m *Manager) pasteLocked(win string) bool {
 	for _, l := range m.leases {
-		if l.Window == win && l.pasteInFlight {
+		if l.Window == win && l.PasteInFlight {
 			return true
 		}
 	}
@@ -390,10 +390,10 @@ func (m *Manager) Screen(win string, busy, dialog bool) []Effect {
 // PasteResult: rows 3 and 4.
 func (m *Manager) PasteResult(req string, ok bool) []Effect {
 	l, found := m.leases[req]
-	if !found || !l.pasteInFlight {
+	if !found || !l.PasteInFlight {
 		return nil
 	}
-	l.pasteInFlight = false
+	l.PasteInFlight = false
 	m.touch(l.Window)
 	var effs []Effect
 	if l.State == Pending {
@@ -434,7 +434,7 @@ func (m *Manager) UserPromptSubmit(win, id, prompt string, running bool) []Effec
 		case l.State == Typed:
 			l.State = Owned
 			l.OwnedPromptID = id
-		case l.State == Pending && l.pasteInFlight:
+		case l.State == Pending && l.PasteInFlight:
 			l.candidate = id // bound if PasteResult confirms the paste
 		}
 	}
@@ -459,7 +459,7 @@ func (m *Manager) Report(req, text string) []Effect {
 	if !ok {
 		return nil
 	}
-	if l.State == Pending && !l.pasteSent {
+	if l.State == Pending && !l.PasteSent {
 		return nil // never typed: the agent cannot have this task; the lease stays pending and is still typed
 	}
 	text = capText(text, MaxReportText)
@@ -484,7 +484,7 @@ func (m *Manager) Report(req, text string) []Effect {
 		}
 	case Ended:
 		// Ended without a report after a cancelled or failed final: the report is the one late follow-up.
-		if !l.HasReport && lateAllowed(l) {
+		if !l.HasReport && l.PasteSent && lateAllowed(l) { // a never-pasted task cannot have a report
 			l.HasReport = true
 			l.Report = text
 			return m.late(l, nil)
@@ -602,6 +602,11 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 		}
 		switch l.State {
 		case Typed, Owned, Interrupted:
+			// The reminder is typed only into an EMPTY input box (the caller strips dim suggestion text first):
+			// typing into an owner draft would submit the owner's half-written text. It waits for a later Idle.
+			if !l.Reminded && strings.TrimSpace(input) != "" {
+				break
+			}
 			// Interrupted behaves like typed here: after an Esc a queued text is not put back in the input, it
 			// still runs as its own turn (live check 2026-12-30). An owned lease whose turn ended under another id
 			// (a prompt merged into it) lands here too.
@@ -697,7 +702,7 @@ func (m *Manager) ProcessGone(win string, pid int, procStart int64) []Effect {
 	}
 	for _, l := range m.leases {
 		if l.Window == win && l.PID == pid && l.ProcStart == procStart {
-			l.pasteInFlight = false // the process is gone; no paste can still be landing in it
+			l.PasteInFlight = false // the process is gone; no paste can still be landing in it
 		}
 	}
 	m.holdPumps--
@@ -722,7 +727,7 @@ func (m *Manager) Release(req string) []Effect {
 // ForceSend: rows 32, 33. Only a pending lease not yet pasted; it skips the dialog wait and closes nothing else.
 func (m *Manager) ForceSend(req string) []Effect {
 	l, ok := m.leases[req]
-	if !ok || l.State != Pending || l.pasteSent {
+	if !ok || l.State != Pending || l.PasteSent {
 		return nil
 	}
 	l.force = true
@@ -739,7 +744,7 @@ func (m *Manager) Cancel(req string) []Effect {
 	cancelled := SendStatus{Status: StatusCancelled}
 	switch l.State {
 	case Pending:
-		if !l.pasteSent {
+		if !l.PasteSent {
 			effs := m.final(l, cancelled, nil) // row 34: nothing was typed
 			return m.end(l, effs)
 		}
@@ -786,7 +791,7 @@ func (m *Manager) Deadline(req string) []Effect {
 		return effs
 	}
 	effs := m.final(l, SendStatus{Status: StatusFailed, Reason: ReasonDeadline}, nil)
-	if l.State == Pending && !l.pasteSent {
+	if l.State == Pending && !l.PasteSent {
 		return m.end(l, effs) // never typed: nothing can run, so nothing to linger for
 	}
 	if l.State == Owned && l.ownStopped {
@@ -823,6 +828,9 @@ func (m *Manager) Restore(ls []Lease, alive func(Lease) bool) []Effect {
 		if l.Request == "" {
 			continue
 		}
+		if l.Seq > m.seq {
+			m.seq = l.Seq
+		}
 		if l.State == Ended {
 			// Kept only for a late follow-up: no guard, no liveness.
 			if m.lateKept(&l) {
@@ -830,14 +838,10 @@ func (m *Manager) Restore(ls []Lease, alive func(Lease) bool) []Effect {
 			}
 			continue
 		}
-		if l.State == Pending {
-			l.State = Typed
-			l.Unverified = true
-		}
-		l.pasteSent = true // whatever happened before, this daemon never pastes it
-		if l.Seq > m.seq {
-			m.seq = l.Seq
-		}
+		restorePending(&l)
+		l.PasteInFlight = false // the old daemon's paste call is gone; its lease is typed + unverified now
+		// A never-pasted pending lease is typed at the caller's next Screen/Deliver for the window (with a fresh
+		// dialog read); Restore itself pastes nothing.
 		m.leases[l.Request] = &l
 		m.win(l.Window)
 		if !alive(l) {
@@ -855,6 +859,17 @@ func (m *Manager) Restore(ls []Lease, alive func(Lease) bool) []Effect {
 		}
 	}
 	return effs
+}
+
+// restorePending applies row 27 to a saved lease: a pending lease whose paste was handed off (sent or in
+// flight) may have landed, so it becomes typed + unverified and is never retyped; a pending lease never handed to
+// Paste stays pending and is typed normally.
+func restorePending(l *Lease) {
+	if l.State == Pending && (l.PasteSent || l.PasteInFlight) {
+		l.State = Typed
+		l.Unverified = true
+		l.PasteSent = true
+	}
 }
 
 // capText cuts s to at most n bytes on a rune boundary.

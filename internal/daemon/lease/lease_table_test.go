@@ -274,12 +274,28 @@ func TestLease_StateTable(t *testing.T) {
 			}})
 	}
 	rows = append(rows,
-		row{row: 27, name: "restart, pending", setup: setupFor[Pending],
+		row{row: 27, name: "restart, pending with its paste in flight", setup: func(h *harness) { h.pendingInFlight("R") },
 			event: func(h *harness) []Effect { return h.restart(true) },
 			state: Typed, guard: true,
 			check: func(t *testing.T, h *harness, effs []Effect) {
 				if l, _ := h.m.Get("R"); !l.Unverified || pastesOf(effs, "R") != 0 {
 					t.Fatalf("restored pending: %+v %+v", l, effs)
+				}
+				h.do(h.m.Screen(W, false, false))
+				if pastesOf(h.all, "R") != 1 {
+					t.Fatal("retyped after a restart")
+				}
+			}},
+		// Review round 4: a pending lease never handed to Paste stays pending and is typed normally.
+		row{row: 27, name: "restart, pending never pasted", setup: setupFor[Pending],
+			event: func(h *harness) []Effect { return h.restart(true) },
+			state: Pending, guard: true,
+			check: func(t *testing.T, h *harness, effs []Effect) {
+				if pastesOf(effs, "R") != 0 {
+					t.Fatalf("Restore pasted: %+v", effs)
+				}
+				if pastesOf(h.do(h.m.Screen(W, false, false)), "R") != 1 {
+					t.Fatal("not typed after the restart")
 				}
 			}},
 		row{row: 28, name: "restart dead, reported", setup: setupFor[Reported],

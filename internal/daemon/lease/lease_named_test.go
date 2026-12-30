@@ -253,12 +253,11 @@ func TestLease_UnconfirmedPaste_NeverRetyped(t *testing.T) {
 		t.Fatalf("statuses = %+v", st)
 	}
 	h.do(h.m.ForceSend("A"))
-	h.pending("B") // waits for a dialog
+	h.pending("B") // waits for a dialog, never handed to Paste
 	h.restart(true)
-	h.wantState("B", Typed) // row 27: a restored pending lease is typed + unverified
-	if l, _ := h.m.Get("B"); !l.Unverified {
-		t.Fatal("restored pending lease not unverified")
-	}
+	h.wantState("A", Typed)
+	// Row 27 (review round 4): a restored pending lease never handed to Paste stays pending and is typed normally.
+	h.wantState("B", Pending)
 	h.do(h.m.Screen(W, false, false))
 	h.do(h.m.ForceSend("A"))
 	h.do(h.m.ForceSend("B"))
@@ -266,8 +265,8 @@ func TestLease_UnconfirmedPaste_NeverRetyped(t *testing.T) {
 	if n := pastesOf(h.all, "A"); n != 1 {
 		t.Fatalf("A pasted %d times", n)
 	}
-	if n := pastesOf(h.all, "B"); n != 0 {
-		t.Fatalf("B pasted %d times", n)
+	if n := pastesOf(h.all, "B"); n != 1 {
+		t.Fatalf("B pasted %d times, want once after the restart", n)
 	}
 }
 
@@ -289,26 +288,22 @@ func TestLease_RestartRestoresReportAndGuard(t *testing.T) {
 }
 
 // 13. An owner draft in the input does not block idle; the lease's request id in the input does, and a folded
-// paste blocks every lease. (Reading the input box is the caller's; the machine gets its text.)
+// paste blocks every lease. (Reading the input box is the caller's; the machine gets its text.) Idle ENDS are
+// shown here with lingering leases; a reminder needs an empty input (review round 4, TestLease_ReminderOnlyIntoEmptyInput).
 func TestLease_IdleIgnoresOwnerDraft_HoldsOnRequestID(t *testing.T) {
 	h := newHarness(t)
-	h.typedBusy("req-A")
-	h.typedBusy("req-B")
+	h.lingering("req-A", FinalCancelled)
+	h.lingering("req-B", FinalCancelled)
 	h.do(h.m.Stop(W, "P0", ""))
 	h.adv(46 * time.Second)
 	h.do(h.m.Screen(W, false, false))
-	if effs := h.do(h.m.Idle(W, "", true)); count[TypeText](effs, nil) != 0 {
+	if effs := h.do(h.m.Idle(W, "", true)); len(effs) != 0 {
 		t.Fatalf("folded paste did not block idle: %+v", effs)
 	}
-	effs := h.do(h.m.Idle(W, "half-typed owner draft ... req-B ...", false))
-	if count(effs, func(x TypeText) bool { return x.Request == "req-A" }) != 1 {
-		t.Fatalf("owner draft blocked idle for req-A: %+v", effs)
-	}
-	if count(effs, func(x TypeText) bool { return x.Request == "req-B" }) != 0 {
-		t.Fatalf("req-B was reminded while its id shows in the input: %+v", effs)
-	}
-	h.wantState("req-A", Reminded)
-	h.wantState("req-B", Typed)
+	h.do(h.m.Idle(W, "half-typed owner draft ... req-B ...", false))
+	h.wantState("req-A", Ended)     // the draft did not block it
+	h.wantState("req-B", Lingering) // its request id in the input holds it
+	h.wantGuard(W, true)
 }
 
 // 14. Deadline: one failed status, guard kept. Owner decision 2026-12-30 overrides "later report not sent": the

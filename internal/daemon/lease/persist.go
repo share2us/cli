@@ -66,8 +66,9 @@ func Save(path string, ls []Lease) error {
 	return nil
 }
 
-// Load reads leases saved by Save. A missing file is no leases. A pending lease comes back typed + unverified
-// (row 27: the crash may have hit mid-paste, so it is never typed again).
+// Load reads leases saved by Save. A missing file is no leases. Row 27: a pending lease whose paste was handed
+// off comes back typed + unverified (the crash may have hit mid-paste, so it is never typed again); a pending
+// lease never handed to Paste comes back pending.
 func Load(path string) ([]Lease, error) {
 	data, err := readFileRetry(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -88,10 +89,7 @@ func Load(path string) ([]Lease, error) {
 		if l.Request == "" {
 			continue
 		}
-		if l.State == Pending {
-			l.State = Typed
-			l.Unverified = true
-		}
+		restorePending(&l)
 		out = append(out, l)
 	}
 	return out, nil

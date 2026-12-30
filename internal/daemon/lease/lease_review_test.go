@@ -104,7 +104,11 @@ func TestLease_ReportAfterFailedFinal_LateFollowUp(t *testing.T) {
 			h.do(h.m.Stop(W, "P0", ""))
 			h.idleAfter()
 		}, ReasonLateDeadline},
-		{"cancelled", func(h *harness) { h.pending("A"); h.do(h.m.Cancel("A")) }, ReasonLateCancelled},
+		{"cancelled", func(h *harness) {
+			h.lingering("A", FinalCancelled)
+			h.do(h.m.Stop(W, "P0", ""))
+			h.idleAfter()
+		}, ReasonLateCancelled},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -83,20 +83,20 @@ type Lease struct {
 	LateSent      bool      `json:"late_sent,omitempty"`
 	ReleaseAsked  bool      `json:"release_asked,omitempty"`
 	EscSent       bool      `json:"esc_sent,omitempty"`
+	PasteSent     bool      `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
+	PasteInFlight bool      `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
 	Opened        time.Time `json:"opened"`
 	EndedAt       time.Time `json:"ended_at,omitempty"`
 	Seq           uint64    `json:"seq"`
 
 	// Runtime only (not persisted; a restore starts these from zero).
-	pasteSent     bool // the task text was handed to the caller to paste (never twice)
-	pasteInFlight bool // Paste emitted, PasteResult not yet seen: holds the window's paste lock, even once ended
-	pastedAt      time.Time
-	eligible      bool   // pasted into an idle window with no other open lease: may become owned
-	candidate     string // new prompt id seen before PasteResult confirmed the paste
-	turnEnded     bool   // reported, and a turn end was seen since with no new turn after it
-	ownStopped    bool   // owned, unreported, and its own Stop arrived (row 13)
-	lastMessage   string // Stop's last_assistant_message for row 13
-	force         bool   // Force send: skip the dialog wait
+	pastedAt    time.Time
+	eligible    bool   // pasted into an idle window with no other open lease: may become owned
+	candidate   string // new prompt id seen before PasteResult confirmed the paste
+	turnEnded   bool   // reported, and a turn end was seen since with no new turn after it
+	ownStopped  bool   // owned, unreported, and its own Stop arrived (row 13)
+	lastMessage string // Stop's last_assistant_message for row 13
+	force       bool   // Force send: skip the dialog wait
 }
 
 // open reports whether the lease still holds its window's guard.
