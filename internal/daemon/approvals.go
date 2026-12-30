@@ -925,7 +925,7 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 					}
 				}
 				// ...nor a path a read folder refuses (`Read /etc/` never reaches /etc/ssh/ssh_host_ed25519_key).
-				if sensitiveReadPath(filepath.FromSlash(tp)) {
+				if sensitivePathBelow(filepath.FromSlash(tp), filepath.FromSlash(pp)) {
 					return false
 				}
 			}
@@ -978,7 +978,11 @@ func grantPrefixCovers(place grantPlace, tool, pattern, text string) bool {
 	}
 	prog := programName(all[at])
 	// A recursive search (rg, grep -r, ls -R...) covers only folders inside the project.
-	if recursiveSearch(prog, all[at+1:]) && !searchStaysInProject(place, all[at+1:]) {
+	if recursiveSearch(prog, all[at+1:]) && (followsLinks(prog, all[at+1:]) || !searchStaysInProject(place, all[at+1:])) {
+		return false
+	}
+	// git: only in the project's own repository (no -C elsewhere, no nested or bare repository the agent made).
+	if prog == "git" && !gitRunsInProject(place, all[at:]) {
 		return false
 	}
 	gitSub := ""
@@ -1052,6 +1056,24 @@ func privatePathWord(place grantPlace, w string) bool {
 			}
 			c = home + c[1:]
 		}
+		// Inside the project, a path is judged from the project root (a project may itself live below a dot-folder,
+		// `/repo/.claude/worktrees/wt`), by where it leads: a link committed in the project (`keys -> ~/.ssh`) is
+		// judged as its target, outside.
+		r, resolved := resolvedFrom(place, c)
+		if resolved && !strings.HasPrefix(c, "-") {
+			if rel, inside := relInProject(place, r); inside {
+				for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+					if dotSegment(seg) || privateName(strings.ToLower(seg)) {
+						return true
+					}
+				}
+				if rel != "." && sensitiveReadPath(rel) {
+					return true
+				}
+				continue
+			}
+		}
+		// Outside the project (or where the folder is unknown): the spelling and the target, whole.
 		// Segments are split at `/` only: a backslash here is a literal character (`grep 'a\.b'`), not a separator.
 		for _, seg := range strings.Split(c, "/") {
 			if dotSegment(seg) || privateName(strings.ToLower(seg)) {
@@ -1067,27 +1089,14 @@ func privatePathWord(place grantPlace, w string) bool {
 		} else if strings.ContainsAny(c, "/\\") && sensitiveReadPath(filepath.Clean(c)) {
 			return true
 		}
-		// The spelling is not the file: a link committed in the project (`keys -> ~/.ssh`) leads elsewhere. Judge the
-		// resolved path too: inside the project by its path from the project root, outside it whole.
-		if r, ok := resolvedFrom(place, c); ok && !strings.HasPrefix(c, "-") {
-			if rel, inside := relInProject(place, r); inside {
-				for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
-					if dotSegment(seg) || privateName(strings.ToLower(seg)) {
-						return true
-					}
-				}
-				if rel != "." && sensitiveReadPath(rel) {
+		if resolved && !strings.HasPrefix(c, "-") {
+			for _, seg := range strings.Split(filepath.ToSlash(r), "/") {
+				if dotSegment(seg) {
 					return true
 				}
-			} else {
-				for _, seg := range strings.Split(filepath.ToSlash(r), "/") {
-					if dotSegment(seg) {
-						return true
-					}
-				}
-				if sensitiveReadPath(r) {
-					return true
-				}
+			}
+			if sensitiveReadPath(r) {
+				return true
 			}
 		}
 	}
@@ -1137,7 +1146,9 @@ func recursiveSearch(prog string, args []string) bool {
 		for i, a := range args {
 			if grepRecursive.MatchString(a) || strings.HasPrefix(a, "--") && blockedOption(a, []string{"recursive", "dereference-recursive"}) ||
 				strings.HasPrefix(a, "--d") && strings.HasSuffix(a, "=recurse") || a == "-drecurse" ||
-				a == "-d" && i+1 < len(args) && args[i+1] == "recurse" {
+				// `-d recurse`, `-sd recurse`, `--directories recurse` (or an abbreviation) in two words
+				(grepDirFlag.MatchString(a) || strings.HasPrefix(a, "--") && !strings.Contains(a, "=") && blockedOption(a, []string{"directories"})) &&
+					i+1 < len(args) && args[i+1] == "recurse" {
 				return true
 			}
 		}
@@ -1151,7 +1162,44 @@ func recursiveSearch(prog string, args []string) bool {
 	return false
 }
 
+// followsLinks: does this recursive search follow symlinks (out of the project through a committed link)? grep -R
+// and --dereference-recursive, rg/fd -L and --follow, tree -l, du/ls -L and --dereference, ag -f, ack --follow.
+func followsLinks(prog string, args []string) bool {
+	long := func(a string, names ...string) bool { return strings.HasPrefix(a, "--") && blockedOption(a, names) }
+	for _, a := range args {
+		short := strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--")
+		switch prog {
+		case "grep", "egrep", "fgrep", "rgrep":
+			if short && strings.Contains(a[1:], "R") || long(a, "dereference-recursive") {
+				return true
+			}
+		case "rg", "fd", "fdfind":
+			if short && strings.Contains(a[1:], "L") || long(a, "follow") {
+				return true
+			}
+		case "tree":
+			if short && strings.Contains(a[1:], "l") {
+				return true
+			}
+		case "du", "ls":
+			if short && strings.Contains(a[1:], "L") || long(a, "dereference") {
+				return true
+			}
+		case "ag":
+			if short && strings.Contains(a[1:], "f") || long(a, "follow") {
+				return true
+			}
+		case "ack":
+			if long(a, "follow") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 var (
+	grepDirFlag   = regexp.MustCompile(`^-[A-Za-z0-9]*d$`)
 	grepRecursive = regexp.MustCompile(`^-[A-Za-z0-9]*[rR]`)
 	lsRecursive   = regexp.MustCompile(`^-[A-Za-z0-9]*R`)
 )
@@ -1350,6 +1398,76 @@ var (
 		"--config-env": true, "--super-prefix": true, "--list-cmds": true, "--attr-source": true, "--exec-path": true}
 )
 
+// gitRunsInProject: a git command (words[0] is git) runs in the project's own repository: every global -C leads to
+// the project root, and the folder git starts from is inside the project with no repository of its own (a .git, or a
+// bare HEAD + objects + refs) between it and the project root, which git's discovery would use (its config can run
+// programs).
+func gitRunsInProject(place grantPlace, words []string) bool {
+	dir := place.cwd
+	if dir == "" {
+		dir = place.project
+	}
+	if place.project == "" || dir == "" {
+		return false
+	}
+	root, err := filepath.EvalSymlinks(place.project)
+	if err != nil {
+		return false
+	}
+	usedC := false
+	for i := 1; i < len(words); i++ {
+		w := words[i]
+		if strings.HasPrefix(w, "-C") {
+			if w != "-C" || i+1 >= len(words) {
+				return false
+			}
+			i++
+			if v := words[i]; filepath.IsAbs(v) {
+				dir = v
+			} else {
+				dir = filepath.Join(dir, v)
+			}
+			usedC = true
+			continue
+		}
+		if gitGlobalWithValue[w] {
+			i++
+			continue
+		}
+		if !strings.HasPrefix(w, "-") {
+			break
+		}
+	}
+	start, err := resolvedOrParent(dir)
+	if err != nil {
+		return false
+	}
+	if usedC && start != root {
+		return false
+	}
+	rel, err := filepath.Rel(root, start)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	for d := start; d != root && len(d) > len(root); d = filepath.Dir(d) {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			return false
+		}
+		if isFile(filepath.Join(d, "HEAD")) && isDirectory(filepath.Join(d, "objects")) && isDirectory(filepath.Join(d, "refs")) {
+			return false
+		}
+		if filepath.Base(d) == ".git" {
+			return false
+		}
+	}
+	return true
+}
+
+func isFile(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.Mode().IsRegular()
+}
+
 // gitSubcommand: the subcommand in a git command's words (the first is git itself), after its global options.
 func gitSubcommand(words []string) string {
 	for i := 1; i < len(words); i++ {
@@ -1530,6 +1648,10 @@ func BroadGrantPrefix(prefix string) string {
 		for i := 1; i < len(words); i++ {
 			w := words[i]
 			if w == "-C" {
+				// git -C runs in (and with the config of) another folder: only the project itself is granted.
+				if i+1 < len(words) && words[i+1] != "." && words[i+1] != "./" {
+					return "`" + all + "` runs git in another folder; only `git -C .` (this project) is granted"
+				}
 				i++
 				continue
 			}

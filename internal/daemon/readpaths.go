@@ -114,6 +114,12 @@ var macLibrary = regexp.MustCompile(`^/users/[^/]+/library(/|$)`)
 // sensitiveReadPath refuses secret-shaped paths: the folders and files above, .env files, private keys and
 // certificates' keys, /proc and /sys (process environments), /root and /etc/sudoers.d, /etc/ssl/private.
 func sensitiveReadPath(p string) bool {
+	return sensitivePathBelow(p, "")
+}
+
+// sensitivePathBelow is sensitiveReadPath for a path inside a folder the owner granted: the dot-folder rule looks only
+// below that folder (`Edit ~/.config/nvim/` covers init.lua), every other rule still judges the whole path.
+func sensitivePathBelow(p, granted string) bool {
 	if p == "" {
 		return true
 	}
@@ -138,7 +144,14 @@ func sensitiveReadPath(p string) bool {
 	// Dotfiles and dot-folders hold shell history, tokens and app credentials (~/.config/gh, ~/.bash_history), in
 	// every user's home and in service users' homes elsewhere (/var/lib/jenkins/.config/gh): refused anywhere outside
 	// the project. The project's own dot-folders never reach here (readableBy allows the project first).
-	for _, part := range strings.Split(trimmed, "/") {
+	dotPart := trimmed
+	if granted != "" {
+		g := strings.TrimPrefix(strings.ToLower(filepath.ToSlash(filepath.Clean(granted))), "/private")
+		if rest, ok := strings.CutPrefix(trimmed, strings.TrimRight(g, "/")+"/"); ok {
+			dotPart = rest
+		}
+	}
+	for _, part := range strings.Split(dotPart, "/") {
 		if dotSegment(part) {
 			return true
 		}

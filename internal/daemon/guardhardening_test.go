@@ -160,7 +160,7 @@ func TestBroadGrantPrefixIsRefused(t *testing.T) {
 			t.Errorf("%q should be refused", p)
 		}
 	}
-	for _, p := range []string{"git status", "npm test", "go test ./...", "ls", "tailscale set", "python3 -m pytest", "git push origin", "git -C dir status", "npm test", "make build", "go test", "go build", "npm run test", "npm run lint", "cargo test", "docker ps", "pip list", ""} {
+	for _, p := range []string{"git status", "npm test", "go test ./...", "ls", "tailscale set", "python3 -m pytest", "git push origin", "git -C . status", "npm test", "make build", "go test", "go build", "npm run test", "npm run lint", "cargo test", "docker ps", "pip list", ""} {
 		if why := BroadGrantPrefix(p); why != "" {
 			t.Errorf("%q refused: %s", p, why)
 		}
@@ -353,8 +353,8 @@ func TestGrantPrefixRoundFive(t *testing.T) {
 		{"git clone ", "git clone -qu/tmp/evil repo", false},
 		{"git ls-remote ", "git ls-remote -u /tmp/evil origin", false},
 		{"git -C repo ", "git -C repo fetch -u /tmp/evil", false},
-		{"git -C repo ", "git -C repo --namespace x log -u -3", true},
-		{"git -C repo ", "git -C repo -p grep -n foo", true},
+		{"git -C . ", "git -C . --namespace x log -u -3", true},
+		{"git -C . ", "git -C . -p grep -n foo", true},
 		{"git grep ", "git grep -n foo", true},
 		{"git log ", "git log -u -3", true},
 		{"git diff ", "git diff -u HEAD~1", true},
@@ -416,7 +416,7 @@ func TestGrantPrefixRoundSix(t *testing.T) {
 		{`"bash" `, `"bash" -c id`, false},
 		// 2. the shell joins the pattern's last word and the first word after it
 		{"git -C ./", "git -C ./repo clone -qc core.sshCommand=/tmp/x repo", false},
-		{"git -C ./", "git -C ./repo grep -n foo", true},
+		{"git -C ./", "git -C ./ grep -n foo", true},
 		{"sort -", "sort -o /tmp/x in", false},
 		// 3. curl, wget and git archive options that write files or read a config
 		{"curl https://example.com/x ", "curl https://example.com/x -o /tmp/y", false},
@@ -734,5 +734,92 @@ func TestGrantPrefixRoundEleven(t *testing.T) {
 	}
 	if !grantPrefixCovers(at, "Bash", "cat ", "cat notes.txt") {
 		t.Error("cat no longer covers a plain project file")
+	}
+}
+
+// Review round 12.
+func TestGrantPrefixRoundTwelve(t *testing.T) {
+	outside := t.TempDir()
+	// 1. grep's --directories recurse in two words, abbreviated, and -d at the end of a cluster.
+	for _, text := range []string{"grep --directories recurse foo " + outside, "grep --dir recurse foo " + outside,
+		"grep -sd recurse foo " + outside, "grep -sdrecurse foo " + outside, "grep --directories=recurse foo " + outside} {
+		if grantPrefixCovers(testAt, "Bash", "grep ", text) {
+			t.Errorf("grep covered %q (a recursive search outside the project)", text)
+		}
+	}
+	if !grantPrefixCovers(testAt, "Bash", "grep ", "grep --directories recurse foo .") {
+		t.Error("grep --directories recurse inside the project is no longer covered")
+	}
+	// 2. a recursive search that follows links can leave the project through a committed link.
+	for _, text := range []string{"grep -R foo .", "grep -rR foo .", "grep --dereference-recursive foo .", "rg -L foo", "rg --follow foo",
+		"fd -L x", "fd --follow x", "tree -l", "du -L .", "du --dereference .", "ls -RL .", "ls -R -L .", "ag -f foo"} {
+		pattern := strings.Fields(text)[0] + " "
+		if grantPrefixCovers(testAt, "Bash", pattern, text) {
+			t.Errorf("%q covered %q (follows links)", pattern, text)
+		}
+	}
+	for _, text := range []string{"rg foo .", "grep -rn foo .", "tree -L 2", "ls -L testdata", "du -sh ."} {
+		pattern := strings.Fields(text)[0] + " "
+		if !grantPrefixCovers(testAt, "Bash", pattern, text) {
+			t.Errorf("%q no longer covers %q", pattern, text)
+		}
+	}
+	// 3. a folder grant inside a dot-folder, and a project living below one.
+	for _, c := range []struct {
+		tool, pattern, text string
+		want                bool
+	}{
+		{"Edit", "Edit /home/u/.config/nvim/", "Edit /home/u/.config/nvim/init.lua", true},
+		{"Read", "Read /repo/.claude/worktrees/wt/", "Read /repo/.claude/worktrees/wt/src/a.go", true},
+		{"Read", "Read /repo/.claude/worktrees/wt/", "Read /repo/.claude/worktrees/wt/.env", false},
+		{"Read", "Read /home/u/.config/", "Read /home/u/.config/gcloud/credentials.db", false},
+		{"Read", "Read /home/u/.config/", "Read /home/u/.config/gh/hosts.yml", true},
+		{"Read", "Read /home/u/", "Read /home/u/.ssh/id_ed25519", false},
+		{"Read", "Read /etc/", "Read /etc/ssl/private/x", false},
+	} {
+		if got := grantPrefixCovers(testAt, c.tool, c.pattern, c.text); got != c.want {
+			t.Errorf("%q covers %q = %v, want %v", c.pattern, c.text, got, c.want)
+		}
+	}
+	project := filepath.Join(t.TempDir(), ".claude", "worktrees", "wt")
+	if err := os.MkdirAll(filepath.Join(project, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	at := grantPlace{project: project, cwd: project}
+	for text, want := range map[string]bool{"cat src/a.go": true, "cat " + filepath.Join(project, "src", "a.go"): true,
+		"cat .env": false, "cat src/.env": false} {
+		if got := grantPrefixCovers(at, "Bash", "cat ", text); got != want {
+			t.Errorf("in a project below a dot-folder, cat covers %q = %v, want %v", text, got, want)
+		}
+	}
+	// 4. git -C only to the project root, and only the project's own repository.
+	if BroadGrantPrefix("git -C other status") == "" || BroadGrantPrefix("git -C /tmp/x log ") == "" {
+		t.Error("git -C to another folder was allowed as a prefix")
+	}
+	if grantPrefixCovers(testAt, "Bash", "git -C . ", "git -C . -C "+outside+" log -5") {
+		t.Error("a second -C to another folder was covered")
+	}
+	if grantPrefixCovers(testAt, "Bash", "git -C . ", "git -C . -C testdata log -5") {
+		t.Error("a -C to a subfolder of the project (not its root) was covered")
+	}
+	repo := t.TempDir()
+	nested := filepath.Join(repo, "vendor", "x")
+	bare := filepath.Join(repo, "tmp", "b")
+	plain := filepath.Join(repo, "src")
+	for _, d := range []string{filepath.Join(nested, ".git"), filepath.Join(bare, "objects"), filepath.Join(bare, "refs"), plain} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(bare, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for cwd, want := range map[string]bool{plain: true, repo: true, nested: false, filepath.Join(nested, ".git"): false, bare: false} {
+		if got := grantPrefixCovers(grantPlace{project: repo, cwd: cwd}, "Bash", "git log ", "git log -5"); got != want {
+			t.Errorf("git log from %s covered = %v, want %v", cwd, got, want)
+		}
+	}
+	if grantPrefixCovers(grantPlace{project: repo, cwd: plain}, "Bash", "git -C . ", "git -C ../vendor/x log") {
+		t.Error("-C into a nested repository was covered")
 	}
 }

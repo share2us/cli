@@ -176,10 +176,11 @@ func readCommandInside(cwd string, readDirs []string, part string) bool {
 		}
 		return paths(args)
 	case "grep":
-		// Search flags only. -r/-R recurse, but every path (default: the project) is still
-		// checked; -f (patterns from a file) and anything that writes are not accepted.
+		// Search flags only. -r recurses, but every path (default: the project) is still checked; -R also follows
+		// symlinks (out of the project through a committed link), so it is not accepted, nor -f (patterns from a
+		// file) or anything that writes.
 		flags := map[string]bool{"-n": true, "-i": true, "-F": true, "-E": true, "-v": true, "-w": true, "-x": true,
-			"-c": true, "-l": true, "-L": true, "-r": true, "-R": true, "-h": true, "-H": true, "-o": true, "-s": true, "-q": true}
+			"-c": true, "-l": true, "-L": true, "-r": true, "-h": true, "-H": true, "-o": true, "-s": true, "-q": true}
 		patterns := 0
 		for len(args) > 0 && strings.HasPrefix(args[0], "-") && args[0] != "-" {
 			if !strings.HasPrefix(args[0], "--") && strings.ContainsAny(args[0][1:], "rR") && args[0] != "-e" {
