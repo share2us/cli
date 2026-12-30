@@ -318,11 +318,17 @@ func (m *Manager) endLingering(l *Lease, effs []Effect) []Effect {
 
 // turnFinished: the reported lease's own turn already finished (a turn end seen after the report, or the report
 // came after its own Stop). Ending it now is not "ended early", so no note.
-func turnFinished(l *Lease) bool { return l.ReportTurnDone || l.turnEnded || l.ownStopped }
+func turnFinished(l *Lease) bool { return l.ReportTurnDone || l.turnEnded || l.OwnStopped }
 
-// endEarly ends a lease some other way than its turn (process gone, release): reported -> done + note, lingering
-// -> nothing (or its late follow-up), anything else -> failed with reason.
+// endEarly ends a lease some other way than its turn (process gone, release): reported -> done + note, owned after
+// its own Stop -> done with its last message (row 13), lingering -> nothing (or its late follow-up), anything else
+// -> failed with reason.
 func (m *Manager) endEarly(l *Lease, reason string, effs []Effect) []Effect {
+	if l.State == Owned && l.OwnStopped {
+		// Its own turn already finished (row 13): it is done with its last message, as at the next quiet.
+		effs = m.final(l, SendStatus{Status: StatusDone, Text: l.LastMessage, NoReport: true}, effs)
+		return m.end(l, effs)
+	}
 	switch l.State {
 	case Reported:
 		return m.endReported(l, !turnFinished(l), effs)
@@ -483,8 +489,8 @@ func (m *Manager) PasteResult(req string, ok bool) []Effect {
 			l.OwnedPromptID = l.candidate
 			if l.candStopped {
 				// Its own Stop came before PasteResult: row 13 (done with that message after quiet).
-				l.ownStopped = true
-				l.lastMessage = l.candLastMsg
+				l.OwnStopped = true
+				l.LastMessage = l.candLastMsg
 			}
 		}
 	}
@@ -558,7 +564,7 @@ func (m *Manager) Report(req, text string) []Effect {
 	w := m.win(l.Window)
 	// The report's own turn already ended: its own Stop came (row 13 pending), or no turn runs and a Stop was
 	// seen since the paste. Then the next quiet ends it as done without the ended-early note.
-	ended := l.ownStopped || (w.turn == "" && !w.lastStop.IsZero() && !w.lastStop.Before(l.pastedAt))
+	ended := l.OwnStopped || (w.turn == "" && !w.lastStop.IsZero() && !w.lastStop.Before(l.pastedAt))
 	m.touch(l.Window)
 	switch l.State {
 	case Pending, Typed, Owned, Interrupted, Reminded:
@@ -566,7 +572,7 @@ func (m *Manager) Report(req, text string) []Effect {
 		l.State = Reported
 		l.HasReport = true
 		l.Report = text
-		l.ownStopped = false
+		l.OwnStopped = false
 		l.turnEnded = ended
 		l.ReportTurnDone = ended
 		return nil
@@ -620,8 +626,8 @@ func (m *Manager) Stop(win, id, lastMessage string) []Effect {
 			}
 		case Owned:
 			if own {
-				l.ownStopped = true // row 13, ends at quiet
-				l.lastMessage = lastMessage
+				l.OwnStopped = true // row 13, ends at quiet
+				l.LastMessage = lastMessage
 			}
 		case Pending:
 			if id != "" && l.PasteInFlight && l.candidate == id {
@@ -632,8 +638,8 @@ func (m *Manager) Stop(win, id, lastMessage string) []Effect {
 			if own {
 				// Row 36: its proven turn ended. It ends at the next quiet, like an owned lease (row 13): a
 				// queued or merged prompt starting within the quiet period may still belong to it.
-				l.ownStopped = true
-				l.lastMessage = lastMessage
+				l.OwnStopped = true
+				l.LastMessage = lastMessage
 			} else if l.HasReport {
 				l.turnEnded = true // reported (deadline after report, or report after cancel): ends at quiet
 				l.ReportTurnDone = true
@@ -672,10 +678,10 @@ func (m *Manager) quietLease(l *Lease, effs []Effect) []Effect {
 		return m.endReported(l, false, effs)
 	case l.State == Lingering && l.HasReport && (l.turnEnded || l.ReportTurnDone):
 		return m.endLingering(l, effs)
-	case l.State == Lingering && l.ownStopped:
+	case l.State == Lingering && l.OwnStopped:
 		return m.endLingering(l, effs) // cancelled/deadline after its own Stop: its turn is over once quiet
-	case l.State == Owned && l.ownStopped:
-		effs = m.final(l, SendStatus{Status: StatusDone, Text: l.lastMessage, NoReport: true}, effs)
+	case l.State == Owned && l.OwnStopped:
+		effs = m.final(l, SendStatus{Status: StatusDone, Text: l.LastMessage, NoReport: true}, effs)
 		return m.end(l, effs)
 	}
 	return effs
@@ -708,11 +714,11 @@ func (m *Manager) Idle(win, input string, folded bool) []Effect {
 		if input != "" && !l.Reminded && strings.Contains(input, l.Request) {
 			continue
 		}
-		if m.quiet(w) {
-			effs = m.quietLease(l, effs) // idle implies quiet
-			if !l.open() {
-				continue
-			}
+		// Idle implies quiet: no turn runs and nothing happened for the idle period. That holds after a restart too,
+		// when the window's last Stop time is lost (runtime only) but the lease's persisted turn flags are not.
+		effs = m.quietLease(l, effs)
+		if !l.open() {
+			continue
 		}
 		switch l.State {
 		case Typed, Owned, Interrupted:
@@ -771,12 +777,12 @@ func (m *Manager) Interrupt(win, id string) []Effect {
 		case Reported:
 			effs = m.endReported(l, !turnFinished(l), effs)
 		case Owned:
-			if l.ownStopped && quietBefore {
+			if l.OwnStopped && quietBefore {
 				effs = m.quietLease(l, effs) // its own turn ended and the window stayed quiet: row 13
 				continue
 			}
 			// Not quiet yet: a queued or merged prompt may still belong to it (row 21).
-			l.ownStopped = false
+			l.OwnStopped = false
 			l.State = Interrupted
 			effs = append(effs, SendStatus{Request: l.Request, Status: StatusWaiting, Reason: ReasonInterrupted})
 		case Typed, Reminded:
@@ -880,7 +886,7 @@ func (m *Manager) Cancel(req string) []Effect {
 		l.State = Lingering // row 35, no Esc
 		return m.final(l, cancelled, nil)
 	case Owned:
-		if l.ownStopped && m.quiet(m.win(l.Window)) {
+		if l.OwnStopped && m.quiet(m.win(l.Window)) {
 			return m.quietLease(l, nil) // its own turn ended and the window is quiet: row 13
 		}
 		// Rows 36/37. With its own Stop seen but no quiet yet, no Esc (its turn is over) and it lingers until the
@@ -889,7 +895,7 @@ func (m *Manager) Cancel(req string) []Effect {
 		effs := m.final(l, cancelled, nil)
 		w := m.win(l.Window)
 		// Row 36: Esc only for a proven turn that is still running and has the window to itself.
-		if !l.EscSent && m.OpenIn(l.Window) == 1 && w.turn != "" && w.turn == l.OwnedPromptID && !l.ownStopped {
+		if !l.EscSent && m.OpenIn(l.Window) == 1 && w.turn != "" && w.turn == l.OwnedPromptID && !l.OwnStopped {
 			l.EscSent = true
 			effs = append(effs, PressEsc{Request: req, Window: l.Window})
 		}
@@ -923,7 +929,7 @@ func (m *Manager) Deadline(req string) []Effect {
 		l.State = Lingering
 		return effs
 	}
-	if l.State == Owned && l.ownStopped && m.quiet(m.win(l.Window)) {
+	if l.State == Owned && l.OwnStopped && m.quiet(m.win(l.Window)) {
 		return m.quietLease(l, nil) // its own turn ended and the window is quiet: row 13
 	}
 	if l.State == Pending && !l.PasteSent {

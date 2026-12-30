@@ -86,22 +86,25 @@ type Lease struct {
 	// ReportTurnDone is sticky: the turn that carried the report has ended (a turn end seen after the report, or
 	// the report came after its own Stop). A later turn never clears it; it decides the ended-early note and lets
 	// the next quiet end the lease.
-	ReportTurnDone bool      `json:"report_turn_done,omitempty"`
-	PasteSent      bool      `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
-	PasteInFlight  bool      `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
-	Opened         time.Time `json:"opened"`
-	EndedAt        time.Time `json:"ended_at,omitempty"`
-	Seq            uint64    `json:"seq"`
+	ReportTurnDone bool `json:"report_turn_done,omitempty"`
+	// OwnStopped: owned, unreported, and its own Stop arrived (row 13); it ends done with LastMessage at the next
+	// quiet or idle, or at once if it is ended some other way first. Persisted with LastMessage so a restart in the
+	// quiet period does not send a finished task down the reminder path.
+	OwnStopped    bool      `json:"own_stopped,omitempty"`
+	LastMessage   string    `json:"last_message,omitempty"`    // Stop's last_assistant_message for row 13 (caller scans it)
+	PasteSent     bool      `json:"paste_sent,omitempty"`      // the task text was handed to Paste (never twice)
+	PasteInFlight bool      `json:"paste_in_flight,omitempty"` // Paste emitted, PasteResult not yet seen
+	Opened        time.Time `json:"opened"`
+	EndedAt       time.Time `json:"ended_at,omitempty"`
+	Seq           uint64    `json:"seq"`
 
 	// Runtime only (not persisted; a restore starts these from zero).
 	pastedAt    time.Time
 	eligible    bool   // pasted into an idle window with no other open lease: may become owned
 	candidate   string // new prompt id seen before PasteResult confirmed the paste
 	candStopped bool   // the candidate's Stop also came before PasteResult (applied when it becomes owned)
-	candLastMsg string
+	candLastMsg string // runtime only on purpose: a restored in-flight paste becomes typed + unverified, never owned
 	turnEnded   bool   // reported, and a turn end was seen since with no new turn after it
-	ownStopped  bool   // owned, unreported, and its own Stop arrived (row 13)
-	lastMessage string // Stop's last_assistant_message for row 13
 	force       bool   // Force send: skip the dialog wait
 }
 
