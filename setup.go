@@ -315,6 +315,8 @@ func (a app) agentPolicyReads(project string, args []string) int {
 			return 2
 		}
 	}
+	// The same project the guard reads them for: the bound agent project containing this folder, else this folder.
+	project = daemon.ReadPolicyProject(project)
 	dirs := daemon.EnforcedReadPaths(project)
 	if action == "list" {
 		if len(dirs) == 0 {

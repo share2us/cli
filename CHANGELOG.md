@@ -14,7 +14,7 @@ Versions are UTC build timestamps (`20260902114433`), not semver.
 
 ### Added
 
-- Agents: `s2u agent policy reads add FOLDER` lets an agent read a folder outside its project without asking each time, for example `/etc` or `/var/log` on a server. It may read named files and list folders there; keys, tokens, `.env` and other secret files stay refused, and a recursive search stays inside the project. `s2u agent policy reads` lists them and `remove FOLDER` takes one back. Only you can set this, from your own shell.
+- Agents: `s2u agent policy reads add FOLDER` lets an agent read a folder outside its project without asking each time, for example `/etc` or `/var/log` on a server. It may read named files and list folders there; keys, tokens, `.env`, dotfiles in home folders and other secret files and folders (Docker, Kubernetes, database data, backups) stay refused, and a recursive search or listing stays inside the project. Run it in the agent's project folder; it applies to that project's sessions, also from its subfolders. `s2u agent policy reads` lists them and `remove FOLDER` takes one back. Only you can set this, from your own shell.
 
 ### Changed
 

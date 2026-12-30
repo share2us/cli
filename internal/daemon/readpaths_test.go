@@ -53,7 +53,9 @@ func TestSensitiveReadPath(t *testing.T) {
 		"/etc/shadow": true, "/etc/sudoers": true, "/etc/sudoers.d/x": true, "/home/u/.ssh/config": true,
 		"/srv/app/.env": true, "/srv/app/.env.production": true, "/etc/ssl/private/k": true, "/etc/nginx/site.key": true,
 		"/proc/1/environ": true, "/root/x": true, "/home/u/.config/share2us/x": true, "/opt/x/id_ed25519.pub": true,
-		"/var/lib/docker/x": false, "/home/u/.docker/config.json": true,
+		"/var/lib/docker/containers/c/config.v2.json": true, "/home/u/.docker/config.json": true,
+		"/home/alice/.config/gh/hosts.yml": true, "/home/alice/notes/x.txt": false, "/etc/kubernetes/admin.conf": true,
+		"/etc/rancher/k3s/k3s.yaml": true, "/var/backups/shadow.bak": true,
 		"/private/etc/hosts": false, "/private/etc/ssl/private/k": true, "/var/lib/docker/volumes/db/_data/x": true,
 		"/etc/ssh/ssh_host_ed25519_key": true, "/etc/ssh/sshd_config": false, "/etc/wireguard/wg0.conf": true,
 		"/etc/NetworkManager/system-connections/home.nmconnection": true,
@@ -68,7 +70,7 @@ func TestReadPathRefused(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	for dir, refused := range map[string]bool{
 		"/etc": false, "/var/log": false, "/": true, "etc": true, home: true, filepath.Join(home, ".ssh"): true,
-		"/proc": true, filepath.Dir(home): true, filepath.Join(home, "logs"): false, filepath.Join(home, ".config"): true,
+		"/proc": true, filepath.Dir(home): true, "/home": true, "/Users": true, filepath.Join(home, "logs"): false, filepath.Join(home, ".config"): true,
 	} {
 		if got := ReadPathRefused(dir) != ""; got != refused {
 			t.Errorf("ReadPathRefused(%q) refused=%v, want %v", dir, got, refused)
@@ -139,13 +141,32 @@ func TestReadFoldersInDeliveredPrompts(t *testing.T) {
 	if deny, _ := HookDecision(project, "Glob", map[string]any{"path": outside, "pattern": "**/*.conf"}, false); !deny {
 		t.Error("allowed a recursive Glob outside the project")
 	}
-	// From a subfolder of the project (the session cd'ed), the owner's read folders still apply.
+	// From a subfolder of the bound project (the session cd'ed), the owner's read folders still apply; a separate,
+	// unbound repo below another folder never inherits them.
 	sub := filepath.Join(project, "src")
 	if err := os.MkdirAll(sub, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if deny, _ := HookDecision(sub, "Bash", map[string]any{"command": "cat " + conf}, false); !deny {
+		t.Error("an unbound subfolder inherited the read folders")
+	}
+	if err := saveBindings([]Binding{{Project: project, Tool: "claude", SessionID: "s-1"}}); err != nil {
+		t.Fatal(err)
+	}
 	if deny, _ := HookDecision(sub, "Bash", map[string]any{"command": "cat " + conf}, false); deny {
-		t.Error("read folders lost in a subfolder of the project")
+		t.Error("read folders lost in a subfolder of the bound project")
+	}
+	if deny, _ := HookDecision(t.TempDir(), "Bash", map[string]any{"command": "cat " + conf}, false); !deny {
+		t.Error("a folder outside the bound project got its read folders")
+	}
+	if _, err := WriteEnforcedReadPaths(sub, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := EnforcedReadPaths(project); len(got) != 0 {
+		t.Errorf("editing from a subfolder did not change the project's own list: %v", got)
+	}
+	if _, err := WriteEnforcedReadPaths(project, []string{outside}); err != nil {
+		t.Fatal(err)
 	}
 	if !read("Read", "file_path", conf) || read("Read", "file_path", filepath.Join(outside, ".env")) {
 		t.Fatal("Read tool: allowed folder or secret file handled wrongly")

@@ -217,29 +217,34 @@ func readEnforcedFile(path string) agentPolicyFile {
 	return f
 }
 
-// EnforcedReadPaths returns the folders outside projectDir its agent may read without asking. Only absolute, clean
-// entries are kept; anything else in the file is ignored rather than guessed at.
-//
-// The owner sets them in the project folder, but the hook reports the session's current folder, which may be a
-// subfolder: the nearest folder at or above projectDir that has an enforced policy file is the one used.
-func EnforcedReadPaths(projectDir string) []string {
-	path := ""
-	for dir := filepath.Clean(projectDir); dir != ""; {
-		p, err := EnforcedPolicyPath(dir)
-		if err != nil {
-			return nil
+// ReadPolicyProject is the project whose read folders apply in dir: the bound agent project that contains dir (the
+// longest, when bindings nest), else dir itself. A session that cd'ed into a subfolder keeps its project's folders,
+// and a separate repo below a project never inherits them unless it is that project's own session.
+func ReadPolicyProject(dir string) string {
+	dir = filepath.Clean(dir)
+	best := ""
+	if list, err := LoadBindings(); err == nil {
+		for _, b := range list {
+			p := filepath.Clean(b.Project)
+			if b.Project == "" || len(p) <= len(best) {
+				continue
+			}
+			if p == dir || insideDirLexical(dir, p) {
+				best = p
+			}
 		}
-		if _, err := os.Stat(p); err == nil {
-			path = p
-			break
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
 	}
-	if path == "" {
+	if best == "" {
+		return dir
+	}
+	return best
+}
+
+// EnforcedReadPaths returns the folders outside the project its agent may read without asking (see
+// ReadPolicyProject for which project's). Only absolute, clean entries are kept; anything else is ignored.
+func EnforcedReadPaths(dir string) []string {
+	path, err := EnforcedPolicyPath(ReadPolicyProject(dir))
+	if err != nil {
 		return nil
 	}
 	var out []string
@@ -265,6 +270,11 @@ func ReadPathRefused(dir string) string {
 			return "that folder holds your home folder (keys and tokens); name a folder inside it"
 		}
 	}
+	for _, homes := range []string{"/home", "/Users", "/root"} {
+		if clean == homes || insideDirLexical(homes, clean) {
+			return "that folder holds users' home folders; name a folder inside one"
+		}
+	}
 	if sensitiveReadPath(clean) {
 		return "that folder holds secrets, so it stays refused"
 	}
@@ -279,6 +289,7 @@ func WriteEnforcedReadPaths(projectDir string, dirs []string) (string, error) {
 			return "", os.ErrInvalid
 		}
 	}
+	projectDir = ReadPolicyProject(projectDir)
 	path, err := EnforcedPolicyPath(projectDir)
 	if err != nil {
 		return "", err

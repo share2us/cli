@@ -56,21 +56,33 @@ func sensitiveReadPath(p string) bool {
 	// macOS: /etc, /var and /tmp live under /private; a resolved path is checked as the familiar one too.
 	trimmed := strings.TrimPrefix(slash, "/private")
 	for _, prefix := range []string{"/proc", "/sys", "/root", "/etc/sudoers.d", "/etc/ssl/private", "/var/lib/sss", "/run/secrets",
-		"/etc/wireguard", "/etc/NetworkManager/system-connections", "/var/lib/docker/volumes", "/etc/ipsec.d", "/etc/letsencrypt"} {
+		"/etc/wireguard", "/etc/NetworkManager/system-connections", "/var/lib/docker", "/var/lib/containers", "/etc/ipsec.d",
+		"/etc/letsencrypt", "/etc/kubernetes", "/etc/rancher", "/var/lib/rancher", "/var/lib/kubelet", "/var/backups",
+		"/etc/docker", "/var/lib/postgresql", "/var/lib/mysql"} {
 		for _, cand := range []string{slash, trimmed} {
 			if cand == prefix || strings.HasPrefix(cand, prefix+"/") {
 				return true
 			}
 		}
 	}
-	// Inside a home folder, dotfiles and dot-folders hold shell history, tokens and app credentials (~/.config/gh,
-	// ~/.bash_history): refused.
+	// Inside any home folder, dotfiles and dot-folders hold shell history, tokens and app credentials (~/.config/gh,
+	// ~/.bash_history): refused, for every user, not only the one running the daemon.
+	homes := []string{"/home/", "/Users/"}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if rel, err := filepath.Rel(filepath.Clean(home), filepath.Clean(p)); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-			for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
-				if strings.HasPrefix(part, ".") {
-					return true
-				}
+		homes = append(homes, filepath.ToSlash(filepath.Clean(home))+"/")
+	}
+	for _, h := range homes {
+		rest, ok := strings.CutPrefix(trimmed, h)
+		if !ok {
+			continue
+		}
+		parts := strings.Split(rest, "/")
+		if h == "/home/" || h == "/Users/" {
+			parts = parts[1:] // the user's own folder name
+		}
+		for _, part := range parts {
+			if strings.HasPrefix(part, ".") {
+				return true
 			}
 		}
 	}
